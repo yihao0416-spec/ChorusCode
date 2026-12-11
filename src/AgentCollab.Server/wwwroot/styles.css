@@ -5670,4 +5670,55 @@ body.compact-messages .msg-body {
 .relay-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; }
 .relay-field { display: grid; gap: 4px; min-width: 0; color: var(--text-secondary); }
 .relay-field .input-compact, .relay-field .select-full { width: 100%; min-width: 0; }
-.relay-card-status { overflow-wrap: anywhere; }
+.relay-key-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.relay-key-row .input-compact { flex: 1; min-width: 0; }
+.relay-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
+.relay-form-status { min-height: 18px; overflow-wrap: anywhere; }
+.relay-form-status.is-ok, .relay-card-status.is-ok { color: #6ee7b7; }
+.relay-form-status.is-warn, .relay-card-status.is-warn { color: #fcd34d; }
+.relay-form-status.is-err, .relay-card-status.is-err { color: #fca5a5; }
+.relay-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.relay-card-status { overflow-wrap: anywhere; margin-bottom: 8px; }
+
+/* Unified in-app confirmation modal layered above all secondary modals */
+.modal-confirm-backdrop { z-index: 120; background: rgba(2, 3, 5, 0.78); }
+.modal-card.modal-confirm-card { width: 420px; max-width: 92vw; }
+.confirm-header-title { display: flex; align-items: center; gap: 9px; }
+.confirm-modal-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(129, 140, 248, 0.4);
+  color: #c7d2fe;
+}
+.confirm-modal-icon.is-danger {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+}
+.confirm-modal-desc { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--text-primary); }
+.confirm-modal-detail {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.confirm-modal-detail.is-mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+}

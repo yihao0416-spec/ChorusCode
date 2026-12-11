@@ -146,6 +146,24 @@ public static class ReasoningEffortResolver
             return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, OpenCodeLevels);
         }
 
+        if (agent.Driver == AgentDriverType.OpenAiCompatible)
+        {
+            var opt = agent.AvailableModels.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase));
+            IReadOnlyList<string> supported = opt?.SupportedEfforts is { Count: > 0 }
+                ? opt.SupportedEfforts
+                : (modelId.Contains("opus", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("max", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("o3", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("o4", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("r1", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("gpt-5", StringComparison.OrdinalIgnoreCase) ||
+                   modelId.Contains("gpt-6", StringComparison.OrdinalIgnoreCase))
+                    ? DefaultAgyLevels
+                    : DefaultCodexLevels;
+            var (resolved, degraded, unsupported) = ReasoningEfforts.ResolveForSupported(normReq, supported);
+            return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, supported);
+        }
+
         if (agent.Driver == AgentDriverType.Acp)
         {
             // ACP dynamically negotiates allowed config values after session/new

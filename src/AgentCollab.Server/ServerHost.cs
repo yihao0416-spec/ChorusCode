@@ -503,7 +503,8 @@ public static class ServerHost
             {
                 if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
                     return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
-                if (string.IsNullOrWhiteSpace(handle)) handle = $"relay-{Guid.NewGuid():N}"[..14];
+                if (string.IsNullOrWhiteSpace(handle))
+                    handle = MakeFriendlyRelayHandle(req.Name, req.CustomBaseUrl, db.GetAgents());
             }
             else if (string.IsNullOrWhiteSpace(req.CommandPath))
             {
@@ -624,6 +625,61 @@ public static class ServerHost
         {
             var updated = await svc.ProbeSingleAgentAsync(id);
             return updated is null ? Results.NotFound() : Results.Ok(updated);
+        });
+
+        app.MapPost("/api/relays/probe-models", async (ProbeRelayModelsRequest req, AppDatabase db, CancellationToken ct) =>
+        {
+            if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
+                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+
+            var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
+            if (!keyOk)
+                return Results.BadRequest(new { error = keyErr });
+
+            var tempAgent = new AgentConfig
+            {
+                Id = string.IsNullOrWhiteSpace(req.AgentId) ? "relay-preview" : req.AgentId.Trim(),
+                Name = "Relay Preview",
+                Driver = AgentDriverType.OpenAiCompatible,
+                CustomBaseUrl = req.CustomBaseUrl.Trim(),
+                CustomApiKey = resolvedKey
+            };
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var (models, status, suggestedEndpoint) = await CliModelDiscoveryService.ProbeRelayModelsAsync(tempAgent, ct);
+            return Results.Ok(new
+            {
+                ok = models.Count > 0,
+                models,
+                status,
+                latencyMs = sw.ElapsedMilliseconds,
+                suggestedEndpoint
+            });
+        });
+
+        app.MapPost("/api/relays/test-connection", async (TestRelayConnectionRequest req, AppDatabase db, CancellationToken ct) =>
+        {
+            if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
+                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+
+            var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
+            if (!keyOk)
+                return Results.BadRequest(new { error = keyErr });
+
+            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
+            var tempAgent = new AgentConfig
+            {
+                Id = savedAgent?.Id ?? "relay-test",
+                Name = savedAgent?.Name ?? "Relay Test",
+                Driver = AgentDriverType.OpenAiCompatible,
+                CustomBaseUrl = req.CustomBaseUrl.Trim(),
+                CustomApiKey = resolvedKey,
+                DefaultModel = savedAgent?.DefaultModel ?? "",
+                CliDefaultModel = savedAgent?.CliDefaultModel ?? ""
+            };
+
+            var (ok, statusCode, latencyMs, model, message) = await OpenAiCompatibleDriver.TestConnectionAsync(tempAgent, req.Model, ct);
+            return Results.Ok(new { ok, statusCode, latencyMs, model, message });
         });
 
         app.MapDelete("/api/agents/{id}", (string id, AppDatabase db, AcpAgentDriver acpDriver) =>
@@ -1491,6 +1547,68 @@ public static class ServerHost
         return agent is not null && DeepSeekHarness.IsAgent(agent.Id)
             ? DeepSeekHarness.DisplayModel(id, agent.AvailableModels)
             : id;
+    }
+
+    private static (bool Ok, string ApiKey, string Error) ResolveRelayKeyForPreview(
+        AppDatabase db,
+        string? agentId,
+        string targetBaseUrl,
+        string? suppliedApiKey)
+    {
+        if (!string.IsNullOrWhiteSpace(suppliedApiKey))
+            return (true, suppliedApiKey.Trim(), string.Empty);
+
+        if (!string.IsNullOrWhiteSpace(agentId) && db.GetAgent(agentId.Trim()) is { } existing &&
+            existing.Driver == AgentDriverType.OpenAiCompatible &&
+            existing.CustomApiKey.Length > 0)
+        {
+            if (!OpenAiCompatibleDriver.TryGetEndpoints(targetBaseUrl, out var nextChat, out _) ||
+                !OpenAiCompatibleDriver.TryGetEndpoints(existing.CustomBaseUrl, out var oldChat, out _) ||
+                !nextChat.AbsoluteUri.Equals(oldChat.AbsoluteUri, StringComparison.Ordinal))
+            {
+                return (false, string.Empty, "更改端点时，请填写新端点的 API Key，不可跨端点复用旧密钥。");
+            }
+            return (true, existing.CustomApiKey, string.Empty);
+        }
+
+        return (true, string.Empty, string.Empty);
+    }
+
+    private static string MakeFriendlyRelayHandle(string? name, string? baseUrl, IReadOnlyList<AgentConfig> existingAgents)
+    {
+        static string Slugify(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var sb = new System.Text.StringBuilder();
+            var prevDash = false;
+            foreach (var ch in raw.Trim().ToLowerInvariant())
+            {
+                if (ch is (>= 'a' and <= 'z') or (>= '0' and <= '9'))
+                {
+                    sb.Append(ch);
+                    prevDash = false;
+                }
+                else if (ch is '-' or '_' or '.' or ' ' && sb.Length > 0 && !prevDash)
+                {
+                    sb.Append('-');
+                    prevDash = true;
+                }
+            }
+            return sb.ToString().Trim('-');
+        }
+
+        var slug = Slugify(name);
+        if (slug.Length < 2 && Uri.TryCreate(baseUrl?.Trim(), UriKind.Absolute, out var uri))
+            slug = Slugify(uri.Host);
+        if (slug.Length > 20) slug = slug[..20].TrimEnd('-');
+        if (slug.Length < 2) slug = $"relay-{Guid.NewGuid():N}"[..14];
+
+        var used = existingAgents.Select(a => a.Handle).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var candidate = slug;
+        var suffix = 2;
+        while (!used.Add(candidate))
+            candidate = $"{slug}-{suffix++}";
+        return candidate;
     }
 
     public static string NormalizeMemberEffortOverride(string? value)

@@ -867,18 +867,34 @@ function formatAgentOptionLabel(a) {
 
 function renderAuthWarningStrip(stripEl, agent) {
   if (!stripEl) return;
-  if (!agent || agent.authStatus !== 'logged_out') {
+  if (!agent) {
+    stripEl.hidden = true;
+    stripEl.innerHTML = '';
+    return;
+  }
+  const isRelay = agent.driver === 'OpenAiCompatible';
+  const missingModel = isRelay && !String(agent.defaultModel || agent.cliDefaultModel || '').trim() && !(agent.availableModels?.length);
+  if (agent.authStatus !== 'logged_out' && !missingModel) {
     stripEl.hidden = true;
     stripEl.innerHTML = '';
     return;
   }
   stripEl.hidden = false;
-  const supportsLogin = agent.supportsNativeLogin !== false;
+  const supportsLogin = !isRelay && agent.supportsNativeLogin !== false;
+  const msg = isRelay
+    ? (missingModel && agent.authStatus === 'logged_out'
+      ? `<strong>${escapeHtml(agent.name)}</strong> 尚未配置 API Key，也未选择或拉取到可用模型。`
+      : (missingModel
+        ? `<strong>${escapeHtml(agent.name)}</strong> 尚未配置默认模型，请先在「AI 中转站」中拉取或手动填写模型 ID。`
+        : `<strong>${escapeHtml(agent.name)}</strong> 尚未配置 API Key（如该中转站需要鉴权，请前往设置填写）。`))
+    : (supportsLogin
+      ? `<strong>${escapeHtml(agent.name)}</strong> 当前尚未登录原生 CLI，也未配置 API Key，直接发送可能会失败。`
+      : `<strong>${escapeHtml(agent.name)}</strong> 请先配置 API Key。`);
   stripEl.innerHTML =
-    `<span>⚠️ <strong>${escapeHtml(agent.name)}</strong> ${supportsLogin ? '当前尚未登录原生 CLI，也未配置 API Key，直接发送可能会失败。' : '请先配置 API Key。'}</span>` +
+    `<span>⚠️ ${msg}</span>` +
     `<span class="auth-warn-actions">` +
       (supportsLogin ? `<button class="btn btn-secondary btn-xs" data-quick-login="${escapeHtml(agent.id)}" type="button">🔑 立即原生登录</button>` : '') +
-      `<button class="btn btn-ghost btn-xs" data-quick-config-agent="${escapeHtml(agent.id)}" type="button">⚙ 配置 API Key</button>` +
+      `<button class="btn btn-ghost btn-xs" data-quick-config-agent="${escapeHtml(agent.id)}" type="button">⚙ ${isRelay ? '前往中转站配置' : '配置 API Key'}</button>` +
     `</span>`;
 }
 
@@ -1221,6 +1237,15 @@ function getAgentSupportedEfforts(agent, explicitModelId) {
   }
   if (driver === 'OpenCode' || idLower === 'opencode') {
     return { mode: 'fixed', levels: ['minimal', 'low', 'medium', 'high', 'max'] };
+  }
+  if (driver === 'OpenAiCompatible') {
+    const opt = avail.find((m) => String(m.id || '').toLowerCase() === modelId.toLowerCase());
+    if (Array.isArray(opt?.supportedEfforts) && opt.supportedEfforts.length) {
+      return { mode: 'fixed', levels: opt.supportedEfforts };
+    }
+    const lower = modelId.toLowerCase();
+    const highRange = ['opus', 'max', 'o3', 'o4', 'r1', 'gpt-5', 'gpt-6'].some((kw) => lower.includes(kw));
+    return { mode: 'fixed', levels: highRange ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh'] };
   }
   if (driver === 'Acp') {
     return { mode: 'dynamic', levels: REASONING_ORDER };
@@ -5236,27 +5261,55 @@ function renderAgentCards(host, agents, relay = false) {
 
 function relayManagerCardHtml(a) {
   const id = escapeHtml(a.id);
+  const availCount = Array.isArray(a.availableModels) ? a.availableModels.length : 0;
+  const effModel = (a.defaultModel || a.cliDefaultModel || '').trim();
   const { html, isCustomSelected } = buildAgentModelOptionsHtml(a, a.defaultModel, true, '使用目录默认模型');
+  const needsModelWarn = !effModel && availCount === 0;
+  const statusTone = needsModelWarn ? ' is-warn' : '';
+  const statusBase = needsModelWarn
+    ? `${a.modelDiscoveryStatus || '尚未获取模型目录'} · ⚠ 请先拉取或手动填写模型 ID`
+    : `${a.modelDiscoveryStatus || '尚未获取模型目录'}${availCount > 0 ? ` (${availCount} 个模型)` : ''} · ${a.hasCustomApiKey ? '密钥已保存' : '未配置密钥'}`;
+
   return `<div class="agent-mgr-card" data-mgr-agent="${id}">
-    <strong>${escapeHtml(a.name)}</strong> <span class="rc-desc">@${escapeHtml(a.handle)}</span>
-    <div class="rc-desc relay-card-status" role="status">${escapeHtml(a.modelDiscoveryStatus || '尚未获取模型目录')} · ${a.hasCustomApiKey ? '密钥已保存' : '未配置密钥'}</div>
+    <div class="relay-card-head">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <strong>${escapeHtml(a.name)}</strong>
+        <span class="rc-desc">@${escapeHtml(a.handle)}</span>
+        ${availCount > 0 ? `<span class="model-count-pill">${availCount} 个模型</span>` : ''}
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <label class="checkbox-row"><input type="checkbox" data-mgr-enabled ${a.enabled ? 'checked' : ''} />启用</label>
+        ${a.hasCustomApiKey ? '<label class="checkbox-row"><input type="checkbox" data-mgr-clear-key />清除密钥</label>' : ''}
+      </div>
+    </div>
+    <div class="rc-desc relay-card-status${statusTone}" data-relay-card-status="${id}" role="status">${escapeHtml(statusBase)}</div>
+    <div class="relay-grid" style="margin-bottom:8px;">
+      <label class="relay-field">显示名称
+        <input class="input-compact" type="text" data-mgr-name value="${escapeHtml(a.name)}" placeholder="中转站名称" />
+      </label>
+      <label class="relay-field">@Handle 别名
+        <input class="input-compact" type="text" data-mgr-handle value="${escapeHtml(a.handle)}" placeholder="英文/数字/连字符，如 openrouter" />
+      </label>
+    </div>
     <div class="relay-grid">
       <label class="relay-field">API 端点地址
         <input class="input-compact" type="url" required data-mgr-baseurl value="${escapeHtml(a.customBaseUrl)}" />
       </label>
       <label class="relay-field">API Key
-        <input class="input-compact" type="password" autocomplete="off" data-mgr-apikey="${id}" placeholder="${a.hasCustomApiKey ? '留空保留现有密钥' : '填写该端点的密钥'}" />
+        <div class="relay-key-row">
+          <input class="input-compact" type="password" autocomplete="off" data-mgr-apikey="${id}" placeholder="${a.hasCustomApiKey ? '留空保留现有密钥' : '填写该端点的密钥'}" />
+          <button class="btn btn-ghost btn-xs input-eye-btn" data-mgr-toggle-key="${id}" title="显示 / 隐藏 API Key" type="button">👁</button>
+        </div>
       </label>
       <label class="relay-field">默认模型
         <select class="select-full" data-mgr-model-select="${id}">${html}</select>
       </label>
     </div>
-    <input class="input-compact" aria-label="手动输入模型 ID" data-mgr-model="${id}" value="${escapeHtml(a.defaultModel || '')}" placeholder="填写模型 ID" ${isCustomSelected ? '' : 'hidden'} />
+    <input class="input-compact" style="margin-top:6px;" aria-label="手动输入模型 ID" data-mgr-model="${id}" value="${escapeHtml(a.defaultModel || '')}" placeholder="填写模型 ID（如 gpt-4o / deepseek-chat）" ${isCustomSelected ? '' : 'hidden'} />
     <div class="agent-actions-bar">
-      <label class="checkbox-row"><input type="checkbox" data-mgr-enabled ${a.enabled ? 'checked' : ''} />启用</label>
-      ${a.hasCustomApiKey ? '<label class="checkbox-row"><input type="checkbox" data-mgr-clear-key />清除密钥</label>' : ''}
-      <button class="btn btn-secondary btn-xs" data-mgr-save="${id}" type="button">保存配置</button>
-      <button class="btn btn-ghost btn-xs" data-mgr-refresh-models="${id}" type="button">刷新模型</button>
+      <button class="btn btn-secondary btn-xs ${state.dirtyAgentIds.has(id) ? 'agent-save-dirty' : ''}" data-mgr-save="${id}" type="button">${state.dirtyAgentIds.has(id) ? '保存配置 *' : '保存配置'}</button>
+      <button class="btn btn-ghost btn-xs" data-mgr-refresh-models="${id}" type="button">🔄 拉取模型</button>
+      <button class="btn btn-ghost btn-xs" data-mgr-test-relay="${id}" type="button">⚡ 测试连接</button>
       <button class="btn btn-danger btn-xs" data-mgr-del="${id}" type="button">删除</button>
     </div>
   </div>`;
@@ -5367,8 +5420,8 @@ async function saveAgentCardConfig(id, { reloadAfter = true } = {}) {
     throw new Error('更改端点时，请填写新端点的 API Key，或勾选清除密钥。');
   }
   const readFields = () => ({
-      name: existing.name,
-      handle: existing.handle,
+      name: isRelay ? (card.querySelector('[data-mgr-name]')?.value.trim() || existing.name) : existing.name,
+      handle: isRelay ? (card.querySelector('[data-mgr-handle]')?.value.trim().replace(/^@/, '') || existing.handle) : existing.handle,
       driver: existing.driver,
       commandPath: cmdEl?.value.trim() || '',
       defaultModel: card.querySelector('[data-mgr-model]').value.trim(),
@@ -5389,9 +5442,70 @@ async function saveAgentCardConfig(id, { reloadAfter = true } = {}) {
   }
 }
 
-function confirmDiscardAgentEdits() {
+let activeConfirmResolve = null;
+
+function resolveConfirmDialog(result) {
+  const modal = $('modalConfirm');
+  if (modal) modal.hidden = true;
+  const resolve = activeConfirmResolve;
+  activeConfirmResolve = null;
+  if (resolve) resolve(!!result);
+}
+
+function showConfirmDialog({
+  title = '确认操作',
+  message = '',
+  detail = '',
+  detailMono = false,
+  confirmText = '确定',
+  cancelText = '取消',
+  danger = false
+} = {}) {
+  if (activeConfirmResolve) resolveConfirmDialog(false);
+  const modal = $('modalConfirm');
+  if (!modal) return Promise.resolve(false);
+  const iconEl = $('confirmModalIcon');
+  const titleEl = $('modalConfirmTitle');
+  const msgEl = $('confirmModalMessage');
+  const detailEl = $('confirmModalDetail');
+  const cancelBtn = $('btnConfirmCancel');
+  const okBtn = $('btnConfirmOk');
+  if (iconEl) {
+    iconEl.textContent = danger ? '!' : '?';
+    iconEl.classList.toggle('is-danger', !!danger);
+  }
+  if (titleEl) titleEl.textContent = title;
+  if (msgEl) msgEl.textContent = message;
+  if (detailEl) {
+    const hasDetail = !!String(detail || '').trim();
+    detailEl.hidden = !hasDetail;
+    detailEl.textContent = hasDetail ? String(detail) : '';
+    detailEl.classList.toggle('is-mono', !!detailMono);
+  }
+  if (cancelBtn) cancelBtn.textContent = cancelText;
+  if (okBtn) {
+    okBtn.textContent = confirmText;
+    okBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
+  }
+  modal.hidden = false;
+  requestAnimationFrame(() => {
+    (danger ? cancelBtn : okBtn)?.focus({ preventScroll: true });
+  });
+  return new Promise((resolve) => {
+    activeConfirmResolve = resolve;
+  });
+}
+
+async function confirmDiscardAgentEdits() {
   if (state.dirtyAgentIds.size === 0) return true;
-  return window.confirm(`有 ${state.dirtyAgentIds.size} 个智能体的配置修改尚未保存（点击右下角“保存设置”可一并保存），确定放弃并关闭吗？`);
+  return await showConfirmDialog({
+    title: '放弃未保存的修改',
+    message: `有 ${state.dirtyAgentIds.size} 个智能体的配置修改尚未保存，确定放弃并关闭吗？`,
+    detail: '如需保留修改，请取消后点击右下角「保存设置」一并保存。',
+    confirmText: '放弃修改',
+    cancelText: '继续编辑',
+    danger: true
+  });
 }
 
 async function runCliInstallStream(agentId, upgrade = false) {
@@ -5771,7 +5885,7 @@ function scrollTeamCardIntoView(teamId, { flash = false } = {}) {
 
 async function duplicateTeamPreset(teamId, triggerBtn = null) {
   if (isDuplicatingTeam) return;
-  if (!confirmDiscardTeamEdits()) return;
+  if (!(await confirmDiscardTeamEdits())) return;
   const t = state.presets.find((x) => x.id === teamId);
   if (!t) return;
 
@@ -5844,9 +5958,15 @@ async function openTeamsModal(selectTeamId = null) {
   syncTeamEditorStateUI();
 }
 
-function confirmDiscardTeamEdits() {
+async function confirmDiscardTeamEdits() {
   if (!state.teamEditorDirty) return true;
-  return window.confirm('当前团队有未保存的修改，是否放弃并切换？');
+  return await showConfirmDialog({
+    title: '放弃未保存的团队修改',
+    message: '当前团队有未保存的修改，确定放弃并切换吗？',
+    confirmText: '放弃修改',
+    cancelText: '继续编辑',
+    danger: true
+  });
 }
 
 function renderTeamsManagerList() {
@@ -6117,7 +6237,16 @@ async function cleanupSingleWorktree(wtPath, branchName) {
 async function pruneOrphanWorktrees() {
   const ws = currentWorkspacePath();
   const candidates = [...worktreePreview];
-  if (!candidates.length || !window.confirm(`清理以下 ${candidates.length} 个已合并工作树？\n\n${candidates.join('\n')}`)) return;
+  if (!candidates.length) return;
+  const confirmed = await showConfirmDialog({
+    title: '清理已合并工作树',
+    message: `确定清理以下 ${candidates.length} 个已合并工作树吗？`,
+    detail: candidates.join('\n'),
+    detailMono: true,
+    confirmText: '确认清理',
+    danger: true
+  });
+  if (!confirmed) return;
   const res = await api('/api/git/worktrees/prune-orphans', {
     method: 'POST',
     body: JSON.stringify({ workspacePath: ws, deleteMergedBranches: true, candidates })
@@ -7595,8 +7724,8 @@ function bindEvents() {
     editorPane.addEventListener('change', onTeamFieldDirty);
   }
   if ($('btnNewTeamForm')) {
-    $('btnNewTeamForm').onclick = () => {
-      if (!confirmDiscardTeamEdits()) return;
+    $('btnNewTeamForm').onclick = async () => {
+      if (!(await confirmDiscardTeamEdits())) return;
       resetTeamEditor();
       renderTeamsManagerList();
       $('teamEditName')?.focus();
@@ -7671,7 +7800,7 @@ function bindEvents() {
       if (card) {
         const id = card.dataset.teamSelect;
         if (id === state.editingTeamId) return;
-        if (!confirmDiscardTeamEdits()) return;
+        if (!(await confirmDiscardTeamEdits())) return;
         const t = state.presets.find((x) => x.id === id);
         if (t) loadTeamIntoEditor(t, false);
       }
@@ -7947,9 +8076,32 @@ function bindEvents() {
 
   const tryCloseModal = (modalEl) => {
     if (!modalEl || modalEl.hidden) return false;
-    if (modalEl.id === 'modalTeams' && !confirmDiscardTeamEdits()) return false;
+    if (modalEl.id === 'modalConfirm') {
+      resolveConfirmDialog(false);
+      return true;
+    }
+    if (modalEl.id === 'modalTeams' && state.teamEditorDirty) {
+      if (!$('modalConfirm').hidden) return true;
+      confirmDiscardTeamEdits().then((ok) => {
+        if (ok && !modalEl.hidden) {
+          state.teamEditorDirty = false;
+          modalEl.hidden = true;
+        }
+      });
+      return true;
+    }
+    if (modalEl.id === 'modalSettings' && state.dirtyAgentIds.size > 0) {
+      if (!$('modalConfirm').hidden) return true;
+      confirmDiscardAgentEdits().then((ok) => {
+        if (ok && !modalEl.hidden) {
+          state.dirtyAgentIds.clear();
+          applyAppearanceSettings();
+          modalEl.hidden = true;
+        }
+      });
+      return true;
+    }
     if (modalEl.id === 'modalSettings') {
-      if (!confirmDiscardAgentEdits()) return false;
       state.dirtyAgentIds.clear();
       applyAppearanceSettings();
     }
@@ -8103,6 +8255,9 @@ function bindEvents() {
       tryCloseModal($(btn.dataset.close));
     };
   });
+
+  if ($('btnConfirmOk')) $('btnConfirmOk').onclick = () => resolveConfirmDialog(true);
+  if ($('btnConfirmCancel')) $('btnConfirmCancel').onclick = () => resolveConfirmDialog(false);
 
   // Close prompt actions
   $('btnConfirmMinimize').onclick = async () => {
@@ -8763,7 +8918,15 @@ function bindEvents() {
   $('btnDeleteCp').onclick = async () => {
     const id = state.activeId;
     const cp = state.pendingCheckpointId;
-    if (!id || !cp || !window.confirm('回收选中快照？之后将无法再从此快照还原文件。')) return;
+    if (!id || !cp) return;
+    const confirmed = await showConfirmDialog({
+      title: '回收快照',
+      message: '确定回收选中快照吗？',
+      detail: '回收后将无法再从此快照还原文件。',
+      confirmText: '确认回收',
+      danger: true
+    });
+    if (!confirmed) return;
     await api(`/api/conversations/${id}/checkpoints/${cp}`, { method: 'DELETE' });
     if (id !== state.activeId) return;
     state.detail.checkpoints = state.detail.checkpoints.filter(x => x.id !== cp);
@@ -9304,10 +9467,62 @@ function bindEvents() {
     const refreshModelsBtn = e.target.closest('[data-mgr-refresh-models]');
     if (refreshModelsBtn) {
       const id = refreshModelsBtn.dataset.mgrRefreshModels;
-      if (e.currentTarget.id === 'relayManagerList' && state.dirtyAgentIds.has(id)) {
-        showToast('请先保存端点和密钥，再刷新模型。', 'error');
+      const isRelayHost = e.currentTarget.id === 'relayManagerList';
+      const card = document.querySelector(`[data-mgr-agent="${CSS.escape(id)}"]`);
+      if (isRelayHost && state.dirtyAgentIds.has(id) && card) {
+        const endpointEl = card.querySelector('[data-mgr-baseurl]');
+        const keyEl = card.querySelector('[data-mgr-apikey]');
+        const selEl = card.querySelector(`[data-mgr-model-select="${CSS.escape(id)}"]`);
+        const mdlInp = card.querySelector(`[data-mgr-model="${CSS.escape(id)}"]`);
+        const statusEl = card.querySelector(`[data-relay-card-status="${CSS.escape(id)}"]`);
+        if (endpointEl && !endpointEl.reportValidity()) return;
+        refreshModelsBtn.disabled = true;
+        if (statusEl) { statusEl.className = 'rc-desc relay-card-status'; statusEl.textContent = '正在按当前输入预览拉取模型目录…'; }
+        try {
+          const suppliedKey = card.querySelector('[data-mgr-clear-key]')?.checked ? '' : (keyEl?.value?.trim() || null);
+          const res = await api('/api/relays/probe-models', {
+            method: 'POST',
+            body: JSON.stringify({
+              customBaseUrl: endpointEl?.value.trim() || '',
+              customApiKey: suppliedKey,
+              agentId: id
+            })
+          });
+          const models = res?.models || [];
+          if (selEl) {
+            const curVal = mdlInp?.value.trim() || '';
+            const fakeAgent = { id, availableModels: models, defaultModel: curVal, cliDefaultModel: models[0]?.id || '' };
+            const { html, isCustomSelected } = buildAgentModelOptionsHtml(fakeAgent, curVal, true, '使用目录默认模型');
+            selEl.innerHTML = html;
+            if (!curVal && models.length > 0 && mdlInp) {
+              mdlInp.value = models[0].id;
+              selEl.value = models[0].id;
+              mdlInp.hidden = true;
+            } else if (mdlInp) {
+              mdlInp.hidden = !isCustomSelected;
+            }
+            syncCustomSelect(selEl);
+          }
+          const msgText = res?.ok
+            ? `已预览拉取 ${models.length} 个模型（${res.latencyMs}ms），请点击「保存配置」生效`
+            : `${res?.status || '未拉取到模型'}`;
+          if (statusEl) {
+            statusEl.className = `rc-desc relay-card-status ${res?.ok ? 'is-ok' : 'is-warn'}`;
+            statusEl.textContent = msgText;
+          }
+          showToast(msgText, res?.ok ? 'info' : 'error');
+        } catch (err) {
+          if (statusEl) {
+            statusEl.className = 'rc-desc relay-card-status is-err';
+            statusEl.textContent = err.message || '预览拉取失败';
+          }
+          showToast(err.message || '刷新模型失败。', 'error');
+        } finally {
+          refreshModelsBtn.disabled = false;
+        }
         return;
       }
+
       refreshModelsBtn.disabled = true;
       try {
         const updated = await api(`/api/agents/${encodeURIComponent(id)}/refresh-models`, { method: 'POST' });
@@ -9321,6 +9536,47 @@ function bindEvents() {
         showToast(err.message || '刷新模型失败。', 'error');
       } finally {
         refreshModelsBtn.disabled = false;
+      }
+      return;
+    }
+
+    const testRelayBtn = e.target.closest('[data-mgr-test-relay]');
+    if (testRelayBtn) {
+      const id = testRelayBtn.dataset.mgrTestRelay;
+      const card = document.querySelector(`[data-mgr-agent="${CSS.escape(id)}"]`);
+      if (!card) return;
+      const endpointEl = card.querySelector('[data-mgr-baseurl]');
+      const keyEl = card.querySelector('[data-mgr-apikey]');
+      const mdlInp = card.querySelector(`[data-mgr-model="${CSS.escape(id)}"]`);
+      const statusEl = card.querySelector(`[data-relay-card-status="${CSS.escape(id)}"]`);
+      if (endpointEl && !endpointEl.reportValidity()) return;
+
+      testRelayBtn.disabled = true;
+      if (statusEl) { statusEl.className = 'rc-desc relay-card-status'; statusEl.textContent = '正在测试连接…'; }
+      try {
+        const suppliedKey = card.querySelector('[data-mgr-clear-key]')?.checked ? '' : (keyEl?.value?.trim() || null);
+        const res = await api('/api/relays/test-connection', {
+          method: 'POST',
+          body: JSON.stringify({
+            customBaseUrl: endpointEl?.value.trim() || '',
+            customApiKey: suppliedKey,
+            model: mdlInp?.value.trim() || '',
+            agentId: id
+          })
+        });
+        if (statusEl) {
+          statusEl.className = `rc-desc relay-card-status ${res?.ok ? 'is-ok' : 'is-err'}`;
+          statusEl.textContent = res?.message || (res?.ok ? '连接成功' : '连接失败');
+        }
+        showToast(res?.message || (res?.ok ? '连接成功' : '连接失败'), res?.ok ? 'info' : 'error');
+      } catch (err) {
+        if (statusEl) {
+          statusEl.className = 'rc-desc relay-card-status is-err';
+          statusEl.textContent = err.message || '测试连接失败';
+        }
+        showToast(err.message || '测试连接失败', 'error');
+      } finally {
+        testRelayBtn.disabled = false;
       }
       return;
     }
@@ -9342,7 +9598,17 @@ function bindEvents() {
       }
     } else if (delBtn) {
       const id = delBtn.dataset.mgrDel;
-      if (e.currentTarget.id === 'relayManagerList' && !window.confirm('删除此中转站配置及其密钥？')) return;
+      if (e.currentTarget.id === 'relayManagerList') {
+        const relayName = state.agents.find(a => a.id === id)?.name || id;
+        const confirmed = await showConfirmDialog({
+          title: '删除中转站配置',
+          message: `确定删除中转站「${relayName}」及其已保存的密钥吗？`,
+          detail: '删除后无法恢复，引用该中转站的角色需重新选择模型或智能体。',
+          confirmText: '确认删除',
+          danger: true
+        });
+        if (!confirmed) return;
+      }
       try {
         await api('/api/agents/' + encodeURIComponent(id), { method: 'DELETE' });
         state.dirtyAgentIds.delete(id);
@@ -9385,35 +9651,159 @@ function bindEvents() {
     host.addEventListener('input', markAgentCardDirty);
     host.addEventListener('change', handleAgentModelChange);
   }
-  $('relayForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const button = $('btnAddRelay');
-    if (button.disabled) return;
+  const validateRelayFormEndpoint = () => {
     const endpoint = $('relayEndpoint');
     const status = $('relayFormStatus');
     let url;
     try { url = new URL(endpoint.value.trim()); } catch {}
     if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) {
+      status.className = 'rc-desc relay-form-status is-err';
       status.textContent = '请输入有效的 HTTP(S) 端点，密钥请单独填写。';
       endpoint.setAttribute('aria-invalid', 'true');
       endpoint.focus();
-      return;
+      return null;
     }
     endpoint.removeAttribute('aria-invalid');
+    return url;
+  };
+
+  if ($('btnToggleRelayKey') && $('relayApiKey')) {
+    $('btnToggleRelayKey').onclick = () => {
+      const inp = $('relayApiKey');
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      $('btnToggleRelayKey').textContent = show ? '🙈' : '👁';
+    };
+  }
+
+  if ($('relayModelSelect') && $('relayModel')) {
+    $('relayModelSelect').addEventListener('change', () => {
+      const val = $('relayModelSelect').value;
+      if (val === '__custom__') {
+        $('relayModel').focus();
+      } else {
+        $('relayModel').value = val;
+      }
+    });
+    $('relayModel').addEventListener('input', () => {
+      const val = $('relayModel').value.trim();
+      const sel = $('relayModelSelect');
+      if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+      else sel.value = val ? '__custom__' : '';
+      syncCustomSelect(sel);
+    });
+  }
+
+  if ($('btnProbeRelayModels')) {
+    $('btnProbeRelayModels').onclick = async () => {
+      const url = validateRelayFormEndpoint();
+      if (!url) return;
+      const btn = $('btnProbeRelayModels');
+      const status = $('relayFormStatus');
+      btn.disabled = true;
+      status.className = 'rc-desc relay-form-status';
+      status.textContent = '正在从 /models 拉取可用模型…';
+      try {
+        const res = await api('/api/relays/probe-models', {
+          method: 'POST',
+          body: JSON.stringify({
+            customBaseUrl: url.href,
+            customApiKey: $('relayApiKey').value.trim() || null
+          })
+        });
+        const models = res?.models || [];
+        const sel = $('relayModelSelect');
+        if (sel) {
+          const typed = $('relayModel').value.trim();
+          const fakeAgent = { id: 'relay-preview', availableModels: models, defaultModel: typed, cliDefaultModel: models[0]?.id || '' };
+          sel.innerHTML = buildAgentModelOptionsHtml(fakeAgent, typed, true, '自动使用目录首个模型').html;
+          if (!typed && models.length > 0) {
+            sel.value = models[0].id;
+            $('relayModel').value = models[0].id;
+          }
+          syncCustomSelect(sel);
+        }
+        status.className = `rc-desc relay-form-status ${res?.ok ? 'is-ok' : 'is-warn'}`;
+        status.textContent = res?.ok
+          ? `✅ 已拉取 ${models.length} 个模型（${res.latencyMs}ms），可在上方「默认模型」中选择后添加`
+          : `⚠️ ${res?.status || '未能拉取模型目录'}`;
+      } catch (err) {
+        status.className = 'rc-desc relay-form-status is-err';
+        status.textContent = err.message || '拉取模型失败';
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  if ($('btnTestRelayConn')) {
+    $('btnTestRelayConn').onclick = async () => {
+      const url = validateRelayFormEndpoint();
+      if (!url) return;
+      const btn = $('btnTestRelayConn');
+      const status = $('relayFormStatus');
+      btn.disabled = true;
+      status.className = 'rc-desc relay-form-status';
+      status.textContent = '正在向中转站发送测试请求…';
+      try {
+        const res = await api('/api/relays/test-connection', {
+          method: 'POST',
+          body: JSON.stringify({
+            customBaseUrl: url.href,
+            customApiKey: $('relayApiKey').value.trim() || null,
+            model: $('relayModel').value.trim() || ''
+          })
+        });
+        status.className = `rc-desc relay-form-status ${res?.ok ? 'is-ok' : 'is-err'}`;
+        status.textContent = (res?.ok ? '✅ ' : '❌ ') + (res?.message || (res?.ok ? '连接成功' : '连接失败'));
+      } catch (err) {
+        status.className = 'rc-desc relay-form-status is-err';
+        status.textContent = err.message || '测试连接失败';
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
+  $('relayForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const button = $('btnAddRelay');
+    if (button.disabled) return;
+    const status = $('relayFormStatus');
+    const url = validateRelayFormEndpoint();
+    if (!url) return;
     const name = $('relayName').value.trim() || url.hostname;
+    const handle = $('relayHandle')?.value.trim().replace(/^@/, '') || '';
+    const modelVal = $('relayModel').value.trim();
     button.disabled = true;
+    status.className = 'rc-desc relay-form-status';
     status.textContent = '正在保存并获取模型目录…';
     try {
       const relay = await api('/api/agents', {
         method: 'POST',
-        body: JSON.stringify({ name, driver: 'OpenAiCompatible', customBaseUrl: url.href,
-          customApiKey: $('relayApiKey').value.trim(), defaultModel: $('relayModel').value.trim(), enabled: true })
+        body: JSON.stringify({
+          name,
+          handle,
+          driver: 'OpenAiCompatible',
+          customBaseUrl: url.href,
+          customApiKey: $('relayApiKey').value.trim(),
+          defaultModel: modelVal,
+          enabled: true
+        })
       });
       e.target.reset();
+      if ($('relayApiKey')) $('relayApiKey').type = 'password';
+      if ($('btnToggleRelayKey')) $('btnToggleRelayKey').textContent = '👁';
+      if ($('relayModelSelect')) {
+        $('relayModelSelect').innerHTML = '<option value="">自动使用目录首个模型</option><option value="__custom__">✎ 手动输入模型 ID…</option>';
+        syncCustomSelect($('relayModelSelect'));
+      }
+      status.className = `rc-desc relay-form-status ${relay?.availableModels?.length || relay?.defaultModel ? 'is-ok' : 'is-warn'}`;
       status.textContent = '已添加 ' + relay.name + '。' + (relay.modelDiscoveryStatus || '');
       await loadAgents();
       renderAgentManagerList();
     } catch (err) {
+      status.className = 'rc-desc relay-form-status is-err';
       status.textContent = err.message || '添加失败，请检查端点后重试。';
     } finally {
       button.disabled = false;

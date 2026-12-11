@@ -415,3 +415,16 @@ public sealed record SseEvent(
     string Type,
     object Payload
 );
+
+public sealed record ProbeRelayModelsRequest(
+    string CustomBaseUrl,
+    string? CustomApiKey = null,
+    string? AgentId = null
+);
+
+public sealed record TestRelayConnectionRequest(
+    string CustomBaseUrl,
+    string? CustomApiKey = null,
+    string? Model = null,
+    string? AgentId = null
+);

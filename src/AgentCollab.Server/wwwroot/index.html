@@ -916,19 +916,37 @@
               </label>
               <div id="relayEndpointHint" class="rc-desc">可填写 Base URL 或完整的 /chat/completions 地址。</div>
               <label class="relay-field" for="relayApiKey">API Key
-                <input id="relayApiKey" class="input-compact" type="password" autocomplete="off" placeholder="粘贴该端点对应的 API Key" />
+                <div class="relay-key-row">
+                  <input id="relayApiKey" class="input-compact" type="password" autocomplete="off" placeholder="粘贴该端点对应的 API Key" />
+                  <button id="btnToggleRelayKey" class="btn btn-ghost btn-xs input-eye-btn" title="显示 / 隐藏 API Key" type="button">👁</button>
+                </div>
               </label>
               <div class="rc-desc">密钥在本地加密保存；仅在服务不要求鉴权时留空。</div>
               <div class="relay-grid">
                 <label class="relay-field" for="relayName">显示名称（选填）
                   <input id="relayName" class="input-compact" placeholder="默认使用端点域名" />
                 </label>
-                <label class="relay-field" for="relayModel">默认模型 ID（选填）
-                  <input id="relayModel" class="input-compact" placeholder="留空则尝试从模型目录选择" />
+                <label class="relay-field" for="relayHandle">@Handle 别名（选填）
+                  <input id="relayHandle" class="input-compact" placeholder="默认按名称或域名生成" />
                 </label>
               </div>
-              <div><button id="btnAddRelay" class="btn btn-primary btn-xs" type="submit">添加中转站</button></div>
-              <div id="relayFormStatus" class="rc-desc" role="status"></div>
+              <div class="relay-grid">
+                <label class="relay-field" for="relayModelSelect">默认模型（选填，可先点下方拉取模型）
+                  <select id="relayModelSelect" class="select-full">
+                    <option value="">自动使用目录首个模型</option>
+                    <option value="__custom__">✎ 手动输入模型 ID…</option>
+                  </select>
+                </label>
+                <label class="relay-field" for="relayModel">模型 ID（支持直接填写）
+                  <input id="relayModel" class="input-compact" placeholder="例如 gpt-4o / deepseek-chat，留空则自动选取" />
+                </label>
+              </div>
+              <div class="relay-form-actions">
+                <button id="btnProbeRelayModels" class="btn btn-secondary btn-xs" type="button">🔄 拉取模型</button>
+                <button id="btnTestRelayConn" class="btn btn-ghost btn-xs" type="button">⚡ 测试连接</button>
+                <button id="btnAddRelay" class="btn btn-primary btn-xs" type="submit">添加中转站</button>
+              </div>
+              <div id="relayFormStatus" class="rc-desc relay-form-status" role="status"></div>
             </form>
             <div class="settings-group-title">已保存的中转站</div>
             <p id="relayEmpty" class="rc-desc">尚未添加中转站。填入上方端点和对应密钥即可开始。</p>
@@ -1185,6 +1203,27 @@
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" data-close="modalSearch" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Unified In-App Confirmation -->
+  <div id="modalConfirm" class="modal-backdrop modal-confirm-backdrop" hidden>
+    <div class="modal-card modal-confirm-card">
+      <div class="modal-header">
+        <div class="confirm-header-title">
+          <span id="confirmModalIcon" class="confirm-modal-icon" aria-hidden="true">!</span>
+          <h2 id="modalConfirmTitle">确认操作</h2>
+        </div>
+        <button class="icon-btn" data-close="modalConfirm" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMessage" class="confirm-modal-desc"></p>
+        <div id="confirmModalDetail" class="confirm-modal-detail" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btnConfirmCancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="btnConfirmOk" class="btn btn-danger" type="button">确定</button>
       </div>
     </div>
   </div>

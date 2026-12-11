@@ -51,4 +51,191 @@ public class OpenAiCompatibleDriverTests
     [InlineData("https://relay.example/custom/chat/completions?api-version=1", "https://relay.example/custom/chat/completions?api-version=1")]
     public void EndpointNormalization_SupportsBaseAndFullEndpoint(string input, string expected) =>
         Assert.Equal(expected, OpenAiCompatibleDriver.GetEndpoint(input));
+
+    [Fact]
+    public async Task RunTurnAsync_StreamsReasoningTokensUsageAndPassesEffort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string? capturedBody = null;
+
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            capturedBody = await ReadHttpBodyAsync(stream);
+            var sse =
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step1 \"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step2\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n" +
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":123,\"completion_tokens\":45}}\n\n" +
+                "data: [DONE]\n\n";
+            await WriteHttpResponseAsync(stream, "200 OK", "text/event-stream", sse);
+        });
+
+        var agent = CreateTestAgent(port, "gpt-5-codex");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token, ReasoningEffort: "high"))
+            .ToListAsync();
+        await server;
+
+        Assert.NotNull(capturedBody);
+        Assert.Contains("\"reasoning_effort\":\"high\"", capturedBody);
+        Assert.Contains("\"include_usage\":true", capturedBody);
+        Assert.Contains(events, e => e.Kind == AgentEventKind.Phase && e.Text == "thinking");
+        Assert.Contains(events, e => e.Kind == AgentEventKind.ThinkingDelta && e.Text == "step1 ");
+        Assert.Contains(events, e => e.Kind == AgentEventKind.ThinkingDelta && e.Text == "step2");
+        Assert.Contains(events, e => e.Kind == AgentEventKind.TextDelta && e.Text == "final answer");
+        var done = Assert.Single(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Equal(123, done.InputTokens);
+        Assert.Equal(45, done.OutputTokens);
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_AutoEffortOmitsReasoningEffortAndSupportsJsonFallback()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string? capturedBody = null;
+
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            capturedBody = await ReadHttpBodyAsync(stream);
+            var json = "{\"choices\":[{\"message\":{\"reasoning_content\":\"non-stream thought\",\"content\":\"non-stream reply\"}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22}}";
+            await WriteHttpResponseAsync(stream, "200 OK", "application/json", json);
+        });
+
+        var agent = CreateTestAgent(port, "gpt-4o");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token, ReasoningEffort: "auto"))
+            .ToListAsync();
+        await server;
+
+        Assert.NotNull(capturedBody);
+        Assert.DoesNotContain("reasoning_effort", capturedBody);
+        Assert.Contains(events, e => e.Kind == AgentEventKind.ThinkingDelta && e.Text == "non-stream thought");
+        Assert.Contains(events, e => e.Kind == AgentEventKind.TextDelta && e.Text == "non-stream reply");
+        var done = Assert.Single(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Equal(11, done.InputTokens);
+        Assert.Equal(22, done.OutputTokens);
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_RetriesWithoutOptionalParamsOn400AndEncodesImages()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var bodies = new List<string>();
+
+        var tempImg = Path.Combine(Path.GetTempPath(), $"chorus-img-{Guid.NewGuid():N}.png");
+        await File.WriteAllBytesAsync(tempImg, new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
+
+        try
+        {
+            var server = Task.Run(async () =>
+            {
+                for (var attempt = 0; attempt < 2; attempt++)
+                {
+                    using var client = await listener.AcceptTcpClientAsync();
+                    await using var stream = client.GetStream();
+                    bodies.Add(await ReadHttpBodyAsync(stream));
+                    if (attempt == 0)
+                    {
+                        await WriteHttpResponseAsync(stream, "400 Bad Request", "application/json", "{\"error\":{\"message\":\"unknown parameter reasoning_effort\"}}");
+                    }
+                    else
+                    {
+                        var sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok after retry\"}}]}\n\ndata: [DONE]\n\n";
+                        await WriteHttpResponseAsync(stream, "200 OK", "text/event-stream", sse);
+                    }
+                }
+            });
+
+            var agent = CreateTestAgent(port, "o3-mini");
+            var attachments = new List<AttachmentRef>
+            {
+                new("att-1", "sample.png", tempImg, "/api/attachments/att-1", "image")
+            };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var events = await new OpenAiCompatibleDriver()
+                .RunTurnAsync(new AgentRunRequest("test", agent, "describe image", ".", null, timeout.Token, ReasoningEffort: "high", Attachments: attachments))
+                .ToListAsync();
+            await server;
+
+            Assert.Equal(2, bodies.Count);
+            Assert.Contains("\"reasoning_effort\":\"high\"", bodies[0]);
+            Assert.Contains("\"include_usage\":true", bodies[0]);
+            Assert.DoesNotContain("reasoning_effort", bodies[1]);
+            Assert.DoesNotContain("stream_options", bodies[1]);
+            Assert.Contains("\"type\":\"image_url\"", bodies[1]);
+            Assert.Contains("data:image/png;base64,", bodies[1]);
+            Assert.Contains(events, e => e.Kind == AgentEventKind.TextDelta && e.Text == "ok after retry");
+            Assert.Equal(AgentEventKind.TurnCompleted, events[^1].Kind);
+        }
+        finally
+        {
+            if (File.Exists(tempImg)) File.Delete(tempImg);
+        }
+    }
+
+    private static AgentConfig CreateTestAgent(int port, string model) => new()
+    {
+        Id = "relay-test",
+        Name = "Relay",
+        Handle = "relay",
+        Driver = AgentDriverType.OpenAiCompatible,
+        DefaultModel = model,
+        CustomBaseUrl = $"http://127.0.0.1:{port}/v1",
+        CustomApiKey = "sk-test-key"
+    };
+
+    private static async Task<string> ReadHttpBodyAsync(NetworkStream stream)
+    {
+        var buffer = new byte[8192];
+        var sb = new StringBuilder();
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer);
+            if (read <= 0) break;
+            sb.Append(Encoding.UTF8.GetString(buffer, 0, read));
+            var text = sb.ToString();
+            var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (headerEnd < 0) continue;
+
+            var headers = text[..headerEnd];
+            var body = text[(headerEnd + 4)..];
+            var contentLength = 0;
+            foreach (var line in headers.Split("\r\n"))
+            {
+                if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(line["Content-Length:".Length..].Trim(), out var len))
+                {
+                    contentLength = len;
+                }
+            }
+
+            if (Encoding.UTF8.GetByteCount(body) >= contentLength)
+                return body;
+        }
+        return string.Empty;
+    }
+
+    private static async Task WriteHttpResponseAsync(NetworkStream stream, string status, string contentType, string body)
+    {
+        var payload = Encoding.UTF8.GetBytes(body);
+        var header = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 {status}\r\n" +
+            $"Content-Type: {contentType}\r\n" +
+            $"Content-Length: {payload.Length}\r\n" +
+            "Connection: close\r\n\r\n");
+        await stream.WriteAsync(header);
+        await stream.WriteAsync(payload);
+    }
 }

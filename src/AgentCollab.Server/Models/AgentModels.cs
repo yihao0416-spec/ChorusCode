@@ -134,7 +134,8 @@ public sealed record AgentRunRequest(
     string? PermissionPolicy = null,
     string? MemberId = null,
     string? FreshSessionPrompt = null,
-    string? ReasoningEffort = null
+    string? ReasoningEffort = null,
+    IReadOnlyList<AttachmentRef>? Attachments = null
 );
 
 public sealed record ToolCallEntry

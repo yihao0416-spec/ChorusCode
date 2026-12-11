@@ -1655,6 +1655,7 @@ public sealed partial class GroupChatOrchestrator
         var thinkingCarry = new StringBuilder();
         var effectiveEffort = ReasoningEffortResolver.ResolveEffectiveRequestedEffort(
             appSettings, effectiveAgent, member.ReasoningEffortOverride);
+        var trustedImages = ExtractTrustedUserImages(deltaMessages);
         var runReq = new AgentRunRequest(
             ConversationId: conv.Id,
             Agent: effectiveAgent,
@@ -1665,7 +1666,8 @@ public sealed partial class GroupChatOrchestrator
             PermissionPolicy: policy,
             MemberId: member.Id,
             FreshSessionPrompt: freshPrompt,
-            ReasoningEffort: effectiveEffort
+            ReasoningEffort: effectiveEffort,
+            Attachments: trustedImages
         );
 
         var sawToolSinceLastText = false;
@@ -1892,6 +1894,34 @@ public sealed partial class GroupChatOrchestrator
         }
 
         return sb.ToString().TrimEnd();
+    }
+
+    private List<AttachmentRef> ExtractTrustedUserImages(List<ChatMessage> deltaMessages)
+    {
+        var lastUser = deltaMessages.LastOrDefault(m => m.SenderType == "user" && !string.IsNullOrWhiteSpace(m.AttachmentsJson));
+        if (lastUser is null) return [];
+        try
+        {
+            var atts = JsonSerializer.Deserialize<List<AttachmentRef>>(lastUser.AttachmentsJson, JsonOpts);
+            if (atts is null || atts.Count == 0) return [];
+            var result = new List<AttachmentRef>();
+            foreach (var att in atts)
+            {
+                if (!string.Equals(att.Kind, "image", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(att.LocalPath))
+                    continue;
+                if (Path.IsPathFullyQualified(att.LocalPath))
+                {
+                    var stored = _workspaceTools.ResolveAttachmentPath(Path.GetFileName(att.LocalPath));
+                    if (string.Equals(stored, Path.GetFullPath(att.LocalPath), StringComparison.OrdinalIgnoreCase) && File.Exists(stored))
+                        result.Add(att);
+                }
+            }
+            return result;
+        }
+        catch
+        {
+            return [];
+        }
     }
 
     private static string SummarizeToolCallsForContext(string toolCallsJson)
