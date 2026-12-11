@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgentCollab.Server/AgentCollab.Server.csproj" />
+    <Project Path="src/ChorusCode.Desktop/ChorusCode.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgentCollab.Tests/AgentCollab.Tests.csproj" />
+  </Folder>
+</Solution>

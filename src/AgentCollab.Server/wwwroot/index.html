@@ -1,0 +1,1182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChorusCode · 多智能体协同工作台</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auroraLayer" class="aurora-layer" aria-hidden="true">
+    <div class="aurora-blob b1"></div>
+    <div class="aurora-blob b2"></div>
+    <div class="aurora-blob b3"></div>
+    <div class="aurora-blob b4"></div>
+  </div>
+  <canvas id="bgParticleCanvas" aria-hidden="true"></canvas>
+  <input id="imageFileInput" type="file" accept="image/*" multiple hidden />
+
+  <div id="appShell" class="app-shell drawer-collapsed">
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand drag-region">
+        <div class="brand-nebula" aria-hidden="true"></div>
+        <div class="brand-left">
+          <button id="btnToggleSidebar" class="icon-btn" title="收起侧边栏" type="button">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
+          </button>
+          <button id="btnBrandHome" class="brand-identity" title="返回新建协同页" type="button">
+            <img src="/assets/logo.png" alt="ChorusCode" class="brand-logo" onerror="this.style.display='none'" />
+            <span class="brand-title">ChorusCode</span>
+          </button>
+        </div>
+        <div class="brand-nav">
+          <button id="btnNavBack" class="icon-btn icon-btn-sm" title="上一个会话" type="button" disabled>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+          </button>
+          <button id="btnNavForward" class="icon-btn icon-btn-sm" title="下一个会话" type="button" disabled>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-search-row">
+        <div class="search-input-wrap">
+          <svg class="search-ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+          <input id="convSearchInput" class="search-input" type="text" placeholder="筛选会话" />
+        </div>
+        <button id="btnGlobalSearch" class="icon-btn" title="全局全文搜索消息 (Ctrl+Shift+F)" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 6H3"/><path d="M10 12H3"/><path d="M10 18H3"/><circle cx="17" cy="15" r="3"/><path d="m21 19-1.9-1.9"/></svg>
+        </button>
+        <button id="btnPickDefaultWs" class="icon-btn" title="选择默认项目目录" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z"/></svg>
+        </button>
+        <button id="btnNewDirect" class="icon-btn" title="新建单聊会话" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M12 7v6"/><path d="M9 10h6"/></svg>
+        </button>
+        <button id="btnNewGroup" class="icon-btn" title="新建协同群聊" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
+        </button>
+      </div>
+      <div id="sidebarWsActionRow" class="sidebar-ws-action-row">
+        <button id="btnSidebarAddWorkspace" class="btn btn-secondary btn-xs sidebar-add-ws-btn" title="添加或新建工作区目录到左侧列表" type="button">+ 添加工作区</button>
+        <button id="btnSidebarNewDirect" class="btn btn-secondary btn-xs" title="直接新建一个无弹窗单聊草稿" type="button">+ 新单聊</button>
+      </div>
+
+      <div class="conv-scroll" id="convScroll">
+        <div id="teamQuickSection" class="team-quick-section">
+          <div class="section-header">
+            <button id="btnToggleTeamsSection" class="section-toggle-btn" type="button">
+              <span id="teamsSectionChevron">▾</span>
+              <span>团队</span>
+            </button>
+            <button id="btnOpenTeamsModal" class="text-btn" type="button" title="管理团队配置">+ 管理</button>
+          </div>
+          <div id="teamQuickList" class="team-quick-list"></div>
+        </div>
+        <div id="convEmptyNotice" class="conv-empty-notice" hidden>暂无工作区</div>
+        <div id="workspacesSection">
+          <div class="section-header">
+            <span>工作区 (<span id="sidebarWsCount">0</span>)</span>
+            <button id="btnToggleAllWorkspaces" class="text-btn" type="button" title="展开或折叠全部工作区">折叠全部</button>
+          </div>
+          <div id="workspacesTree" class="workspaces-tree"></div>
+        </div>
+      </div>
+
+      <div class="sidebar-dock">
+        <div class="dock-left">
+          <button id="btnOpenSettings" class="icon-btn" title="设置" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button id="btnManageAgents" class="icon-btn badge-anchor" title="本机智能体状态与配置" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
+            <span id="onlineAgentsDot" class="mini-status-badge">0</span>
+          </button>
+          <button id="btnOpenStats" class="icon-btn" title="Token / 耗时 / 费用统计" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+          </button>
+          <button id="btnOpenArena" class="icon-btn" title="双 Agent 竞速对比 (Arena)" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" y1="19" x2="19" y2="13"/><line x1="16" y1="16" x2="20" y2="20"/><line x1="19" y1="21" x2="21" y2="19"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" y1="14" x2="9" y2="18"/><line x1="7" y1="17" x2="4" y2="20"/><line x1="3" y1="19" x2="5" y2="21"/></svg>
+          </button>
+          <button id="btnOpenRules" class="icon-btn" title="项目共享规则 &amp; 记忆 (CHORUS.md / AGENTS.md)" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg>
+          </button>
+          <button id="btnOpenWorktrees" class="icon-btn" title="Worktree 冲突审计与清理" type="button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/></svg>
+          </button>
+        </div>
+        <button id="btnQuickRediscover" class="icon-btn" title="重新探测本机智能体 CLI" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+        </button>
+      </div>
+      <div id="sidebarResizer" class="pane-resizer sidebar-resizer" title="拖拽调整左侧工作区栏宽度（双击恢复默认）"></div>
+    </aside>
+
+    <!-- Main Stage -->
+    <main class="main-stage">
+      <header id="chatHeader" class="stage-header drag-region">
+        <div class="header-left">
+          <button id="btnExpandSidebar" class="icon-btn" title="展开侧边栏" type="button" hidden>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M6 2.5v11"/></svg>
+          </button>
+          <button id="btnWorkspaceBreadcrumb" class="breadcrumb-btn" title="点击切换当前工作目录" type="button">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>
+            <span id="workspaceLabel" class="crumb-ws">选择项目</span>
+          </button>
+          <span class="crumb-sep">/</span>
+          <span id="convTitle" class="crumb-title" title="点击重命名当前会话">新建协同会话</span>
+          <span id="convBranchPill" class="crumb-pill" hidden></span>
+        </div>
+
+        <div class="header-right">
+          <div id="headerConvControls" class="header-conv-controls" hidden>
+            <select id="maxHopsSelect" class="select-pill" title="自动接力上限" data-hop-limit></select>
+            <button id="btnSummaryModal" class="icon-btn" title="群聊总结 / 生成 PR 描述" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg>
+            </button>
+            <button id="btnExportMd" class="icon-btn" title="导出对话为 Markdown" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+            <button id="btnHandoff" class="icon-btn" title="上下文交接给其他智能体" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/></svg>
+            </button>
+            <button id="btnStop" class="btn-stop-pill" type="button" hidden>停止执行</button>
+          </div>
+
+          <div class="ide-dropdown-wrap">
+            <button id="btnOpenIdeMenu" class="icon-btn" title="在 VS Code / Cursor / 终端中打开" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            </button>
+            <div id="ideMenu" class="dropdown-menu" hidden>
+              <button class="dropdown-item" data-ide-tool="vscode" type="button">在 VS Code 中打开</button>
+              <button class="dropdown-item" data-ide-tool="cursor" type="button">在 Cursor 中打开</button>
+              <button class="dropdown-item" data-ide-tool="wt" type="button">在 Windows 终端中打开</button>
+              <button class="dropdown-item" data-ide-tool="explorer" type="button">在文件资源管理器中打开</button>
+            </div>
+          </div>
+
+          <div class="panel-toggles">
+            <button id="btnToggleWorkbench" class="icon-btn panel-btn" title="展开 / 收起右侧工作台" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>
+            </button>
+          </div>
+
+          <div id="windowControls" class="window-controls" hidden>
+            <span class="win-divider"></span>
+            <button id="btnWinMin" class="win-btn" title="最小化" type="button">
+              <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+            <button id="btnWinMax" class="win-btn" title="最大化 / 还原" type="button">
+              <svg id="winMaxIcon" width="11" height="11" viewBox="0 0 12 12" fill="none"><rect x="2" y="2" width="8" height="8" rx="1" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+            <button id="btnWinClose" class="win-btn win-btn-close" title="关闭" type="button">
+              <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div id="startupFailure" hidden role="status"><span>部分数据加载失败</span> <button class="btn btn-secondary btn-xs" id="btnRetryStartup" type="button">重试加载</button></div>
+      <section id="stageBody" class="stage-body">
+        <!-- Hero View -->
+        <div id="heroView" class="hero-view">
+          <div class="hero-inner">
+            <h1 id="heroTitle" class="hero-heading">我们来做些什么？</h1>
+            <p id="heroSub" class="hero-sub" hidden></p>
+
+            <div class="hero-context-bar">
+              <button id="btnHeroWs" class="ws-pill-btn" type="button" title="选择或切换本次对话的工作目录">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>
+                <span id="heroWsLabel">选择项目目录</span>
+                <span class="pill-caret">▾</span>
+              </button>
+              <button id="btnHeroWtToggle" class="wt-pill-btn" type="button" title="在本地目录或独立 Git Worktree 中开启单聊">💻 本地目录</button>
+            </div>
+
+            <div class="composer-card composer-hero">
+              <div id="heroMentionPopup" class="mention-popup" hidden></div>
+              <div id="heroAttachRow" class="attach-strip" hidden></div>
+              <textarea id="heroInput" rows="2" placeholder="想问什么都可以。@ 点名或引用文件，/ 输入命令，Ctrl+V 粘贴截图，支持拖拽文件"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-tools-left">
+                  <button id="btnHeroAttach" class="composer-icon-pill" title="上传或粘贴图片" type="button">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                  </button>
+                  <button id="btnHeroNewGroup" class="composer-icon-pill" title="用模板或自定义配置创建群聊" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                    <span>配置群聊</span>
+                  </button>
+                  <button id="btnHeroArena" class="composer-icon-pill" title="双 Agent 并行竞速对比" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="14.5 17.5 3 6 3 3 6 3 17.5 14.5"/><line x1="13" y1="19" x2="19" y2="13"/><line x1="16" y1="16" x2="20" y2="20"/><polyline points="14.5 6.5 18 3 21 3 21 6 17.5 9.5"/><line x1="5" y1="14" x2="9" y2="18"/><line x1="7" y1="17" x2="4" y2="20"/></svg>
+                    <span>Arena 对比</span>
+                  </button>
+                  <button id="btnHeroPrompts" class="composer-icon-pill" title="打开自定义 Prompt 配方库" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M10 2v8l3-3 3 3V2"/></svg>
+                    <span>配方</span>
+                  </button>
+                </div>
+                <div class="composer-tools-right">
+                  <select id="heroDirectAgent" class="select-pill agent-pill" title="选择单聊智能体"></select>
+                  <select id="heroDirectModel" class="select-pill" title="选择单聊模型"></select>
+                  <button id="btnHeroSend" class="send-circle-btn" title="发送 (Enter)" type="button">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="heroAuthWarn" class="auth-warn-strip" hidden></div>
+
+            <div class="hero-footnote">
+              <span id="heroReadyStatus" class="footnote-status">正在探测本机智能体…</span>
+              <button class="effort-pill-btn" data-open-effort type="button" title="点击调节思考强度（自动适配各模型）"></button>
+              <button class="perm-pill-btn" data-toggle-perm type="button" title="点击切换权限策略：完全访问 / 安全审批"></button>
+            </div>
+            <div id="heroTeamsBar" class="hero-teams-bar"></div>
+          </div>
+        </div>
+
+        <!-- Timeline View -->
+        <div id="timelineWrap" class="timeline-wrap" hidden>
+          <div id="groupRoomBanner" class="group-room-banner" hidden>
+            <div class="group-banner-left">
+              <span class="group-banner-badge">群聊</span>
+              <select id="groupModeSelect" class="select-pill" title="群聊协作模式" aria-label="群聊协作模式">
+                <option value="mention">@点名协作</option>
+                <option value="broadcast">全员并行</option>
+                <option value="round-robin">顺序圆桌</option>
+                <option value="moderator">主持人调度</option>
+              </select>
+              <button id="groupBannerWsBtn" class="ws-pill-btn" type="button" title="点击选择或切换群聊工作区">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>
+                <span id="groupBannerWsLabel">选择工作区</span>
+                <span class="pill-caret">▾</span>
+              </button>
+              <button id="groupBannerWtBtn" class="wt-pill-btn" type="button" title="切换是否使用 Git Worktree 隔离分支">💻 本地目录</button>
+              <span id="groupWsLockHint" class="ws-lock-hint" hidden>🔒 已锁定</span>
+              <span id="groupBannerMeta" class="group-banner-meta"></span>
+              <span id="groupDraftBadge" class="group-draft-badge" hidden>草稿 · 发送首条消息后创建房间</span>
+            </div>
+            <div id="groupBannerRoster" class="group-banner-roster"></div>
+          </div>
+          <div class="timeline-stage-shell">
+            <div id="floatingDispatchDock" class="floating-dispatch-dock" hidden>
+              <div class="dispatch-topbar">
+                <div class="dispatch-topbar-left">
+                  <span id="floatDispatchTitle" class="dispatch-title">⚡ 协同进度悬浮总览</span>
+                  <span class="dispatch-subpill">仅总览进度 · 不替代下方各 CLI 独立思考与工具调用</span>
+                </div>
+                <div class="dispatch-topbar-right">
+                  <button id="btnToggleDispatchMini" class="dock-btn" type="button">▾ 折叠为迷你悬浮条</button>
+                </div>
+              </div>
+              <div id="floatingMiniBody" class="mini-float-bar" hidden></div>
+              <div id="floatingFullBody" class="floating-full-body">
+                <canvas id="dispatchBeamsCanvas" aria-hidden="true"></canvas>
+                <div class="dispatch-grid">
+                  <div class="orb-box">
+                    <canvas id="energyOrbCanvas" width="128" height="128" aria-hidden="true"></canvas>
+                    <div id="orbStatusLabel" class="orb-status-label">正在派发与汇总能量流…</div>
+                    <div id="orbSubLabel" class="orb-sub-label">点击卡片定位下方完整输出</div>
+                  </div>
+                  <div id="dispatchSubtaskStack" class="subtask-stack"></div>
+                </div>
+              </div>
+            </div>
+            <div id="timeline" class="timeline"></div>
+            <button id="btnScrollBottom" class="scroll-bottom-pill" type="button" hidden>↓ 回到底部</button>
+          </div>
+          <div id="approvalsBanner" class="approvals-banner" hidden></div>
+          <div class="composer-dock">
+            <div id="directAuthWarn" class="auth-warn-strip" hidden></div>
+            <div id="queuedMsgStrip" class="queued-msg-strip" hidden></div>
+            <div id="mentionChips" class="mention-chips"></div>
+            <div class="composer-card composer-docked">
+              <div id="mentionPopup" class="mention-popup" hidden></div>
+              <div id="dockAttachRow" class="attach-strip" hidden></div>
+              <textarea id="composerInput" rows="2" placeholder="输入指令… @ 点名或引用文件，/ 输入命令，Ctrl+V 粘贴图片，支持拖拽文件"></textarea>
+              <div class="composer-toolbar">
+                <div class="composer-tools-left">
+                  <button id="btnDockAttach" class="composer-icon-pill" title="上传图片" type="button">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
+                  </button>
+                  <button id="btnComposerAgents" class="composer-icon-pill" title="管理参与智能体" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    <span>成员</span>
+                  </button>
+                  <button id="btnSlashTrigger" class="composer-icon-pill" title="查看 / 斜杠命令" type="button">
+                    <span>/ 命令</span>
+                  </button>
+                  <button id="btnDockPrompts" class="composer-icon-pill" title="打开自定义 Prompt 配方库" type="button">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M10 2v8l3-3 3 3V2"/></svg>
+                    <span>配方</span>
+                  </button>
+                  <span id="runningIndicator" class="running-badge" hidden>
+                    <span class="pulse-dot"></span><span id="runningIndicatorText">协同执行中…</span>
+                  </span>
+                </div>
+                <div class="composer-tools-right">
+                  <select id="directChatAgentSelect" class="select-pill agent-pill" title="切换当前单聊智能体（自动继承当前聊天上下文）" hidden></select>
+                  <select id="directChatModelSelect" class="select-pill" title="切换当前单聊模型" hidden></select>
+                  <button class="effort-pill-btn" data-open-effort type="button" title="点击调节思考强度（自动适配各模型）"></button>
+                  <button class="perm-pill-btn" data-toggle-perm type="button" title="点击切换权限策略"></button>
+                  <button id="btnInterjectNow" class="interject-pill-btn" title="中止当前回复并立即插话发送 (Ctrl+Enter)" type="button" hidden>
+                    <span>⚡</span><span>插话</span>
+                  </button>
+                  <button id="btnSend" class="send-circle-btn" title="发送" type="button">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5M4 7.5l4-4 4 4"/></svg>
+                  </button>
+                  <button id="btnComposerStop" class="stop-circle-btn" title="停止当前正在执行的智能体" type="button" hidden>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Context Drawer -->
+    <aside id="rightDrawer" class="right-drawer">
+      <div id="drawerResizer" class="pane-resizer drawer-resizer" title="拖拽调整右侧面板宽度（双击恢复默认）"></div>
+      <div id="wbTabbar" class="wb-tabbar">
+        <div class="wb-left-tools">
+          <button id="btnWbMore" class="icon-btn icon-btn-sm" title="标签页管理" type="button">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="3.2" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="8" cy="12.8" r="1.2"/></svg>
+          </button>
+          <button id="btnWbOverview" class="wb-overview-btn" title="工作台概览（切换工具 / 角色 / 会话产物）" type="button">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2.2" y="2.5" width="11.6" height="11" rx="2.2"/><path d="M5.5 6h5M5.5 8.5h5M5.5 11h3.5"/></svg>
+          </button>
+        </div>
+        <div id="wbTabsScroll" class="wb-tabs-scroll" role="tablist"></div>
+        <button id="btnWbNewTab" class="wb-newtab-btn" title="新标签页 (+)" type="button">+</button>
+        <div class="wb-right-tools">
+          <button id="btnToggleWideDrawer" class="icon-btn icon-btn-sm" title="宽屏展开" type="button">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5H2.5V6M10 2.5h3.5V6M6 13.5H2.5V10M10 13.5h3.5V10"/></svg>
+          </button>
+          <button id="btnCloseDrawer" class="icon-btn icon-btn-sm" title="收起右侧工作台" type="button">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10 2.5v11"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="wbOverviewPopover" class="overview-popover" hidden></div>
+      <div id="wbMorePopover" class="wb-more-popover" hidden></div>
+
+      <div id="tabMembers" class="drawer-pane active">
+        <div id="memberList" class="member-list"></div>
+        <div class="drawer-add-box">
+          <div class="field-label">添加成员 / 角色到当前会话</div>
+          <select id="addMemberSelect" class="select-full"></select>
+          <div class="grid-2">
+            <input id="addMemberDisplayName" class="input-compact" type="text" placeholder="角色名（可选，如 审查员）" />
+            <input id="addMemberHandle" class="input-compact" type="text" placeholder="@别名（可选，如 reviewer）" />
+          </div>
+          <input id="addMemberRole" class="input-compact" type="text" placeholder="职责设定（如：架构师 / 前端 / Review）" />
+          <label class="checkbox-row">
+            <input id="addMemberMod" type="checkbox" />
+            <span>设为群聊主持人</span>
+          </label>
+          <button id="btnAddMember" class="btn btn-secondary btn-full" type="button">加入群聊</button>
+        </div>
+      </div>
+
+      <div id="tabTasks" class="drawer-pane">
+        <div class="drawer-add-box" style="margin-top:0;padding-top:0;border-top:none;">
+          <div class="field-label">手动委派子任务</div>
+          <select id="delegateAgentSelect" class="select-full"></select>
+          <input id="delegateTitle" class="input-compact" type="text" placeholder="子任务标题" />
+          <textarea id="delegatePrompt" class="textarea-compact" rows="3" placeholder="子任务要求…"></textarea>
+          <label class="checkbox-row">
+            <input id="delegateWorktree" type="checkbox" checked />
+            <span>在独立 Git Worktree 分支中执行</span>
+          </label>
+          <button id="btnStartDelegate" class="btn btn-primary btn-full" type="button">派发子任务</button>
+        </div>
+        <div class="section-header" style="margin-top:14px;padding-left:0;">子任务列表</div>
+        <div id="taskList" class="task-list"></div>
+      </div>
+
+      <div id="tabGit" class="drawer-pane">
+        <div class="git-toolbar">
+          <span id="gitBranchBadge" class="branch-badge">-</span>
+          <div style="display:flex;gap:6px;">
+            <button id="btnRefreshGit" class="btn btn-ghost btn-xs" type="button">刷新</button>
+            <button id="btnOpenWorktreesFromGit" class="btn btn-ghost btn-xs" type="button">Worktree</button>
+            <button id="btnOpenSummaryFromGit" class="btn btn-ghost btn-xs" type="button">生成 PR</button>
+          </div>
+        </div>
+        <div id="gitMergeBar" class="git-merge-bar" hidden>
+          <button id="btnMergeWorktree" class="btn btn-primary btn-xs btn-full" type="button">合并此 Worktree 到主分支并清理</button>
+        </div>
+        <div id="gitFilesList" class="git-files-list"></div>
+        <pre id="gitStatusBox" class="git-status"></pre>
+        <div id="gitDiffBox" class="git-diff"></div>
+      </div>
+
+      <div id="tabTerminal" class="drawer-pane">
+        <div class="term-presets">
+          <button class="chip-btn" data-term-cmd="git status -sb" type="button">git status</button>
+          <button class="chip-btn" data-term-cmd="dotnet test" type="button">dotnet test</button>
+          <button class="chip-btn" data-term-cmd="npm test" type="button">npm test</button>
+          <button class="chip-btn" data-term-cmd="git log -n 5 --oneline" type="button">git log</button>
+        </div>
+        <div class="input-with-btn" style="margin-bottom:8px;">
+          <input id="termCmdInput" class="input-compact" type="text" placeholder="输入 PowerShell 命令后回车执行…" />
+          <button id="btnTermRun" class="btn btn-primary btn-xs" type="button">运行</button>
+          <button id="btnTermKill" class="btn btn-danger btn-xs" type="button" hidden>终止</button>
+        </div>
+        <pre id="termOutputBox" class="term-output">在当前会话工作目录运行命令…</pre>
+      </div>
+
+      <div id="tabPreview" class="drawer-pane">
+        <div class="preview-toolbar">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;">
+            <span class="field-label" style="margin:0;">本机正在监听的 Dev 端口</span>
+            <button id="btnRefreshPorts" class="btn btn-ghost btn-xs" type="button">探测</button>
+          </div>
+          <div id="previewPortChips" class="preview-port-chips"></div>
+          <div class="input-with-btn" style="margin-top:6px;">
+            <input id="previewUrlInput" class="input-compact" type="text" placeholder="http://127.0.0.1:3000" />
+            <button id="btnPreviewGo" class="btn btn-primary btn-xs" type="button">加载</button>
+            <button id="btnPreviewExternal" class="btn btn-secondary btn-xs" title="在系统默认浏览器打开" type="button">↗</button>
+          </div>
+        </div>
+        <div id="previewFileHeader" class="preview-head-card" hidden>
+          <div class="preview-head-top">
+            <div id="previewBreadcrumbs" class="crumb-bar"></div>
+            <span id="previewMetaSize" class="preview-meta-size"></span>
+          </div>
+          <div class="preview-actions-row">
+            <div class="preview-actions-left">
+              <div id="previewModePills" class="mode-pills" hidden>
+                <button class="mode-pill active" data-preview-mode="rendered" type="button">渲染预览</button>
+                <button class="mode-pill" data-preview-mode="source" type="button">查看源码</button>
+              </div>
+              <div id="previewZoomPills" class="mode-pills" hidden>
+                <button class="mode-pill active" data-preview-zoom="fit" type="button">适应</button>
+                <button class="mode-pill" data-preview-zoom="100" type="button">100%</button>
+                <button class="mode-pill" data-preview-zoom="140" type="button">140%</button>
+              </div>
+            </div>
+            <div class="preview-actions-right">
+              <button id="btnPreviewOpenExternal" class="btn btn-primary btn-xs" title="在浏览器或系统默认应用打开 (Ctrl+单击)" type="button">↗ 打开</button>
+              <button id="btnPreviewReveal" class="btn btn-secondary btn-xs" title="在资源管理器中定位选中" type="button">📂 定位</button>
+              <button id="btnPreviewOpenVscode" class="btn btn-ghost btn-xs" title="在 VS Code 中打开" type="button">💻</button>
+              <button id="btnPreviewCopyPath" class="btn btn-ghost btn-xs" title="复制完整路径" type="button">📋</button>
+              <button id="btnPreviewRefreshFile" class="btn btn-ghost btn-xs" title="刷新文件内容" type="button">↻</button>
+              <button id="btnPreviewCloseFile" class="btn btn-ghost btn-xs" title="返回 Dev 端口预览" type="button">✕</button>
+            </div>
+          </div>
+        </div>
+        <div id="previewFileViewport" class="preview-file-viewport" hidden></div>
+        <div id="previewEmptyHint" class="preview-empty-hint">
+          点击对话中的 <strong>文件 / 文件夹胶囊</strong> 即时预览内容；按住 <code>Ctrl + 单击</code> 用浏览器或默认应用打开；也可选择上方本机 Dev 端口预览网页。
+        </div>
+        <iframe id="previewFrame" class="preview-frame" hidden></iframe>
+      </div>
+
+      <div id="tabNewLauncher" class="drawer-pane wb-newtab-pane">
+        <div class="newtab-canvas">
+          <div class="newtab-inner">
+            <div>
+              <div class="newtab-search-pill">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+                <input id="wbNewTabSearch" type="text" placeholder="搜索工作区文件、路径或输入 http://localhost:端口" autocomplete="off" />
+              </div>
+              <div id="wbNewTabResults" class="newtab-search-results" hidden></div>
+            </div>
+            <div>
+              <div class="newtab-section-title"><span>打开</span><span class="newtab-section-sub">工作台工具</span></div>
+              <div id="wbNewTabGrid" class="bento-open-grid"></div>
+            </div>
+            <div id="wbNewTabArtifactsWrap" hidden>
+              <div class="newtab-section-title"><span>本会话产物</span></div>
+              <div id="wbNewTabArtifacts" class="artifact-chip-row"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Modal: New Conversation (with Presets) -->
+  <div id="modalCreate" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="modalCreateTitle">新建协同群聊</h2>
+        <button class="icon-btn" data-close="modalCreate" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="createPresetsWrap">
+          <div class="field-label">快速套用团队配置</div>
+          <div id="createPresetsList" class="presets-row"></div>
+        </div>
+
+        <label class="field-label">会话名称</label>
+        <input id="createTitle" class="input-compact" type="text" placeholder="例如：前后端联调小组" />
+
+        <label class="field-label">工作目录 (Workspace)</label>
+        <div class="input-with-btn">
+          <input id="createWorkspace" class="input-compact" type="text" />
+          <button id="btnPickCreateWs" class="btn btn-ghost btn-xs" type="button">浏览</button>
+        </div>
+
+        <div id="createGroupOptions">
+          <label class="field-label">群聊协作模式</label>
+          <select id="createGroupMode" class="select-full">
+            <option value="mention">@点名协作 — 精准响应被 @ 的智能体</option>
+            <option value="broadcast">全员并行 — 所有成员同时响应</option>
+            <option value="round-robin">顺序圆桌 — 按顺序依次接力发言</option>
+            <option value="moderator">主持人调度 — 主持人拆分并调度成员</option>
+          </select>
+          <label class="field-label" for="createMaxHops">自动接力上限</label>
+          <select id="createMaxHops" class="select-full" title="自动接力上限" data-hop-limit></select>
+        </div>
+
+        <label class="checkbox-row" style="margin-top:6px;">
+          <input id="createUseWorktree" type="checkbox" />
+          <span>为该会话创建独立 Git Worktree 分支（防止代码冲突）</span>
+        </label>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+          <span class="field-label" style="margin:0;">配置成员与职责（支持同一智能体分饰多角）</span>
+          <button id="btnAddCreateRoleSlot" class="btn btn-secondary btn-xs" type="button">+ 添加角色</button>
+        </div>
+        <div id="createMembersPicker" class="picker-list"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;">
+        <button id="btnSaveAsPreset" class="btn btn-secondary" type="button">另存为团队</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-ghost" data-close="modalCreate" type="button">取消</button>
+          <button id="btnConfirmCreate" class="btn btn-primary" type="button">创建会话</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Checkpoint Restore -->
+  <div id="modalCheckpoint" class="modal-backdrop" hidden>
+    <div class="modal-card modal-close-card">
+      <div class="modal-header">
+        <h2>回退到 Checkpoint 快照</h2>
+        <button class="icon-btn" data-close="modalCheckpoint" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="cpConfirmDesc" class="close-prompt-desc"></p>
+        <label class="checkbox-row" style="margin-top:8px;">
+          <input id="cpRestoreFiles" type="checkbox" checked />
+          <span>同时将工作区代码文件还原到此快照状态</span>
+        </label>
+        <label class="checkbox-row">
+          <input id="cpTruncateMsgs" type="checkbox" checked />
+          <span>同时清除此轮之后的后续聊天消息</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalCheckpoint" type="button">取消</button>
+        <button id="btnDeleteCp" class="btn btn-secondary" type="button">仅回收此快照</button>
+        <button id="btnConfirmRestoreCp" class="btn btn-danger" type="button">确认回退</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Arena Parallel Comparison -->
+  <div id="modalArena" class="modal-backdrop" hidden>
+    <div class="modal-card modal-arena">
+      <div class="modal-header">
+        <h2>双 Agent 并行竞速对比 (Arena)</h2>
+        <button class="icon-btn" data-close="modalArena" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="arena-setup">
+          <div class="grid-3">
+            <div>
+              <label class="field-label">选手 A (独立 Worktree)</label>
+              <select id="arenaAgentA" class="select-full"></select>
+              <select id="arenaModelA" class="select-full" style="margin-top:6px;"></select>
+            </div>
+            <div>
+              <label class="field-label">选手 B (独立 Worktree)</label>
+              <select id="arenaAgentB" class="select-full"></select>
+              <select id="arenaModelB" class="select-full" style="margin-top:6px;"></select>
+            </div>
+            <div>
+              <label class="field-label">历史竞速记录</label>
+              <select id="arenaHistorySelect" class="select-full"></select>
+            </div>
+          </div>
+          <div class="input-with-btn" style="margin-top:8px;">
+            <input id="arenaPromptInput" class="input-compact" placeholder="输入同一开发需求，让两个智能体在各自 Worktree 中独立实现并对比 Diff…" />
+            <button id="btnStartArena" class="btn btn-primary btn-xs" type="button">开始竞速</button>
+          </div>
+        </div>
+
+        <div id="arenaCompareGrid" class="arena-grid" hidden>
+          <div class="arena-col">
+            <div class="arena-col-head">
+              <div><strong id="arenaNameA">A</strong> <span id="arenaBranchA" class="branch-badge">-</span></div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <span id="arenaStatusA" class="branch-badge">-</span>
+                <button id="btnAdoptA" class="btn btn-primary btn-xs" type="button" hidden>采纳并合并 A</button>
+              </div>
+            </div>
+            <div id="arenaReplyA" class="arena-reply"></div>
+            <pre id="arenaDiffA" class="arena-diff"></pre>
+          </div>
+          <div class="arena-col">
+            <div class="arena-col-head">
+              <div><strong id="arenaNameB">B</strong> <span id="arenaBranchB" class="branch-badge">-</span></div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <span id="arenaStatusB" class="branch-badge">-</span>
+                <button id="btnAdoptB" class="btn btn-primary btn-xs" type="button" hidden>采纳并合并 B</button>
+              </div>
+            </div>
+            <div id="arenaReplyB" class="arena-reply"></div>
+            <pre id="arenaDiffB" class="arena-diff"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Summary / PR Generator -->
+  <div id="modalSummary" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>总结与 PR / Commit 生成</h2>
+        <button class="icon-btn" data-close="modalSummary" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <select id="summaryFormatSelect" class="select-pill">
+            <option value="summary">群聊复盘总结</option>
+            <option value="pr">GitHub Pull Request 描述</option>
+            <option value="commit">Conventional Commit 提交信息</option>
+          </select>
+          <button id="btnRunSummarize" class="btn btn-primary btn-xs" type="button">立即生成</button>
+          <button id="btnCopySummary" class="btn btn-secondary btn-xs" type="button">复制内容</button>
+          <button id="btnSummaryToChat" class="btn btn-secondary btn-xs" type="button">发送到当前群聊</button>
+          <button id="btnPushGhPr" class="btn btn-ghost btn-xs" type="button">调用 gh 创建 PR</button>
+        </div>
+        <input id="summaryPrTitle" class="input-compact" placeholder="PR 标题（创建 PR 时使用）" style="margin-top:8px;" />
+        <textarea id="summaryOutput" class="textarea-compact" rows="13" placeholder="点击「立即生成」，由智能体汇总当前群聊上下文与 Git Diff…"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Usage Stats -->
+  <div id="modalStats" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>Token / 耗时 / 费用统计</h2>
+        <button class="icon-btn" data-close="modalStats" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="statsOverview" class="stats-grid"></div>
+        <div class="section-header" style="padding-left:0;">各智能体消耗分布</div>
+        <div id="statsAgentList" class="stats-agent-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Context Handoff -->
+  <div id="modalHandoff" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>上下文交接 (Handoff)</h2>
+        <button class="icon-btn" data-close="modalHandoff" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">交接给目标智能体</label>
+        <select id="handoffAgentSelect" class="select-full"></select>
+        <label class="field-label">交接指令（可选，填写后会立即继续执行）</label>
+        <textarea id="handoffInstructions" class="textarea-compact" rows="4" placeholder="例如：请基于以上讨论方案，开始实现后端接口并运行单元测试。"></textarea>
+        <label class="checkbox-row">
+          <input id="handoffWorktree" type="checkbox" />
+          <span>为接力线程创建独立 Git Worktree</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalHandoff" type="button">取消</button>
+        <button id="btnConfirmHandoff" class="btn btn-primary" type="button">创建接力线程</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Settings -->
+  <div id="modalSettings" class="modal-backdrop" hidden>
+    <div class="modal-card modal-settings">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <img src="/assets/logo.png" alt="" style="width:20px;height:20px;border-radius:5px;" onerror="this.style.display='none'" />
+          <h2>设置</h2>
+        </div>
+        <button class="icon-btn" data-close="modalSettings" type="button">✕</button>
+      </div>
+      <div class="settings-layout">
+        <nav class="settings-nav">
+          <button class="settings-nav-item active" data-settings-tab="general" type="button">通用与关闭</button>
+          <button class="settings-nav-item" data-settings-tab="appearance" type="button">外观与交互</button>
+          <button class="settings-nav-item" data-settings-tab="agents" type="button">本机智能体</button>
+          <button class="settings-nav-item" data-settings-tab="orchestration" type="button">协同默认规则</button>
+          <button class="settings-nav-item" data-settings-tab="about" type="button">关于与存储</button>
+        </nav>
+
+        <div class="settings-content">
+          <div id="settingsTabGeneral" class="settings-pane active">
+            <div class="settings-group-title">关闭主窗口时的行为</div>
+            <div class="radio-cards">
+              <label class="radio-card">
+                <input type="radio" name="settingCloseAction" value="ask" />
+                <div>
+                  <div class="rc-title">每次询问我</div>
+                  <div class="rc-desc">点击窗口关闭按钮时弹出提示，自由选择退出或最小化到托盘。</div>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="settingCloseAction" value="minimize" />
+                <div>
+                  <div class="rc-title">最小化到系统托盘</div>
+                  <div class="rc-desc">隐藏主窗口，后台保持本地服务与多智能体任务继续运行。</div>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="settingCloseAction" value="exit" />
+                <div>
+                  <div class="rc-title">直接退出程序</div>
+                  <div class="rc-desc">立即结束后台服务与子进程并完全关闭 ChorusCode。</div>
+                </div>
+              </label>
+            </div>
+
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">后台执行完成或需确认时发送 Windows 桌面通知</div>
+                <div class="rc-desc">当窗口最小化在托盘或非激活状态时提醒您，点击通知可直接跳转对应群聊。</div>
+              </div>
+              <input id="settingNotifyComplete" type="checkbox" />
+            </label>
+
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">最小化到托盘时显示首次气泡提示</div>
+                <div class="rc-desc">首次隐藏到右下角托盘时提示可随时点击图标恢复。</div>
+              </div>
+              <input id="settingShowTrayTip" type="checkbox" />
+            </label>
+
+            <div class="settings-divider"></div>
+            <div class="settings-group-title">智能体权限控制档位</div>
+            <div class="radio-cards">
+              <label class="radio-card">
+                <input type="radio" name="settingPermPolicy" value="auto" />
+                <div>
+                  <div class="rc-title">⚡ 完全访问（自动执行）</div>
+                  <div class="rc-desc">允许 CLI 与 ACP 智能体直接读写工作区与执行命令，协同全速无阻。</div>
+                </div>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="settingPermPolicy" value="safe" />
+                <div>
+                  <div class="rc-title">🛡️ 安全审批（关键操作拦截确认）</div>
+                  <div class="rc-desc">对 ACP 写文件与敏感工具请求弹出内联审批卡片，确认后才放行执行。</div>
+                </div>
+              </label>
+            </div>
+
+            <div class="settings-divider"></div>
+            <div class="settings-group-title">项目规则 &amp; 记忆注入</div>
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">新智能体首次发言时自动注入项目规则文件</div>
+                <div class="rc-desc">自动读取工作区 CHORUS.md / AGENTS.md / CLAUDE.md / .cursorrules，确保所有 CLI 遵循统一项目规范。</div>
+              </div>
+              <input id="settingAutoInjectRules" type="checkbox" />
+            </label>
+
+            <div class="settings-divider"></div>
+            <div class="settings-group-title">启动默认视图与项目目录</div>
+            <label class="field-label">打开 ChorusCode 时默认进入</label>
+            <select id="settingStartupView" class="select-full" style="margin-bottom:10px;">
+              <option value="new">全新对话首页（推荐，清爽直接开聊）</option>
+              <option value="last">上次最后访问的会话</option>
+            </select>
+            <div class="field-label">默认项目工作目录</div>
+            <div class="input-with-btn">
+              <input id="settingDefaultWorkspace" class="input-compact" type="text" placeholder="例如 E:\workspace\my-project" />
+              <button id="btnPickSettingsWs" class="btn btn-secondary btn-xs" type="button">浏览</button>
+            </div>
+          </div>
+
+          <div id="settingsTabAppearance" class="settings-pane">
+            <div class="settings-group-title">视觉与输入体验</div>
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">顶部星云环境光晕</div>
+                <div class="rc-desc">保留界面背景多极光层与柔和环境光感。</div>
+              </div>
+              <input id="settingAccentGlow" type="checkbox" />
+            </label>
+            <div class="setting-toggle-row setting-stack-row">
+              <div>
+                <div class="rc-title">界面渐变氛围主题</div>
+                <div class="rc-desc">切换背景极光配色与调度粒子能量球的光效主题（即时生效）。</div>
+              </div>
+              <div id="settingVisualTheme" class="visual-pill-group">
+                <button class="visual-pill-btn" data-visual-theme="aurora" type="button">深空极光</button>
+                <button class="visual-pill-btn" data-visual-theme="matrix" type="button">翡翠矩阵</button>
+                <button class="visual-pill-btn" data-visual-theme="restrained" type="button">克制暗夜</button>
+              </div>
+            </div>
+            <div class="setting-toggle-row setting-stack-row">
+              <div>
+                <div class="rc-title">背景粒子光效密度</div>
+                <div class="rc-desc">控制星尘、光斑与微彗星粒子的流动密度（最小化或关闭时零占用）。</div>
+              </div>
+              <div id="settingParticleDensity" class="visual-pill-group">
+                <button class="visual-pill-btn" data-particle-density="0" type="button">关闭</button>
+                <button class="visual-pill-btn" data-particle-density="0.55" type="button">轻柔</button>
+                <button class="visual-pill-btn" data-particle-density="1.2" type="button">标准</button>
+                <button class="visual-pill-btn" data-particle-density="2.1" type="button">炫酷</button>
+              </div>
+            </div>
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">紧凑消息卡片排版</div>
+                <div class="rc-desc">减小对话气泡间距与内边距，一屏查看更多代码输出。</div>
+              </div>
+              <input id="settingCompactMessages" type="checkbox" />
+            </label>
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">按 Enter 直接发送消息</div>
+                <div class="rc-desc">开启时 Enter 发送、Shift+Enter 换行；关闭时需使用 Ctrl+Enter 发送。</div>
+              </div>
+              <input id="settingSendOnEnter" type="checkbox" />
+            </label>
+          </div>
+
+          <div id="settingsTabAgents" class="settings-pane">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+              <div class="settings-group-title" style="margin:0;">内置与自定义智能体（一键安装 · 原生直连登录 · 免登录配模型）</div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <div class="agent-filter-pills">
+                  <button id="btnFilterAgentsAll" class="chip-btn active" type="button">全部内置</button>
+                  <button id="btnFilterAgentsInstalled" class="chip-btn" type="button">仅已安装</button>
+                </div>
+                <button id="btnRediscoverAgents" class="btn btn-secondary btn-xs" type="button">重新探测本机 CLI</button>
+              </div>
+            </div>
+            <div id="agentInstallConsole" class="install-console-box" hidden>
+              <div class="install-console-head">
+                <span id="agentInstallTitle">正在安装 CLI…</span>
+                <div style="display:flex;gap:6px;">
+                  <button id="btnCancelInstall" class="btn btn-danger btn-xs" type="button" hidden>中止</button>
+                  <button id="btnCloseInstallLog" class="btn btn-ghost btn-xs" type="button">收起</button>
+                </div>
+              </div>
+              <pre id="agentInstallLog" class="install-console-log"></pre>
+            </div>
+            <div id="probeStatus" class="rc-desc" role="status"></div>
+            <div id="agentManagerList" class="agent-manager-list"></div>
+
+            <div class="custom-agent-box">
+              <div class="field-label" style="margin-bottom:8px;">添加自定义 CLI / ACP 智能体</div>
+              <div class="grid-2">
+                <input id="customName" class="input-compact" placeholder="显示名称（如 My Agent）" />
+                <input id="customHandle" class="input-compact" placeholder="@handle（如 myagent）" />
+                <select id="customDriver" class="select-full">
+                  <option value="Acp">ACP 协议 (stdio JSON-RPC)</option>
+                  <option value="StreamJson">通用 Stream-JSON CLI (-p --output-format stream-json)</option>
+                  <option value="Claude">Claude CLI 兼容</option>
+                  <option value="Codex">Codex CLI 兼容</option>
+                  <option value="OpenCode">OpenCode CLI 兼容</option>
+                </select>
+                <div class="input-with-btn">
+                  <input id="customCmd" class="input-compact" placeholder="可执行路径（如 C:\path\agent.exe）" />
+                  <button id="btnPickCustomCmd" class="btn btn-secondary btn-xs" type="button">浏览</button>
+                </div>
+                <input id="customArgs" class="input-compact" placeholder="启动参数（空格分隔，含空格的路径请用双引号）" />
+                <input id="customColor" class="input-compact" value="#FBBF24" placeholder="颜色 #FBBF24" />
+              </div>
+              <button id="btnAddCustomAgent" class="btn btn-primary btn-xs" style="margin-top:10px;" type="button">添加智能体</button>
+            </div>
+          </div>
+
+          <div id="settingsTabOrchestration" class="settings-pane">
+            <div class="settings-group-title">新建群聊时的默认协作参数</div>
+            <label class="field-label">默认群聊协作模式</label>
+            <select id="settingDefaultMode" class="select-full" style="margin-bottom:12px;">
+              <option value="mention">@点名协作 — 精准响应被 @ 的智能体</option>
+              <option value="broadcast">全员并行 — 所有成员同时响应</option>
+              <option value="round-robin">顺序圆桌 — 按顺序依次接力发言</option>
+              <option value="moderator">主持人调度 — 主持人拆分并调度成员</option>
+            </select>
+
+            <label class="field-label">默认自动接力最大轮数</label>
+            <select id="settingDefaultHops" class="select-full" style="margin-bottom:12px;" title="默认自动接力最大轮数" data-hop-limit></select>
+
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">新建会话默认开启 Git Worktree 隔离</div>
+                <div class="rc-desc">在独立分支工作树运行，避免多任务同时改动主分支文件。</div>
+              </div>
+              <input id="settingDefaultWorktree" type="checkbox" />
+            </label>
+          </div>
+
+          <div id="settingsTabAbout" class="settings-pane">
+            <div class="about-hero">
+              <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
+              <div>
+                <div style="font-size:16px;font-weight:600;">ChorusCode</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.3.0 · 多智能体协同与群聊桌面工作台</div>
+              </div>
+            </div>
+            <div class="about-meta-list">
+              <div class="about-meta-item">
+                <span>数据目录</span>
+                <code id="aboutDataDir">-</code>
+              </div>
+              <div class="about-meta-item">
+                <span>SQLite 数据库</span>
+                <code id="aboutDbPath">-</code>
+              </div>
+            </div>
+            <button id="btnOpenDataDir" class="btn btn-secondary btn-xs" style="margin-top:12px;" type="button">在资源管理器中打开数据目录</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalSettings" type="button">关闭</button>
+        <button id="btnSaveSettings" class="btn btn-primary" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Close Confirmation -->
+  <div id="modalClosePrompt" class="modal-backdrop" hidden>
+    <div class="modal-card modal-close-card">
+      <div class="modal-header">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <img src="/assets/logo.png" alt="" style="width:22px;height:22px;border-radius:5px;" onerror="this.style.display='none'" />
+          <h2>关闭 ChorusCode</h2>
+        </div>
+        <button class="icon-btn" data-close="modalClosePrompt" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="close-prompt-desc">您希望直接退出程序，还是最小化到右下角系统托盘？</p>
+        <p class="close-prompt-sub">最小化到托盘后，后台多智能体协同任务与本地服务仍会保持运行。</p>
+        <label class="checkbox-row close-remember-row">
+          <input id="closeRememberCheckbox" type="checkbox" />
+          <span>记住我的选择，下次不再提示（可在「设置 → 通用与关闭」中修改）</span>
+        </label>
+      </div>
+      <div class="modal-footer close-prompt-footer">
+        <button class="btn btn-ghost" data-close="modalClosePrompt" type="button">取消</button>
+        <div style="display:flex;gap:8px;">
+          <button id="btnConfirmQuit" class="btn btn-danger" type="button">直接退出程序</button>
+          <button id="btnConfirmMinimize" class="btn btn-primary" type="button">最小化到托盘</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Teams Manager -->
+  <div id="modalTeams" class="modal-backdrop" hidden>
+    <div class="modal-card modal-teams">
+      <div class="modal-header">
+        <h2>团队管理（支持同智能体分饰多角、相同或不同模型）</h2>
+        <button class="icon-btn" data-close="modalTeams" type="button">✕</button>
+      </div>
+      <div class="modal-body modal-body-teams">
+        <div class="teams-mgr-grid">
+          <div class="teams-list-pane">
+            <div class="teams-pane-header">
+              <div class="teams-pane-title-row">
+                <span class="field-label" style="margin:0;">团队列表</span>
+                <span id="teamsCountBadge" class="teams-count-badge" hidden></span>
+              </div>
+              <button id="btnNewTeamForm" class="btn btn-secondary btn-xs" type="button">+ 新建团队</button>
+            </div>
+            <div id="teamsManagerList" class="teams-manager-list"></div>
+          </div>
+          <div class="teams-editor-pane">
+            <div class="teams-pane-header">
+              <div class="teams-pane-title-row">
+                <span id="teamEditorTitle" class="field-label" style="margin:0;">团队配置编辑</span>
+                <span id="teamEditorStatus" class="team-editor-status" hidden></span>
+              </div>
+            </div>
+            <div id="teamEditorScroll" class="teams-editor-scroll">
+              <input id="teamEditName" class="input-compact" type="text" placeholder="团队名称（如：全栈敏捷交付组）" />
+              <input id="teamEditDesc" class="input-compact" style="margin-top:6px;" type="text" placeholder="简介与适用场景（可选）" />
+              <div class="grid-2" style="margin-top:6px;">
+                <div>
+                  <label class="field-label">协作模式</label>
+                  <select id="teamEditMode" class="select-full">
+                    <option value="mention">@点名协作</option>
+                    <option value="broadcast">全员并行</option>
+                    <option value="round-robin">顺序圆桌</option>
+                    <option value="moderator">主持人调度</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">自动接力上限</label>
+                  <select id="teamEditHops" class="select-full" title="自动接力上限" data-hop-limit></select>
+                </div>
+              </div>
+              <label class="checkbox-row" style="margin-top:6px;">
+                <input id="teamEditWorktree" type="checkbox" />
+                <span>使用此团队开启群聊时默认创建独立 Git Worktree 分支</span>
+              </label>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+                <span class="field-label" style="margin:0;">配置角色成员（可重复选同一智能体，配相同或不同模型）</span>
+                <button id="btnAddTeamRoleSlot" class="btn btn-secondary btn-xs" type="button">+ 添加角色</button>
+              </div>
+              <div id="teamMembersEditor" class="picker-list"></div>
+            </div>
+            <div class="teams-editor-actions">
+              <span id="teamEditorHint" class="teams-editor-hint"></span>
+              <div class="teams-editor-actions-btns">
+                <button id="btnResetTeamForm" class="btn btn-ghost btn-xs" type="button">放弃修改</button>
+                <button id="btnSaveTeam" class="btn btn-primary btn-xs" type="button">保存团队</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalTeams" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Project Rules & Shared Memory (#1) -->
+  <div id="modalRules" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>项目共享规则 &amp; 记忆 (CHORUS.md / AGENTS.md)</h2>
+        <button class="icon-btn" data-close="modalRules" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="rulesWorkspaceLabel" class="rc-desc" style="margin-bottom:8px;"></div>
+        <div id="rulesDetectedBadges" class="rules-detected-list"></div>
+        <div class="rules-file-tabs">
+          <button id="btnRulesTabChorus" class="btn btn-secondary btn-xs active" data-rule-file="CHORUS.md" type="button">编辑 CHORUS.md</button>
+          <button id="btnRulesTabAgents" class="btn btn-secondary btn-xs" data-rule-file="AGENTS.md" type="button">编辑 AGENTS.md</button>
+        </div>
+        <textarea id="rulesEditor" class="textarea-compact rules-editor" rows="12" placeholder="# 项目编码规范与多 Agent 协作约定&#10;- 所有 C# 代码使用 ..."></textarea>
+        <label class="checkbox-row" style="margin-top:8px;">
+          <input id="rulesAutoInjectChk" type="checkbox" />
+          <span>自动将该规则注入到所有智能体的首轮系统上下文中</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalRules" type="button">关闭</button>
+        <button id="btnSaveRuleFile" class="btn btn-primary" type="button">保存规则文件</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Prompt Recipes & Presets Library (#4) -->
+  <div id="modalPrompts" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>自定义 Prompt 配方库 &amp; 模板导入导出</h2>
+        <button class="icon-btn" data-close="modalPrompts" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+          <input id="promptSearchInput" class="input-compact" style="max-width:260px;" type="text" placeholder="搜索配方标题或内容…" />
+          <div style="display:flex;gap:6px;">
+            <button id="btnExportLibrary" class="btn btn-secondary btn-xs" type="button">导出 JSON</button>
+            <button id="btnImportLibrary" class="btn btn-secondary btn-xs" type="button">导入 JSON</button>
+            <input id="importLibraryFileInput" type="file" accept=".json,application/json" hidden />
+          </div>
+        </div>
+        <div id="promptRecipesList" class="recipe-list"></div>
+        <div class="custom-agent-box" style="margin-top:12px;">
+          <div class="field-label" style="margin-bottom:6px;">新增 / 更新 Prompt 配方</div>
+          <div class="grid-2" style="margin-bottom:8px;">
+            <input id="recipeTitleInput" class="input-compact" type="text" placeholder="配方名称（如：安全审计提示词）" />
+            <input id="recipeCategoryInput" class="input-compact" type="text" placeholder="分类（如：审查 / 重构 / 调试）" />
+          </div>
+          <textarea id="recipeContentInput" class="textarea-compact" rows="4" placeholder="输入可一键插入输入框的 Prompt 内容（支持 @handle 引用）…"></textarea>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+            <button id="btnResetRecipeForm" class="btn btn-ghost btn-xs" type="button">清空重填</button>
+            <button id="btnSaveRecipe" class="btn btn-primary btn-xs" type="button">保存配方</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalPrompts" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Worktree Conflict Audit & Cleanup (#6) -->
+  <div id="modalWorktrees" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>Git Worktree 冲突审计与清理</h2>
+        <button class="icon-btn" data-close="modalWorktrees" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="wtAuditSummary" class="rc-desc" style="margin-bottom:8px;"></div>
+        <div id="wtConflictsBox" hidden></div>
+        <div id="wtAuditList" class="wt-audit-list"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;">
+        <button id="btnPruneOrphanWts" class="btn btn-danger" type="button">预览并清理可回收工作树</button>
+        <div style="display:flex;gap:8px;">
+          <button id="btnRefreshWtAudit" class="btn btn-secondary" type="button">重新扫描</button>
+          <button class="btn btn-ghost" data-close="modalWorktrees" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global Full-Text Search (#7) -->
+  <div id="modalSearch" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>全局对话检索 (Ctrl+Shift+F)</h2>
+        <button class="icon-btn" data-close="modalSearch" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="input-with-btn" style="margin-bottom:10px;">
+          <input id="globalSearchInput" class="input-compact" type="text" placeholder="输入关键词跨所有群聊、智能体回复、报错日志搜索…" />
+          <button id="btnRunGlobalSearch" class="btn btn-primary btn-xs" type="button">搜索</button>
+        </div>
+        <div id="globalSearchResults" class="search-hits-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalSearch" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="workspacePopover" class="ws-popover" hidden></div>
+  <div id="rosterModelPopover" class="model-popover" hidden></div>
+  <div id="effortPopover" class="effort-popover" hidden></div>
+  <div id="refContextMenu" class="ctx-menu" hidden></div>
+  <div id="paneResizeHud" class="resize-hud" hidden></div>
+
+  <div id="imageLightbox" class="lightbox-backdrop" aria-label="图片预览" hidden>
+    <div class="lightbox-content">
+      <button id="btnCloseLightbox" class="lightbox-close" title="关闭预览 (Esc)" type="button">✕</button>
+      <img id="imageLightboxImg" alt="" />
+      <div id="imageLightboxCaption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <div id="uiTooltip" class="ui-tooltip" hidden></div>
+  <div id="toastHost" class="toast-host" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

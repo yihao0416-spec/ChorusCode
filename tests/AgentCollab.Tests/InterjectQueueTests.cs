@@ -1,0 +1,317 @@
+using AgentCollab.Server.Drivers;
+using AgentCollab.Server.Models;
+using AgentCollab.Server.Orchestration;
+using AgentCollab.Server.Storage;
+
+namespace AgentCollab.Tests;
+
+public class InterjectQueueTests
+{
+    [Fact]
+    public async Task SubmitWhileRunningQueuesAndDrainsAfterNormalCompletion()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-queue-drain-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var turn1Started = NewSignal();
+            var allowTurn1Finish = NewSignal();
+            var turn2Completed = NewSignal();
+            var seenPrompts = new List<string>();
+            var gate = new object();
+
+            var turnIndex = 0;
+
+            async IAsyncEnumerable<AgentStreamEvent> Handle(AgentRunRequest req)
+            {
+                var currentTurn = Interlocked.Increment(ref turnIndex);
+                lock (gate) seenPrompts.Add(req.Prompt);
+                if (currentTurn == 1)
+                {
+                    turn1Started.TrySetResult();
+                    await allowTurn1Finish.Task;
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "reply-1");
+                    yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+                    yield break;
+                }
+
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "reply-2");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+                turn2Completed.TrySetResult();
+            }
+
+            var orchestrator = CreateOrchestrator(root, db, new CallbackDriver(Handle));
+            var (firstMsg, firstQueued, _) = await orchestrator.SubmitUserMessageAsync(room.Id, "first");
+            Assert.NotNull(firstMsg);
+            Assert.Null(firstQueued);
+
+            await turn1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(orchestrator.IsRunning(room.Id));
+
+            var (secondMsg, secondQueued, queueSnapshot) = await orchestrator.SubmitUserMessageAsync(room.Id, "second queued", mode: "auto");
+            Assert.Null(secondMsg);
+            Assert.NotNull(secondQueued);
+            Assert.Single(queueSnapshot);
+            Assert.Single(orchestrator.GetQueuedMessages(room.Id));
+
+            allowTurn1Finish.TrySetResult();
+            await turn2Completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => !orchestrator.IsRunning(room.Id) && orchestrator.GetQueuedMessages(room.Id).Count == 0);
+
+            var msgs = db.GetMessages(room.Id);
+            Assert.Contains(msgs, m => m.SenderType == "user" && m.Content == "first");
+            Assert.Contains(msgs, m => m.SenderType == "user" && m.Content == "second queued");
+            Assert.Contains(msgs, m => m.SenderType == "agent" && m.Content == "reply-1");
+            Assert.Contains(msgs, m => m.SenderType == "agent" && m.Content == "reply-2");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public void QueueRemovePreservesRemainingOrder()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-queue-order-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var orchestrator = CreateOrchestrator(root, db, new CallbackDriver(_ => EmptyEvents()));
+
+            var q1 = orchestrator.EnqueueUserMessage(room.Id, "msg-1");
+            var q2 = orchestrator.EnqueueUserMessage(room.Id, "msg-2");
+            var q3 = orchestrator.EnqueueUserMessage(room.Id, "msg-3");
+
+            Assert.Equal(["msg-1", "msg-2", "msg-3"], orchestrator.GetQueuedMessages(room.Id).Select(x => x.Content));
+            Assert.True(orchestrator.RemoveQueuedMessage(room.Id, q2.Id, out var removed));
+            Assert.Equal("msg-2", removed?.Content);
+            Assert.Equal(["msg-1", "msg-3"], orchestrator.GetQueuedMessages(room.Id).Select(x => x.Content));
+
+            orchestrator.ClearQueuedMessages(room.Id);
+            Assert.Empty(orchestrator.GetQueuedMessages(room.Id));
+            Assert.NotEqual(q1.Id, q3.Id);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task InterjectWhileRunningCancelsActiveTurnAndStartsImmediately()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-interject-now-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var turn1Started = NewSignal();
+            var interjectCompleted = NewSignal();
+
+            var turnIndex = 0;
+
+            async IAsyncEnumerable<AgentStreamEvent> Handle(AgentRunRequest req)
+            {
+                var currentTurn = Interlocked.Increment(ref turnIndex);
+                if (currentTurn == 1)
+                {
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "partial-slow");
+                    turn1Started.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, req.CancellationToken);
+                    yield break;
+                }
+
+                Assert.Contains("此轮在中途被用户停止", req.Prompt);
+                Assert.Contains("urgent interject", req.Prompt);
+
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "fast-interjected-reply");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+                interjectCompleted.TrySetResult();
+            }
+
+            var orchestrator = CreateOrchestrator(root, db, new CallbackDriver(Handle));
+            await orchestrator.SubmitUserMessageAsync(room.Id, "slow task");
+            await turn1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var (msg, queued, _) = await orchestrator.SubmitUserMessageAsync(room.Id, "urgent interject", mode: "interject");
+            Assert.NotNull(msg);
+            Assert.Null(queued);
+            Assert.Equal("urgent interject", msg!.Content);
+
+            await interjectCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => !orchestrator.IsRunning(room.Id));
+
+            var agentMsgs = db.GetMessages(room.Id).Where(m => m.SenderType == "agent").ToList();
+            Assert.Contains(agentMsgs, m => m.Status == MessageStatuses.Cancelled && m.Content == "partial-slow");
+            Assert.Contains(agentMsgs, m => m.Status == MessageStatuses.Completed && m.Content == "fast-interjected-reply");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task PromoteQueuedMessageInterjectsImmediately()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-promote-queue-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var turn1Started = NewSignal();
+            var promotedCompleted = NewSignal();
+
+            var turnIndex = 0;
+
+            async IAsyncEnumerable<AgentStreamEvent> Handle(AgentRunRequest req)
+            {
+                var currentTurn = Interlocked.Increment(ref turnIndex);
+                if (currentTurn == 1)
+                {
+                    turn1Started.TrySetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, req.CancellationToken);
+                    yield break;
+                }
+
+                Assert.Contains("promote me", req.Prompt);
+
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "promoted-done");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+                promotedCompleted.TrySetResult();
+            }
+
+            var orchestrator = CreateOrchestrator(root, db, new CallbackDriver(Handle));
+            await orchestrator.SubmitUserMessageAsync(room.Id, "initial");
+            await turn1Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var (_, queued, _) = await orchestrator.SubmitUserMessageAsync(room.Id, "promote me", mode: "queue");
+            Assert.NotNull(queued);
+
+            var promotedMsg = await orchestrator.PromoteQueuedMessageAsync(room.Id, queued!.Id);
+            Assert.Equal("promote me", promotedMsg.Content);
+            Assert.Empty(orchestrator.GetQueuedMessages(room.Id));
+
+            await promotedCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => !orchestrator.IsRunning(room.Id));
+
+            Assert.Contains(db.GetMessages(room.Id), m => m.SenderType == "agent" && m.Content == "promoted-done");
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task QueuedMessageDuringModeratorWaveInjectsBetweenWaves()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-wave-inject-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 5;
+            db.UpdateConversation(room);
+
+            db.UpsertMember(new ConversationMember { Id = "lead", ConversationId = room.Id, AgentId = "agent", DisplayName = "Lead", MemberHandle = "lead", IsModerator = true, SortOrder = 0 });
+            db.UpsertMember(new ConversationMember { Id = "coder", ConversationId = room.Id, AgentId = "agent", DisplayName = "Coder", MemberHandle = "coder", SortOrder = 1 });
+            db.UpsertMember(new ConversationMember { Id = "reviewer", ConversationId = room.Id, AgentId = "agent", DisplayName = "Reviewer", MemberHandle = "reviewer", SortOrder = 2 });
+
+            var leadStarted = NewSignal();
+            var allowLeadFinish = NewSignal();
+            var speakers = new List<string>();
+            var gate = new object();
+
+            async IAsyncEnumerable<AgentStreamEvent> Handle(AgentRunRequest req)
+            {
+                lock (gate) speakers.Add(req.MemberId ?? "");
+                if (req.MemberId == "lead" && speakers.Count == 1)
+                {
+                    leadStarted.TrySetResult();
+                    await allowLeadFinish.Task;
+                    // Lead originally wanted coder -> reviewer, but user queued "@reviewer override"
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "<<<PIPELINE: @coder -> @reviewer>>>");
+                    yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+                    yield break;
+                }
+
+                await Task.CompletedTask;
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: $"<<<DONE>>> ack from {req.MemberId}");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var orchestrator = CreateOrchestrator(root, db, new CallbackDriver(Handle));
+            await orchestrator.SubmitUserMessageAsync(room.Id, "build feature");
+            await leadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Queue mid-wave redirection to @reviewer before lead finishes
+            var (_, queued, _) = await orchestrator.SubmitUserMessageAsync(room.Id, "@reviewer switch target", mode: "queue");
+            Assert.NotNull(queued);
+
+            allowLeadFinish.TrySetResult();
+            await WaitUntilAsync(() => !orchestrator.IsRunning(room.Id));
+
+            Assert.Equal(["lead", "reviewer"], speakers);
+            Assert.Empty(orchestrator.GetQueuedMessages(room.Id));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    private static GroupChatOrchestrator CreateOrchestrator(string root, AppDatabase db, IAgentDriver driver)
+    {
+        var bus = new EventBus();
+        var approvals = new ApprovalService(bus);
+        var git = new GitWorktreeService(root);
+        var delegation = new DelegationService(db, bus, git, [driver]);
+        return new GroupChatOrchestrator(db, bus, delegation, git,
+            new WorkspaceToolService(root), approvals, new AcpAgentDriver(approvals), [driver]);
+    }
+
+    private static AppDatabase CreateDatabase(string root, out Conversation room, string kind = ConversationKinds.Direct)
+    {
+        var db = new AppDatabase(root);
+        db.UpsertAgent(new AgentConfig
+        {
+            Id = "agent", Name = "Agent", Handle = "agent", Driver = AgentDriverType.Claude,
+            Enabled = true, Installed = true
+        });
+        room = new Conversation
+        {
+            Id = "room1", Title = "Room", Kind = kind,
+            WorkspacePath = root, CreatedAt = "2026-12-07T00:00:00Z", UpdatedAt = "2026-12-07T00:00:00Z"
+        };
+        db.InsertConversation(room);
+        if (kind == ConversationKinds.Direct)
+            db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent" });
+        return db;
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> EmptyEvents()
+    {
+        await Task.CompletedTask;
+        yield break;
+    }
+
+    private static TaskCompletionSource NewSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition()) await Task.Delay(20, timeout.Token);
+    }
+
+    private static void TryDelete(string root)
+    {
+        try { Directory.Delete(root, true); } catch { }
+    }
+
+    private sealed class CallbackDriver(Func<AgentRunRequest, IAsyncEnumerable<AgentStreamEvent>> handler) : IAgentDriver
+    {
+        public AgentDriverType DriverType => AgentDriverType.Claude;
+        public IAsyncEnumerable<AgentStreamEvent> RunTurnAsync(AgentRunRequest request) => handler(request);
+    }
+}

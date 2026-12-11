@@ -1,0 +1,620 @@
+using AgentCollab.Server.Drivers;
+using AgentCollab.Server.Models;
+using AgentCollab.Server.Orchestration;
+using AgentCollab.Server.Storage;
+
+namespace AgentCollab.Tests;
+
+public class OrchestrationRegressionTests
+{
+    [Fact]
+    public async Task DelegatedCancellationPreservesPartialMessage()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-delegation-cancel-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var parent);
+            var started = NewSignal();
+            var driver = new CallbackDriver(request => CancelAfterPartial(request, started));
+            var bus = new EventBus();
+            var delegation = new DelegationService(db, bus, new GitWorktreeService(root), [driver]);
+
+            var task = await delegation.StartDelegationAsync(parent.Id, "user", "agent", "cancel", "work", false);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(delegation.CancelTask(task.Id));
+            await WaitUntilAsync(() => db.GetTask(task.Id)?.Status == TaskStatuses.Cancelled);
+
+            var message = Assert.Single(db.GetMessages(task.ChildConversationId), m => m.SenderType == "agent");
+            Assert.Equal(MessageStatuses.Cancelled, message.Status);
+            Assert.Equal("partial reply", message.Content);
+            Assert.Equal("partial thinking", message.Thinking);
+            Assert.Contains("tool-1", message.ToolCallsJson);
+            var report = Assert.Single(db.GetMessages(parent.Id), m => m.SenderType == "system");
+            Assert.Contains(TaskStatuses.Cancelled, report.Content);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task TerminalCancellationPreservesOutput()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-terminal-cancel-").FullName;
+        var service = new WorkspaceToolService(root);
+        var runId = Guid.NewGuid().ToString("D");
+        var marker = Path.Combine(root, "started.txt").Replace("'", "''");
+        Task<(string RunId, int ExitCode, string Output)>? run = null;
+        try
+        {
+            run = service.RunTerminalCommandAsync(root,
+                $"[Console]::WriteLine('partial-output'); [IO.File]::WriteAllText('{marker}', 'started'); Start-Sleep -Seconds 30",
+                CancellationToken.None, runId);
+            await WaitUntilAsync(() => File.Exists(marker));
+            Assert.True(service.KillTerminalRun(runId));
+
+            var result = await run.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(-1, result.ExitCode);
+            Assert.Contains("partial-output", result.Output);
+            Assert.Contains("[已取消或超时]", result.Output);
+        }
+        finally
+        {
+            if (run is not null && !run.IsCompleted) service.KillTerminalRun(runId);
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task StopConversationDoesNotDelegateFromCancelledReply()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-stop-delegate-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var parent);
+            var started = NewSignal();
+            var driver = new CallbackDriver(request => request.ConversationId == parent.Id
+                ? ReturnCancelledDirective(request, started)
+                : EmptyEvents());
+            var bus = new EventBus();
+            var git = new GitWorktreeService(root);
+            var approvals = new ApprovalService(bus);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            var orchestrator = new GroupChatOrchestrator(db, bus, delegation, git,
+                new WorkspaceToolService(root), approvals, new AcpAgentDriver(approvals), [driver]);
+
+            await orchestrator.HandleUserMessageAsync(parent.Id, "start");
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(orchestrator.StopConversation(parent.Id));
+            await WaitUntilAsync(() => !orchestrator.IsRunning(parent.Id));
+
+            Assert.Empty(db.GetTasks(parent.Id));
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task ForkConversationRejectsRunningSource()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-running-fork-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var parent);
+            var started = NewSignal();
+            var driver = new CallbackDriver(request => WaitForCancellation(request, started));
+            var bus = new EventBus();
+            var git = new GitWorktreeService(root);
+            var approvals = new ApprovalService(bus);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            var orchestrator = new GroupChatOrchestrator(db, bus, delegation, git,
+                new WorkspaceToolService(root), approvals, new AcpAgentDriver(approvals), [driver]);
+
+            await orchestrator.HandleUserMessageAsync(parent.Id, "start");
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try
+            {
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    orchestrator.ForkConversationAsync(parent.Id, new ForkConversationRequest()));
+                Assert.Contains("停止", ex.Message);
+            }
+            finally
+            {
+                orchestrator.StopConversation(parent.Id);
+                await WaitUntilAsync(() => !orchestrator.IsRunning(parent.Id));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreFilesRejectsWorkspaceWithAnotherActiveConversation()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-shared-restore-").FullName;
+        try
+        {
+            var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
+            var workspace = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName;
+            await RunGit(workspace, "init");
+            await RunGit(workspace, "config", "user.email", "test@chorus.local");
+            await RunGit(workspace, "config", "user.name", "Test");
+            var sourceFile = Path.Combine(workspace, "shared.txt");
+            await File.WriteAllTextAsync(sourceFile, "base");
+            await RunGit(workspace, "add", ".");
+            await RunGit(workspace, "commit", "-m", "initial");
+
+            var db = new AppDatabase(data);
+            db.UpsertAgent(new AgentConfig
+            {
+                Id = "agent", Name = "Agent", Handle = "agent", Driver = AgentDriverType.Claude,
+                Enabled = true, Installed = true
+            });
+            foreach (var id in new[] { "source", "other" })
+            {
+                db.InsertConversation(new Conversation
+                {
+                    Id = id, Title = id, Kind = ConversationKinds.Direct, WorkspacePath = workspace,
+                    CreatedAt = "2026-12-03T00:00:00Z", UpdatedAt = "2026-12-03T00:00:00Z"
+                });
+                db.UpsertMember(new ConversationMember { Id = $"member-{id}", ConversationId = id, AgentId = "agent" });
+            }
+            var sourceMessage = db.InsertMessage(new ChatMessage { ConversationId = "source", Content = "source" });
+            var git = new GitWorktreeService(data);
+            var checkpoint = await git.CreateCheckpointSnapshotAsync(workspace, "cp-shared");
+            Assert.True(checkpoint.Ok, checkpoint.Summary);
+            db.InsertCheckpoint(new CheckpointRecord
+            {
+                Id = "cp-shared", ConversationId = "source", MessageId = sourceMessage.Id,
+                GitRef = checkpoint.GitRef, HeadSha = checkpoint.HeadSha, WorkingDirectory = workspace
+            });
+
+            var started = NewSignal();
+            var driver = new CallbackDriver(request => WaitForCancellation(request, started));
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            var orchestrator = new GroupChatOrchestrator(db, bus, delegation, git,
+                new WorkspaceToolService(data), approvals, new AcpAgentDriver(approvals), [driver]);
+            await orchestrator.HandleUserMessageAsync("other", "work");
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await File.WriteAllTextAsync(sourceFile, "other active edit");
+            try
+            {
+                var result = await orchestrator.RestoreCheckpointAsync("source", "cp-shared",
+                    new RestoreCheckpointRequest(RestoreFiles: true, TruncateMessagesAfter: false));
+
+                Assert.Equal("other active edit", await File.ReadAllTextAsync(sourceFile));
+                Assert.False(result.Ok);
+                Assert.Contains("另一会话", result.Message);
+            }
+            finally
+            {
+                orchestrator.StopConversation("other");
+                await WaitUntilAsync(() => !orchestrator.IsRunning("other"));
+            }
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestoreFilesRejectsParentChildWorkspaceWithAnotherActiveConversation(bool otherIsParent)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-nested-restore-").FullName;
+        GroupChatOrchestrator? orchestrator = null;
+        try
+        {
+            var (db, git, repo, project, sourceFile) = await CreateRestoreRepositoryAsync(root);
+            var sourceDirectory = otherIsParent ? project : repo;
+            var otherDirectory = WithAlternateCaseAndSeparators(otherIsParent ? repo : project);
+            AddRestoreConversations(db, sourceDirectory, otherDirectory);
+            await CreateSourceCheckpointAsync(db, git, sourceDirectory);
+            orchestrator = CreateOrchestrator(db, git, root);
+
+            await orchestrator.HandleUserMessageAsync("other", "work");
+            await WaitUntilAsync(() => orchestrator.IsRunning("other"));
+            await File.WriteAllTextAsync(sourceFile, "other active nested edit");
+
+            var result = await orchestrator.RestoreCheckpointAsync("source", "cp-shared",
+                new RestoreCheckpointRequest(RestoreFiles: true, TruncateMessagesAfter: false));
+
+            Assert.False(result.Ok);
+            Assert.Contains("另一会话", result.Message);
+            Assert.Equal("other active nested edit", await File.ReadAllTextAsync(sourceFile));
+        }
+        finally
+        {
+            if (orchestrator is not null) await StopConversationAsync(orchestrator, "other");
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestoreFilesRejectsPersistedActiveDelegationWorkspaceOverlap(bool taskIsParent)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-task-restore-").FullName;
+        GroupChatOrchestrator? orchestrator = null;
+        try
+        {
+            var (db, git, repo, project, sourceFile) = await CreateRestoreRepositoryAsync(root);
+            var sourceDirectory = taskIsParent ? project : repo;
+            var taskDirectory = WithAlternateCaseAndSeparators(taskIsParent ? repo : project);
+            var unrelated = Directory.CreateDirectory(Path.Combine(root, "unrelated")).FullName;
+            AddRestoreConversations(db, sourceDirectory, unrelated);
+            await CreateSourceCheckpointAsync(db, git, sourceDirectory);
+            db.InsertTask(new DelegationTask
+            {
+                Id = "active-task", ConversationId = "other", TargetAgentId = "agent",
+                WorkingDirectory = taskDirectory, Status = TaskStatuses.Running,
+                ChildConversationId = "other", CreatedAt = "2026-12-03T00:00:00Z"
+            });
+            orchestrator = CreateOrchestrator(db, git, root);
+
+            await orchestrator.HandleUserMessageAsync("other", "work");
+            await WaitUntilAsync(() => orchestrator.IsRunning("other"));
+            await File.WriteAllTextAsync(sourceFile, "active task edit");
+
+            var result = await orchestrator.RestoreCheckpointAsync("source", "cp-shared",
+                new RestoreCheckpointRequest(RestoreFiles: true, TruncateMessagesAfter: false));
+
+            Assert.False(result.Ok);
+            Assert.Contains("活动任务", result.Message);
+            Assert.Equal("active task edit", await File.ReadAllTextAsync(sourceFile));
+        }
+        finally
+        {
+            if (orchestrator is not null) await StopConversationAsync(orchestrator, "other");
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreFilesAllowsUnrelatedActiveWorkspaceWithSamePrefix()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-prefix-restore-").FullName;
+        GroupChatOrchestrator? orchestrator = null;
+        try
+        {
+            var (db, git, repo, _, sourceFile) = await CreateRestoreRepositoryAsync(root);
+            var sibling = Directory.CreateDirectory(Path.Combine(root, "repo-copy")).FullName;
+            AddRestoreConversations(db, repo, sibling);
+            await CreateSourceCheckpointAsync(db, git, repo);
+            db.InsertTask(new DelegationTask
+            {
+                Id = "sibling-task", ConversationId = "other", TargetAgentId = "agent",
+                WorkingDirectory = Path.Combine(sibling, "nested"), Status = TaskStatuses.Running,
+                ChildConversationId = "other", CreatedAt = "2026-12-03T00:00:00Z"
+            });
+            orchestrator = CreateOrchestrator(db, git, root);
+
+            await orchestrator.HandleUserMessageAsync("other", "work");
+            await WaitUntilAsync(() => orchestrator.IsRunning("other"));
+            await File.WriteAllTextAsync(sourceFile, "source later edit");
+
+            var result = await orchestrator.RestoreCheckpointAsync("source", "cp-shared",
+                new RestoreCheckpointRequest(RestoreFiles: true, TruncateMessagesAfter: false));
+
+            Assert.True(result.Ok, result.Message);
+            Assert.Equal("base", await File.ReadAllTextAsync(sourceFile));
+        }
+        finally
+        {
+            if (orchestrator is not null) await StopConversationAsync(orchestrator, "other");
+            TryDelete(root);
+        }
+    }
+
+    [Fact]
+    public async Task UnbornHeadPublishesVisibleCheckpointWarningAndContinues()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-unborn-warning-").FullName;
+        GroupChatOrchestrator? orchestrator = null;
+        IDisposable? subscription = null;
+        Task? receiveEvents = null;
+        try
+        {
+            var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
+            var repo = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName;
+            await RunGit(repo, "init");
+            await File.WriteAllTextAsync(Path.Combine(repo, "first.txt"), "first snapshot content");
+            var db = new AppDatabase(data);
+            db.UpsertAgent(new AgentConfig
+            {
+                Id = "agent", Name = "Agent", Handle = "agent", Driver = AgentDriverType.Claude,
+                Enabled = true, Installed = true
+            });
+            db.InsertConversation(new Conversation
+            {
+                Id = "source", Title = "source", Kind = ConversationKinds.Direct, WorkspacePath = repo,
+                CreatedAt = "2026-12-03T00:00:00Z", UpdatedAt = "2026-12-03T00:00:00Z"
+            });
+            db.UpsertMember(new ConversationMember { Id = "member-source", ConversationId = "source", AgentId = "agent" });
+            var bus = new EventBus();
+            var driver = new CallbackDriver(_ => EmptyEvents());
+            var approvals = new ApprovalService(bus);
+            var git = new GitWorktreeService(data);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            orchestrator = new GroupChatOrchestrator(db, bus, delegation, git,
+                new WorkspaceToolService(data), approvals, new AcpAgentDriver(approvals), [driver]);
+            subscription = bus.Subscribe("source", out var events);
+            var published = new List<string>();
+            var publishedSignal = NewSignal();
+            receiveEvents = Task.Run(async () =>
+            {
+                await foreach (var evt in events.ReadAllAsync())
+                {
+                    if (evt.Type != "message_completed" || evt.Payload is not ChatMessage message) continue;
+                    published.Add(evt.Type);
+                    if (message.SenderName == "快照未保存") publishedSignal.TrySetResult();
+                }
+            });
+
+            await orchestrator.HandleUserMessageAsync("source", "first message");
+            await publishedSignal.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => !orchestrator.IsRunning("source"));
+
+            var warning = Assert.Single(db.GetMessages("source"), m => m.SenderName == "快照未保存");
+            Assert.Contains("仓库尚无提交", warning.Content);
+            Assert.Contains("message_completed", published);
+            Assert.Empty(db.GetCheckpoints("source"));
+            Assert.Equal("first snapshot content", await File.ReadAllTextAsync(Path.Combine(repo, "first.txt")));
+        }
+        finally
+        {
+            subscription?.Dispose();
+            if (receiveEvents is not null) await receiveEvents;
+            if (orchestrator is not null) await StopConversationAsync(orchestrator, "source");
+            TryDelete(root);
+        }
+    }
+
+    private static async Task<(AppDatabase Db, GitWorktreeService Git, string Repo, string Project, string SourceFile)>
+        CreateRestoreRepositoryAsync(string root)
+    {
+        var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
+        var repo = Directory.CreateDirectory(Path.Combine(root, "repo")).FullName;
+        var project = Directory.CreateDirectory(Path.Combine(repo, "project")).FullName;
+        await RunGit(repo, "init");
+        await RunGit(repo, "config", "user.email", "test@chorus.local");
+        await RunGit(repo, "config", "user.name", "Test");
+        var sourceFile = Path.Combine(repo, "shared.txt");
+        await File.WriteAllTextAsync(sourceFile, "base");
+        await RunGit(repo, "add", ".");
+        await RunGit(repo, "commit", "-m", "initial");
+        var db = new AppDatabase(data);
+        db.UpsertAgent(new AgentConfig
+        {
+            Id = "agent", Name = "Agent", Handle = "agent", Driver = AgentDriverType.Claude,
+            Enabled = true, Installed = true
+        });
+        return (db, new GitWorktreeService(data), repo, project, sourceFile);
+    }
+
+    private static void AddRestoreConversations(AppDatabase db, string sourceDirectory, string otherDirectory)
+    {
+        foreach (var (id, directory) in new[] { ("source", sourceDirectory), ("other", otherDirectory) })
+        {
+            db.InsertConversation(new Conversation
+            {
+                Id = id, Title = id, Kind = ConversationKinds.Direct, WorkspacePath = directory,
+                CreatedAt = "2026-12-03T00:00:00Z", UpdatedAt = "2026-12-03T00:00:00Z"
+            });
+            db.UpsertMember(new ConversationMember { Id = $"member-{id}", ConversationId = id, AgentId = "agent" });
+        }
+    }
+
+    private static async Task CreateSourceCheckpointAsync(AppDatabase db, GitWorktreeService git, string sourceDirectory)
+    {
+        var sourceMessage = db.InsertMessage(new ChatMessage { ConversationId = "source", Content = "source" });
+        var checkpoint = await git.CreateCheckpointSnapshotAsync(sourceDirectory, "cp-shared");
+        Assert.True(checkpoint.Ok, checkpoint.Summary);
+        db.InsertCheckpoint(new CheckpointRecord
+        {
+            Id = "cp-shared", ConversationId = "source", MessageId = sourceMessage.Id,
+            GitRef = checkpoint.GitRef, HeadSha = checkpoint.HeadSha, WorkingDirectory = sourceDirectory
+        });
+    }
+
+    private static GroupChatOrchestrator CreateOrchestrator(AppDatabase db, GitWorktreeService git, string data)
+    {
+        var bus = new EventBus();
+        var approvals = new ApprovalService(bus);
+        var driver = new CallbackDriver(request => WaitForCancellation(request, NewSignal()));
+        var delegation = new DelegationService(db, bus, git, [driver]);
+        return new GroupChatOrchestrator(db, bus, delegation, git,
+            new WorkspaceToolService(data), approvals, new AcpAgentDriver(approvals), [driver]);
+    }
+
+    private static string WithAlternateCaseAndSeparators(string path)
+    {
+        var parent = Directory.GetParent(path)!.FullName;
+        return Path.Combine(parent, Path.GetFileName(path).ToUpperInvariant(), ".").Replace('\\', '/');
+    }
+
+    private static async Task StopConversationAsync(GroupChatOrchestrator orchestrator, string conversationId)
+    {
+        if (!orchestrator.IsRunning(conversationId)) return;
+        orchestrator.StopConversation(conversationId);
+        await WaitUntilAsync(() => !orchestrator.IsRunning(conversationId));
+    }
+
+    private static AppDatabase CreateDatabase(string root, out Conversation parent, string kind = ConversationKinds.Direct)
+    {
+        var db = new AppDatabase(root);
+        db.UpsertAgent(new AgentConfig
+        {
+            Id = "agent", Name = "Agent", Handle = "agent", Driver = AgentDriverType.Claude,
+            Enabled = true, Installed = true
+        });
+        parent = new Conversation
+        {
+            Id = "parent", Title = "Parent", Kind = kind,
+            WorkspacePath = root, CreatedAt = "2026-12-03T00:00:00Z", UpdatedAt = "2026-12-03T00:00:00Z"
+        };
+        db.InsertConversation(parent);
+        db.UpsertMember(new ConversationMember { Id = "member", ConversationId = parent.Id, AgentId = "agent" });
+        return db;
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> CancelAfterPartial(
+        AgentRunRequest request, TaskCompletionSource started)
+    {
+        yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "partial reply");
+        yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: "partial thinking");
+        yield return new AgentStreamEvent(AgentEventKind.ToolCall, ToolName: "tool", ToolCallId: "tool-1");
+        started.TrySetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, request.CancellationToken);
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> ReturnCancelledDirective(
+        AgentRunRequest request, TaskCompletionSource started)
+    {
+        yield return new AgentStreamEvent(AgentEventKind.TextDelta,
+            Text: "<<<DELEGATE agent=\"agent\" title=\"late\">>>should not start<<<END_DELEGATE>>>");
+        started.TrySetResult();
+        try
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, request.CancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Some providers acknowledge cancellation by returning normally.
+        }
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> EmptyEvents()
+    {
+        await Task.CompletedTask;
+        yield break;
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> WaitForCancellation(
+        AgentRunRequest request, TaskCompletionSource started)
+    {
+        started.TrySetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, request.CancellationToken);
+        yield break;
+    }
+
+    private static TaskCompletionSource NewSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!condition()) await Task.Delay(20, timeout.Token);
+    }
+
+    private static async Task RunGit(string cwd, params string[] args)
+    {
+        var psi = new System.Diagnostics.ProcessStartInfo("git") { WorkingDirectory = cwd, UseShellExecute = false };
+        foreach (var arg in args) psi.ArgumentList.Add(arg);
+        using var process = System.Diagnostics.Process.Start(psi)!;
+        await process.WaitForExitAsync();
+        Assert.Equal(0, process.ExitCode);
+    }
+
+    private static void TryDelete(string root)
+    {
+        try { Directory.Delete(root, true); } catch { }
+    }
+
+    [Fact]
+    public async Task ResumedClaudeTurnKeepsHistoryForOneFreshAttempt()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-resume-prompt-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var prior = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "earlier context" });
+            db.UpdateMemberRuntime("member", providerSessionId: "original-session", lastSeenMessageId: prior.Id);
+            var observed = new TaskCompletionSource<AgentRunRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var driver = new CallbackDriver(request =>
+            {
+                observed.TrySetResult(request);
+                return EmptyEvents();
+            });
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            var git = new GitWorktreeService(root);
+            using var acp = new AcpAgentDriver(approvals);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            var orchestrator = new GroupChatOrchestrator(db, bus, delegation, git, new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            await orchestrator.HandleUserMessageAsync(room.Id, "follow-up question");
+            var run = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => !orchestrator.IsRunning(room.Id));
+
+            Assert.Equal("original-session", run.ProviderSessionId);
+            Assert.Equal("follow-up question", run.Prompt);
+            Assert.Contains("earlier context", run.FreshSessionPrompt);
+            Assert.Contains("follow-up question", run.FreshSessionPrompt);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(GroupModes.Mention, 0, 0)]
+    [InlineData(GroupModes.Mention, 10, 10)]
+    [InlineData(GroupModes.Moderator, 10, 10)]
+    [InlineData(GroupModes.Mention, AutoHopLimits.Unlimited, 14)]
+    [InlineData(GroupModes.Moderator, AutoHopLimits.Unlimited, 14)]
+    public async Task RelayStopsAtConfiguredDepthOrWhenNobodyIsMentioned(string mode, int limit, int lastHop)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-relay-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = mode;
+            room.MaxAutoHops = limit;
+            db.UpdateConversation(room);
+            db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent", MemberHandle = "lead", IsModerator = true });
+            db.UpsertMember(new ConversationMember { Id = "peer", ConversationId = room.Id, AgentId = "agent", MemberHandle = "peer", SortOrder = 1 });
+
+            var turns = 0;
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                await Task.Yield();
+                var depth = Interlocked.Increment(ref turns) - 1;
+                string target = request.MemberId == "member" ? "@peer" : "@lead";
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: depth < 14 ? target : "done");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var delegation = new DelegationService(db, bus, git, [driver]);
+            var orch = new GroupChatOrchestrator(db, bus, delegation, git, new WorkspaceToolService(root), approvals, acp, [driver]);
+            await orch.HandleUserMessageAsync(room.Id, "@lead start");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var replies = db.GetMessages(room.Id).Where(m => m.SenderType == "agent").ToList();
+            Assert.Equal(Enumerable.Range(0, lastHop + 1), replies.Select(m => m.HopDepth));
+            Assert.All(replies, reply => Assert.Equal(MessageStatuses.Completed, reply.Status));
+        }
+        finally { TryDelete(root); }
+    }
+
+    private sealed class CallbackDriver(Func<AgentRunRequest, IAsyncEnumerable<AgentStreamEvent>> handler) : IAgentDriver
+    {
+        public AgentDriverType DriverType => AgentDriverType.Claude;
+        public IAsyncEnumerable<AgentStreamEvent> RunTurnAsync(AgentRunRequest request) => handler(request);
+    }
+}

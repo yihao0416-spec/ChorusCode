@@ -1,0 +1,29 @@
+# .NET build & publish artifacts
+bin/
+obj/
+publish/
+TestResults/
+*.user
+*.suo
+*.cache
+
+# Local runtime databases, logs, WebView2 profiles, secrets
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.log
+*.WebView2/
+.env
+.env.*
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# IDE & OS metadata
+.vs/
+.idea/
+.DS_Store
+Thumbs.db

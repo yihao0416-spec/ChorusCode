@@ -1,0 +1,196 @@
+namespace AgentCollab.Server.Models;
+
+public static class CloseActions
+{
+    public const string Ask = "ask";
+    public const string Minimize = "minimize";
+    public const string Exit = "exit";
+
+    public static bool IsValid(string? value) =>
+        value is Ask or Minimize or Exit;
+
+    public static string Normalize(string? value) =>
+        IsValid(value) ? value! : Ask;
+}
+
+public static class PermissionPolicies
+{
+    public const string Auto = "auto";
+    public const string Safe = "safe";
+
+    public static bool IsValid(string? value) =>
+        value is Auto or Safe;
+
+    public static string Normalize(string? value) =>
+        IsValid(value) ? value! : Auto;
+}
+
+public static class StartupViews
+{
+    public const string New = "new";
+    public const string Last = "last";
+
+    public static bool IsValid(string? value) =>
+        value is New or Last;
+
+    public static string Normalize(string? value) =>
+        IsValid(value) ? value! : New;
+}
+
+public static class ReasoningEfforts
+{
+    public const string Auto = "auto";
+    public const string Minimal = "minimal";
+    public const string Low = "low";
+    public const string Medium = "medium";
+    public const string High = "high";
+    public const string XHigh = "xhigh";
+    public const string Max = "max";
+    public const string Ultra = "ultra";
+
+    public static readonly string[] OrderedLevels =
+    [
+        Minimal, Low, Medium, High, XHigh, Max, Ultra
+    ];
+
+    public static string Normalize(string? value)
+    {
+        var v = (value ?? string.Empty).Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(v) || v == Auto) return Auto;
+        if (v is "none" or "off") return Minimal;
+        if (v is "extra_high" or "extra-high" or "very_high") return XHigh;
+        return OrderedLevels.Contains(v, StringComparer.OrdinalIgnoreCase) ? v : Auto;
+    }
+
+    public static int RankOf(string? level)
+    {
+        var norm = Normalize(level);
+        if (norm == Auto) return -1;
+        return Array.IndexOf(OrderedLevels, norm);
+    }
+
+    /// <summary>
+    /// Adapts a desired reasoning effort level to the target model's supported set.
+    /// If requested is absent from supported levels, degrades conservatively to the highest
+    /// supported level at or below requested (or falls back to the lowest supported level).
+    /// </summary>
+    public static (string? ResolvedLevel, bool Degraded, bool Unsupported) ResolveForSupported(
+        string? requested,
+        IReadOnlyList<string>? supported)
+    {
+        var normReq = Normalize(requested);
+        if (normReq == Auto) return (null, false, false);
+
+        if (supported is null || supported.Count == 0)
+            return (null, false, true);
+
+        var normalizedSupported = supported
+            .Select(Normalize)
+            .Where(s => s != Auto)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(RankOf)
+            .ToList();
+
+        if (normalizedSupported.Count == 0)
+            return (null, false, true);
+
+        if (normalizedSupported.Contains(normReq, StringComparer.OrdinalIgnoreCase))
+            return (normReq, false, false);
+
+        var reqRank = RankOf(normReq);
+        string? candidate = null;
+        foreach (var level in normalizedSupported)
+        {
+            if (RankOf(level) <= reqRank)
+                candidate = level;
+        }
+
+        if (candidate is not null)
+            return (candidate, true, false);
+
+        // Below model's minimum supported level -> clamp up to lowest available
+        return (normalizedSupported[0], true, false);
+    }
+}
+
+public sealed class AppSettings
+{
+    public string CloseAction { get; set; } = CloseActions.Ask;
+    public string DefaultWorkspace { get; set; } = string.Empty;
+    public List<string> RecentWorkspaces { get; set; } = [];
+    public string StartupView { get; set; } = StartupViews.New;
+    public string DefaultGroupMode { get; set; } = GroupModes.Mention;
+    public int DefaultMaxAutoHops { get; set; } = 3;
+    public bool DefaultUseWorktree { get; set; }
+    public bool AccentGlow { get; set; } = true;
+    public bool CompactMessages { get; set; }
+    public bool SendOnEnter { get; set; } = true;
+    public bool ShowTrayNotifications { get; set; } = true;
+    public string PermissionPolicy { get; set; } = PermissionPolicies.Auto;
+    public string ReasoningEffort { get; set; } = ReasoningEfforts.Auto;
+    public Dictionary<string, string> ModelDefaultEfforts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool NotifyOnTurnComplete { get; set; } = true;
+    public bool AutoInjectProjectRules { get; set; } = true;
+    public List<string> QuickChatAgentIds { get; set; } = [];
+
+    public AppSettings Normalized() => new()
+    {
+        CloseAction = CloseActions.Normalize(CloseAction),
+        DefaultWorkspace = (DefaultWorkspace ?? string.Empty).Trim(),
+        RecentWorkspaces = (RecentWorkspaces ?? [])
+            .Select(x => (x ?? string.Empty).Trim())
+            .Where(x => !string.IsNullOrEmpty(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(12)
+            .ToList(),
+        StartupView = StartupViews.Normalize(StartupView),
+        DefaultGroupMode = GroupModes.IsValid(DefaultGroupMode) ? DefaultGroupMode : GroupModes.Mention,
+        DefaultMaxAutoHops = AutoHopLimits.Normalize(DefaultMaxAutoHops),
+        DefaultUseWorktree = DefaultUseWorktree,
+        AccentGlow = AccentGlow,
+        CompactMessages = CompactMessages,
+        SendOnEnter = SendOnEnter,
+        ShowTrayNotifications = ShowTrayNotifications,
+        PermissionPolicy = PermissionPolicies.Normalize(PermissionPolicy),
+        ReasoningEffort = ReasoningEfforts.Normalize(ReasoningEffort),
+        ModelDefaultEfforts = NormalizeModelDefaultEfforts(ModelDefaultEfforts),
+        NotifyOnTurnComplete = NotifyOnTurnComplete,
+        AutoInjectProjectRules = AutoInjectProjectRules,
+        QuickChatAgentIds = (QuickChatAgentIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+    };
+
+    public AppSettings WithRecordedWorkspace(string? path)
+    {
+        var clean = (path ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(clean)) return Normalized();
+        var next = new List<string> { clean };
+        foreach (var existing in RecentWorkspaces ?? [])
+        {
+            var trimmed = (existing ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(trimmed) && !string.Equals(trimmed, clean, StringComparison.OrdinalIgnoreCase))
+                next.Add(trimmed);
+        }
+        var copy = Normalized();
+        copy.RecentWorkspaces = next.Take(12).ToList();
+        return copy;
+    }
+
+    private static Dictionary<string, string> NormalizeModelDefaultEfforts(Dictionary<string, string>? raw)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (raw is null) return map;
+        foreach (var (k, v) in raw)
+        {
+            var key = (k ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(key)) continue;
+            var norm = ReasoningEfforts.Normalize(v);
+            if (norm != ReasoningEfforts.Auto)
+                map[key] = norm;
+        }
+        return map;
+    }
+}
+
+public sealed record CloseDecisionRequest(bool Remember = false);
+
+public sealed record OpenFolderRequest(string? Path = null);
