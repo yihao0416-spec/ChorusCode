@@ -721,6 +721,7 @@
           <button class="settings-nav-item active" data-settings-tab="general" type="button">通用与关闭</button>
           <button class="settings-nav-item" data-settings-tab="appearance" type="button">外观与交互</button>
           <button class="settings-nav-item" data-settings-tab="agents" type="button">本机智能体</button>
+          <button class="settings-nav-item" data-settings-tab="relays" type="button">AI 中转站</button>
           <button class="settings-nav-item" data-settings-tab="orchestration" type="button">协同默认规则</button>
           <button class="settings-nav-item" data-settings-tab="about" type="button">关于与存储</button>
         </nav>
@@ -904,6 +905,34 @@
               </div>
               <button id="btnAddCustomAgent" class="btn btn-primary btn-xs" style="margin-top:10px;" type="button">添加智能体</button>
             </div>
+          </div>
+
+          <div id="settingsTabRelays" class="settings-pane">
+            <div class="settings-group-title">AI 中转站 · OpenAI 兼容 API</div>
+            <p class="rc-desc">每个中转站独立保存一组 API 端点和密钥，不需要安装本机 CLI。</p>
+            <form id="relayForm" class="relay-form">
+              <label class="relay-field" for="relayEndpoint">API 端点地址
+                <input id="relayEndpoint" class="input-compact" type="url" required autocomplete="url" aria-describedby="relayEndpointHint" placeholder="https://relay.example.com/v1" />
+              </label>
+              <div id="relayEndpointHint" class="rc-desc">可填写 Base URL 或完整的 /chat/completions 地址。</div>
+              <label class="relay-field" for="relayApiKey">API Key
+                <input id="relayApiKey" class="input-compact" type="password" autocomplete="off" placeholder="粘贴该端点对应的 API Key" />
+              </label>
+              <div class="rc-desc">密钥在本地加密保存；仅在服务不要求鉴权时留空。</div>
+              <div class="relay-grid">
+                <label class="relay-field" for="relayName">显示名称（选填）
+                  <input id="relayName" class="input-compact" placeholder="默认使用端点域名" />
+                </label>
+                <label class="relay-field" for="relayModel">默认模型 ID（选填）
+                  <input id="relayModel" class="input-compact" placeholder="留空则尝试从模型目录选择" />
+                </label>
+              </div>
+              <div><button id="btnAddRelay" class="btn btn-primary btn-xs" type="submit">添加中转站</button></div>
+              <div id="relayFormStatus" class="rc-desc" role="status"></div>
+            </form>
+            <div class="settings-group-title">已保存的中转站</div>
+            <p id="relayEmpty" class="rc-desc">尚未添加中转站。填入上方端点和对应密钥即可开始。</p>
+            <div id="relayManagerList" class="agent-manager-list"></div>
           </div>
 
           <div id="settingsTabOrchestration" class="settings-pane">

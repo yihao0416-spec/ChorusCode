@@ -26,7 +26,7 @@ public class DeepSeekHarnessTests
                     currentValue = '["deepseek-official","shared-model"]'
                     options = @(
                         @{group = 'deepseek-official'; options = @(@{value = '["deepseek-official","shared-model"]'; name = 'Shared'})},
-                        @{group = 'work'; name = 'Work Gateway'; options = @(@{value = '["work","shared-model"]'; name = 'Shared'})},
+                        @{group = 'work'; name = 'Work Gateway'; options = @(@{name = 'Models'; options = @(@{value = '["work","shared-model"]'; name = 'Shared'})})},
                         @{group = 'lab'; name = 'Lab Gateway'; options = @(@{value = '["lab","shared-model"]'; name = 'Shared'})}
                     )
                 }
@@ -83,7 +83,7 @@ public class DeepSeekHarnessTests
             Assert.Equal("shared-model", defaultModel);
             Assert.Equal(3, models.Count);
             Assert.Equal("shared-model", Assert.Single(models, m => m.IsCliDefault).Id);
-            var work = Assert.Single(models, m => m.Label == "Shared · Work Gateway");
+            var work = Assert.Single(models, m => m.Label == "Shared · Work Gateway / Models");
             var lab = Assert.Single(models, m => m.Label == "Shared · Lab Gateway");
             Assert.NotEqual(work.Id, lab.Id);
 

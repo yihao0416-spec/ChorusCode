@@ -54,14 +54,23 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             {
                 var catalog = DeepSeekHarness.ReadModels(session.ModelOption);
                 await session.CloseProbeAsync(timeout.Token);
-                if (catalog.Models.Count > 0) return catalog;
+                if (catalog.Models.Count > 0)
+                {
+                    agent.ModelDiscoveryStatus = $"ACP 返回 {catalog.Models.Count} 个模型";
+                    return catalog;
+                }
+                agent.ModelDiscoveryStatus = "ACP 已连接，但未返回可选模型目录；当前显示内置预设";
+            }
+            else
+            {
+                agent.ModelDiscoveryStatus = $"ACP 启动失败：{CredentialRedactor.Redact(session.StartupError, agent)}";
             }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested &&
             ex is IOException or UnauthorizedAccessException or InvalidOperationException or
-                System.ComponentModel.Win32Exception or OperationCanceledException)
+                System.ComponentModel.Win32Exception or OperationCanceledException or JsonException)
         {
-            // The catalog is optional. Keep the built-in choices usable if discovery fails.
+            agent.ModelDiscoveryStatus = $"ACP 模型探测失败：{CredentialRedactor.Redact(ex.Message, agent)}；当前显示内置预设";
         }
         finally
         {
@@ -69,6 +78,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+        if (string.IsNullOrWhiteSpace(agent.ModelDiscoveryStatus))
+            agent.ModelDiscoveryStatus = "ACP 模型探测未返回目录；当前显示内置预设";
         return (string.Empty, DeepSeekHarness.SuggestedModels());
     }
 

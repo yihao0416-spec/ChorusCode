@@ -5123,6 +5123,7 @@ async function openStatsModal() {
 }
 
 function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
+  if (state.agents.some(a => a.id === highlightAgentId && a.driver === 'OpenAiCompatible')) initialTab = 'relays';
   const s = state.settings;
   if (!$('modalSettings').hidden) {
     switchSettingsTab(initialTab);
@@ -5173,6 +5174,7 @@ function switchSettingsTab(tab) {
     general: 'settingsTabGeneral',
     appearance: 'settingsTabAppearance',
     agents: 'settingsTabAgents',
+    relays: 'settingsTabRelays',
     orchestration: 'settingsTabOrchestration',
     about: 'settingsTabAbout'
   };
@@ -5203,26 +5205,61 @@ function authBadgeHtml(a) {
 }
 
 function renderAgentManagerList() {
-  const host = $('agentManagerList');
+  const isRelay = a => a.driver === 'OpenAiCompatible';
+  const relays = state.agents.filter(isRelay);
+  renderAgentCards($('agentManagerList'), state.agents.filter(a => !isRelay(a)));
+  renderAgentCards($('relayManagerList'), relays, true);
+  $('relayEmpty').hidden = relays.length > 0;
+  initCustomSelects();
+}
+
+function renderAgentCards(host, agents, relay = false) {
   const existing = new Map([...host.children].map(card => [card.dataset.mgrAgent, card]));
   let cursor = host.firstElementChild;
-  for (const agent of state.agents) {
+  for (const agent of agents) {
     let card = existing.get(agent.id);
     existing.delete(agent.id);
     if (!card || !state.dirtyAgentIds.has(agent.id)) {
       const template = document.createElement('template');
-      template.innerHTML = agentManagerCardHtml(agent);
+      template.innerHTML = relay ? relayManagerCardHtml(agent) : agentManagerCardHtml(agent);
       const next = template.content.firstElementChild;
       if (card === cursor && card) cursor = next;
       if (card) card.replaceWith(next);
       card = next;
     }
     if (card !== cursor) host.insertBefore(card, cursor);
-    card.hidden = state.agentFilter === 'installed' && !agent.installed;
+    card.hidden = !relay && state.agentFilter === 'installed' && !agent.installed;
     cursor = card.nextElementSibling;
   }
   for (const card of existing.values()) card.remove();
-  initCustomSelects();
+}
+
+function relayManagerCardHtml(a) {
+  const id = escapeHtml(a.id);
+  const { html, isCustomSelected } = buildAgentModelOptionsHtml(a, a.defaultModel, true, '使用目录默认模型');
+  return `<div class="agent-mgr-card" data-mgr-agent="${id}">
+    <strong>${escapeHtml(a.name)}</strong> <span class="rc-desc">@${escapeHtml(a.handle)}</span>
+    <div class="rc-desc relay-card-status" role="status">${escapeHtml(a.modelDiscoveryStatus || '尚未获取模型目录')} · ${a.hasCustomApiKey ? '密钥已保存' : '未配置密钥'}</div>
+    <div class="relay-grid">
+      <label class="relay-field">API 端点地址
+        <input class="input-compact" type="url" required data-mgr-baseurl value="${escapeHtml(a.customBaseUrl)}" />
+      </label>
+      <label class="relay-field">API Key
+        <input class="input-compact" type="password" autocomplete="off" data-mgr-apikey="${id}" placeholder="${a.hasCustomApiKey ? '留空保留现有密钥' : '填写该端点的密钥'}" />
+      </label>
+      <label class="relay-field">默认模型
+        <select class="select-full" data-mgr-model-select="${id}">${html}</select>
+      </label>
+    </div>
+    <input class="input-compact" aria-label="手动输入模型 ID" data-mgr-model="${id}" value="${escapeHtml(a.defaultModel || '')}" placeholder="填写模型 ID" ${isCustomSelected ? '' : 'hidden'} />
+    <div class="agent-actions-bar">
+      <label class="checkbox-row"><input type="checkbox" data-mgr-enabled ${a.enabled ? 'checked' : ''} />启用</label>
+      ${a.hasCustomApiKey ? '<label class="checkbox-row"><input type="checkbox" data-mgr-clear-key />清除密钥</label>' : ''}
+      <button class="btn btn-secondary btn-xs" data-mgr-save="${id}" type="button">保存配置</button>
+      <button class="btn btn-ghost btn-xs" data-mgr-refresh-models="${id}" type="button">刷新模型</button>
+      <button class="btn btn-danger btn-xs" data-mgr-del="${id}" type="button">删除</button>
+    </div>
+  </div>`;
 }
 
 function agentManagerCardHtml(a) {
@@ -5258,7 +5295,7 @@ function agentManagerCardHtml(a) {
             authBadgeHtml(a) +
             (availCount > 0 ? `<span class="model-count-pill">${availCount} 个${usesPresetModels ? '预设' : '可用'}模型</span>` : '') +
           `</div>` +
-          `<div style="font-size:11.6px;color:var(--text-muted);margin-top:3px;">状态: ${installStateText}${effectiveModel ? ` · 当前模型: <code style="color:var(--text-secondary)">${escapeHtml(effectiveModel)}</code>` : ''}</div>` +
+          `<div style="font-size:11.6px;color:var(--text-muted);margin-top:3px;">状态: ${installStateText}${effectiveModel ? ` · 当前模型: <code style="color:var(--text-secondary)">${escapeHtml(effectiveModel)}</code>` : ''}${a.modelDiscoveryStatus ? ` · 模型目录: ${escapeHtml(a.modelDiscoveryStatus)}` : ''}</div>` +
         `</div>` +
         `<div style="display:flex;gap:8px;align-items:center;">` +
           `<label class="checkbox-row"><input type="checkbox" data-mgr-enabled="${escapeHtml(a.id)}" ${a.enabled ? 'checked' : ''} />启用</label>` +
@@ -5320,17 +5357,25 @@ async function saveAgentCardConfig(id, { reloadAfter = true } = {}) {
   if (!existing) return;
   const card = document.querySelector(`[data-mgr-agent="${CSS.escape(id)}"]`);
   const cmdEl = card?.querySelector('[data-mgr-cmd]');
-  if (!cmdEl) return;
+  if (!card) return;
+  const isRelay = existing.driver === 'OpenAiCompatible';
+  const endpoint = card.querySelector('[data-mgr-baseurl]');
+  const key = card.querySelector('[data-mgr-apikey]');
+  if (isRelay && !endpoint.reportValidity()) throw new Error('请输入有效的 API 端点地址。');
+  if (isRelay && endpoint.value.trim() !== existing.customBaseUrl && existing.hasCustomApiKey && !key.value.trim() && !card.querySelector('[data-mgr-clear-key]')?.checked) {
+    key.focus();
+    throw new Error('更改端点时，请填写新端点的 API Key，或勾选清除密钥。');
+  }
   const readFields = () => ({
       name: existing.name,
       handle: existing.handle,
       driver: existing.driver,
-      commandPath: cmdEl.value.trim(),
+      commandPath: cmdEl?.value.trim() || '',
       defaultModel: card.querySelector('[data-mgr-model]').value.trim(),
       enabled: card.querySelector('[data-mgr-enabled]').checked,
       customBaseUrl: card.querySelector('[data-mgr-baseurl]').value.trim(),
       customApiKey: card.querySelector('[data-mgr-clear-key]')?.checked ? '' : (card.querySelector('[data-mgr-apikey]').value.trim() || null),
-      envVars: parseEnvLines(card.querySelector('[data-mgr-env]').value)
+      envVars: isRelay ? null : parseEnvLines(card.querySelector('[data-mgr-env]').value)
   });
   const body = JSON.stringify(readFields());
   const updated = await api(`/api/agents/${encodeURIComponent(id)}`, { method: 'PUT', body });
@@ -9201,7 +9246,7 @@ function bindEvents() {
     renderAgentManagerList();
     showToast('本机 CLI 探测完成');
   };
-  $('agentManagerList').onclick = async (e) => {
+  const handleAgentManagerClick = async (e) => {
     const pickCmdBtn = e.target.closest('[data-mgr-pick-cmd]');
     if (pickCmdBtn) {
       const id = pickCmdBtn.dataset.mgrPickCmd;
@@ -9259,6 +9304,10 @@ function bindEvents() {
     const refreshModelsBtn = e.target.closest('[data-mgr-refresh-models]');
     if (refreshModelsBtn) {
       const id = refreshModelsBtn.dataset.mgrRefreshModels;
+      if (e.currentTarget.id === 'relayManagerList' && state.dirtyAgentIds.has(id)) {
+        showToast('请先保存端点和密钥，再刷新模型。', 'error');
+        return;
+      }
       refreshModelsBtn.disabled = true;
       try {
         const updated = await api(`/api/agents/${encodeURIComponent(id)}/refresh-models`, { method: 'POST' });
@@ -9267,7 +9316,9 @@ function bindEvents() {
         if (state.detail) renderMembersPane();
         const models = updated?.availableModels ?? [];
         const presetOnly = id === 'deepseek-harness' && !models.some((m) => m.source === 'deepseek-harness-acp');
-        showToast(presetOnly ? '未获取 Harness ACP 模型目录，当前显示官方预设。' : `已刷新模型列表（共 ${models.length} 个）`);
+        showToast(updated?.modelDiscoveryStatus || (presetOnly ? '未获取 Harness ACP 模型目录，当前显示官方预设。' : '模型列表已刷新'));
+      } catch (err) {
+        showToast(err.message || '刷新模型失败。', 'error');
       } finally {
         refreshModelsBtn.disabled = false;
       }
@@ -9280,15 +9331,27 @@ function bindEvents() {
       const id = saveBtn.dataset.mgrSave;
       const existing = state.agents.find((a) => a.id === id);
       if (!existing) return;
-      await saveAgentCardConfig(id, { reloadAfter: true });
-      showToast(`${existing.name} 配置已保存（直连环境变量已生效）`);
+      saveBtn.disabled = true;
+      try {
+        await saveAgentCardConfig(id, { reloadAfter: true });
+        showToast('配置已保存');
+      } catch (err) {
+        showToast(err.message || '保存配置失败。', 'error');
+      } finally {
+        saveBtn.disabled = false;
+      }
     } else if (delBtn) {
       const id = delBtn.dataset.mgrDel;
-      await api(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      state.dirtyAgentIds.delete(id);
-      await loadAgents();
-      renderAgentManagerList();
-      showToast('已删除自定义智能体');
+      if (e.currentTarget.id === 'relayManagerList' && !window.confirm('删除此中转站配置及其密钥？')) return;
+      try {
+        await api('/api/agents/' + encodeURIComponent(id), { method: 'DELETE' });
+        state.dirtyAgentIds.delete(id);
+        await loadAgents();
+        renderAgentManagerList();
+        showToast('已删除配置');
+      } catch (err) {
+        showToast(err.message || '删除失败。', 'error');
+      }
     }
   };
   const markAgentCardDirty = (e) => {
@@ -9302,8 +9365,7 @@ function bindEvents() {
       btn.textContent = '保存配置 *';
     }
   };
-  $('agentManagerList').addEventListener('input', markAgentCardDirty);
-  $('agentManagerList').addEventListener('change', (e) => {
+  const handleAgentModelChange = (e) => {
     markAgentCardDirty(e);
     const sel = e.target.closest('[data-mgr-model-select]');
     if (!sel) return;
@@ -9317,10 +9379,51 @@ function bindEvents() {
       inp.hidden = true;
       inp.value = sel.value;
     }
+  };
+  for (const host of [$('agentManagerList'), $('relayManagerList')]) {
+    host.addEventListener('click', handleAgentManagerClick);
+    host.addEventListener('input', markAgentCardDirty);
+    host.addEventListener('change', handleAgentModelChange);
+  }
+  $('relayForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const button = $('btnAddRelay');
+    if (button.disabled) return;
+    const endpoint = $('relayEndpoint');
+    const status = $('relayFormStatus');
+    let url;
+    try { url = new URL(endpoint.value.trim()); } catch {}
+    if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) {
+      status.textContent = '请输入有效的 HTTP(S) 端点，密钥请单独填写。';
+      endpoint.setAttribute('aria-invalid', 'true');
+      endpoint.focus();
+      return;
+    }
+    endpoint.removeAttribute('aria-invalid');
+    const name = $('relayName').value.trim() || url.hostname;
+    button.disabled = true;
+    status.textContent = '正在保存并获取模型目录…';
+    try {
+      const relay = await api('/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({ name, driver: 'OpenAiCompatible', customBaseUrl: url.href,
+          customApiKey: $('relayApiKey').value.trim(), defaultModel: $('relayModel').value.trim(), enabled: true })
+      });
+      e.target.reset();
+      status.textContent = '已添加 ' + relay.name + '。' + (relay.modelDiscoveryStatus || '');
+      await loadAgents();
+      renderAgentManagerList();
+    } catch (err) {
+      status.textContent = err.message || '添加失败，请检查端点后重试。';
+    } finally {
+      button.disabled = false;
+    }
   });
+  $('relayEndpoint').addEventListener('input', () => $('relayEndpoint').removeAttribute('aria-invalid'));
   $('btnAddCustomAgent').onclick = async () => {
     const name = $('customName').value.trim();
     const handle = $('customHandle').value.trim();
+    const driver = $('customDriver').value;
     const cmd = $('customCmd').value.trim();
     const argsRaw = $('customArgs').value.trim();
     const parts = argsRaw.match(/(?:[^\s"]+|"[^"]*")+/g) || [];
@@ -9333,7 +9436,7 @@ function bindEvents() {
     await api('/api/agents', {
       method: 'POST',
       body: JSON.stringify({
-        name, handle, driver: $('customDriver').value, commandPath: cmd,
+        name, handle, driver, commandPath: cmd,
         commandArgs,
         color: $('customColor').value.trim() || '#FBBF24', enabled: true
       })

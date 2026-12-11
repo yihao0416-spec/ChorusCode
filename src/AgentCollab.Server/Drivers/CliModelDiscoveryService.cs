@@ -13,6 +13,8 @@ public static partial class CliModelDiscoveryService
 {
     private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(4) };
 
+    private static readonly HttpClient RelayHttp = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(4) };
+
     [GeneratedRegex(@"\x1B\[[0-9;]*[A-Za-z]")]
     private static partial Regex AnsiRegex();
 
@@ -40,6 +42,14 @@ public static partial class CliModelDiscoveryService
             return agent.Installed
                 ? await AcpAgentDriver.ProbeHarnessModelsAsync(agent, dataDirectory, ct)
                 : (string.Empty, DeepSeekHarness.SuggestedModels());
+
+        if (agent.Driver == AgentDriverType.OpenAiCompatible)
+        {
+            var (models, status) = await ProbeRelayModelsAsync(agent, ct);
+            var def = string.IsNullOrWhiteSpace(agent.DefaultModel) ? models.FirstOrDefault()?.Id ?? "" : agent.DefaultModel.Trim();
+            agent.ModelDiscoveryStatus = status;
+            return (def, models.Select(m => m with { IsCliDefault = m.Id.Equals(def, StringComparison.OrdinalIgnoreCase) }).ToList());
+        }
 
         var items = new List<AgentModelOption>();
         var cliDefault = string.Empty;
@@ -593,6 +603,53 @@ public static partial class CliModelDiscoveryService
         return (def, list);
     }
 
+    private static async Task<(List<AgentModelOption> Models, string Status)> ProbeRelayModelsAsync(AgentConfig agent, CancellationToken ct)
+    {
+        var models = new List<AgentModelOption>();
+        if (!OpenAiCompatibleDriver.TryGetEndpoints(agent.CustomBaseUrl, out _, out var urls))
+            return (models, "API 端点地址无效。");
+        var failures = new List<string>();
+        foreach (var url in urls)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                if (!string.IsNullOrWhiteSpace(agent.CustomApiKey))
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agent.CustomApiKey);
+                using var response = await RelayHttp.SendAsync(req, ct);
+                if (!response.IsSuccessStatusCode)
+                {
+                    failures.Add($"HTTP {(int)response.StatusCode}");
+                    if ((int)response.StatusCode is 401 or 403) break;
+                    continue;
+                }
+                using var stream = await response.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    (doc.RootElement.TryGetProperty("data", out var items) || doc.RootElement.TryGetProperty("models", out items)) &&
+                    items.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in items.EnumerateArray())
+                    {
+                        var value = item;
+                        if (item.ValueKind == JsonValueKind.Object && !item.TryGetProperty("id", out value) &&
+                            !item.TryGetProperty("name", out value)) continue;
+                        if (value.ValueKind == JsonValueKind.String && value.GetString()?.Trim() is { Length: > 0 } id)
+                            AddIfMissing(models, id, id, "custom-endpoint");
+                    }
+                }
+                if (models.Count > 0) return (models, $"API 返回 {models.Count} 个模型");
+                failures.Add("目录为空或格式不兼容");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) { failures.Add("请求超时"); }
+            catch (HttpRequestException) { failures.Add("网络连接失败"); }
+            catch (System.IO.IOException) { failures.Add("读取响应失败"); }
+            catch (JsonException) { failures.Add("响应不是有效 JSON"); }
+        }
+        return (models, $"未获取模型目录（{string.Join("、", failures.Distinct())}）；可手动填写模型 ID。");
+    }
+
     private static async Task<List<AgentModelOption>> ProbeEndpointModelsAsync(string baseUrl, string apiKey, CancellationToken ct)
     {
         var list = new List<AgentModelOption>();
@@ -601,9 +658,11 @@ public static partial class CliModelDiscoveryService
             !trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return list;
 
-        var urls = new List<string> { $"{trimmed}/models" };
-        if (!trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
-            urls.Add($"{trimmed}/v1/models");
+        var urls = trimmed.EndsWith("/models", StringComparison.OrdinalIgnoreCase)
+            ? new List<string> { trimmed }
+            : trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+                ? new List<string> { trimmed + "/models" }
+                : new List<string> { trimmed + "/models", trimmed + "/v1/models" };
 
         foreach (var url in urls)
         {

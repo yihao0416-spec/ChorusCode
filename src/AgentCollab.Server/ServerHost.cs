@@ -54,6 +54,7 @@ public static class ServerHost
         builder.Services.AddSingleton<IAgentDriver, CodexCliDriver>();
         builder.Services.AddSingleton<IAgentDriver, OpenCodeCliDriver>();
         builder.Services.AddSingleton<IAgentDriver, GenericStreamJsonDriver>();
+        builder.Services.AddSingleton<IAgentDriver, OpenAiCompatibleDriver>();
         builder.Services.AddSingleton(sp => new AcpAgentDriver(sp.GetRequiredService<ApprovalService>(), dataDir));
         builder.Services.AddSingleton<IAgentDriver>(sp => sp.GetRequiredService<AcpAgentDriver>());
 
@@ -495,19 +496,29 @@ public static class ServerHost
 
         app.MapPost("/api/agents", async (UpsertAgentRequest req, AppDatabase db, ProviderDiscoveryService svc, AcpAgentDriver acpDriver) =>
         {
-            var handle = req.Handle?.Trim().TrimStart('@').ToLowerInvariant();
-            if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(handle) || string.IsNullOrWhiteSpace(req.CommandPath))
-                return Results.BadRequest(new { error = "名称、Handle 和命令路径不能为空。" });
-
             var id = string.IsNullOrWhiteSpace(req.Id) ? $"custom_{Guid.NewGuid():N}" : req.Id.Trim();
             if (db.GetAgent(id) is not null) return Results.Conflict(new { error = "智能体标识已存在。" });
+            var handle = req.Handle?.Trim().TrimStart('@').ToLowerInvariant();
+            if (req.Driver == AgentDriverType.OpenAiCompatible)
+            {
+                if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
+                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+                if (string.IsNullOrWhiteSpace(handle)) handle = $"relay-{Guid.NewGuid():N}"[..14];
+            }
+            else if (string.IsNullOrWhiteSpace(req.CommandPath))
+            {
+                return Results.BadRequest(new { error = "命令路径不能为空。" });
+            }
+            if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(handle))
+                return Results.BadRequest(new { error = "名称和 Handle 不能为空。" });
+
             var agent = new AgentConfig
             {
                 Id = id,
                 Name = req.Name.Trim(),
                 Handle = handle,
                 Driver = req.Driver,
-                CommandPath = req.CommandPath.Trim(),
+                CommandPath = req.CommandPath?.Trim() ?? "",
                 CommandArgs = req.CommandArgs ?? [],
                 DefaultModel = req.DefaultModel?.Trim() ?? "",
                 PermissionMode = string.IsNullOrWhiteSpace(req.PermissionMode) ? "default" : req.PermissionMode.Trim(),
@@ -528,6 +539,19 @@ public static class ServerHost
         {
             var existing = db.GetAgent(id);
             if (existing is null) return Results.NotFound();
+
+            if (existing.Driver == AgentDriverType.OpenAiCompatible && req.Driver != existing.Driver)
+                return Results.BadRequest(new { error = "不可修改已保存中转站的协议类型。" });
+            if (req.Driver == AgentDriverType.OpenAiCompatible)
+            {
+                var nextEndpoint = req.CustomBaseUrl?.Trim() ?? existing.CustomBaseUrl;
+                if (!OpenAiCompatibleDriver.TryGetEndpoints(nextEndpoint, out var nextChat, out _))
+                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+                if (req.CustomApiKey is null && existing.CustomApiKey.Length > 0 &&
+                    (!OpenAiCompatibleDriver.TryGetEndpoints(existing.CustomBaseUrl, out var oldChat, out _) ||
+                     !nextChat.AbsoluteUri.Equals(oldChat.AbsoluteUri, StringComparison.Ordinal)))
+                    return Results.BadRequest(new { error = "更改端点时，请更新或清除已保存的 API Key。" });
+            }
 
             existing.Name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim();
             existing.Handle = string.IsNullOrWhiteSpace(req.Handle) ? existing.Handle : req.Handle.Trim().TrimStart('@').ToLowerInvariant();

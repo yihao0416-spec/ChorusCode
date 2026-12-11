@@ -9,7 +9,8 @@ public enum AgentDriverType
     Codex,
     OpenCode,
     Acp,
-    StreamJson
+    StreamJson,
+    OpenAiCompatible
 }
 
 public sealed record AgentModelOption(
@@ -49,6 +50,7 @@ public sealed class AgentConfig
     public Dictionary<string, string> EnvVars { get; set; } = [];
     public string CliDefaultModel { get; set; } = string.Empty;
     public List<AgentModelOption> AvailableModels { get; set; } = [];
+    public string ModelDiscoveryStatus { get; set; } = string.Empty;
 
     // Catalog metadata populated dynamically on read/discover
     public string InstallCommand { get; set; } = string.Empty;
@@ -84,6 +86,7 @@ public sealed class AgentConfig
             EnvVars = new Dictionary<string, string>(EnvVars),
             CliDefaultModel = CliDefaultModel,
             AvailableModels = [.. AvailableModels],
+            ModelDiscoveryStatus = ModelDiscoveryStatus,
             InstallCommand = InstallCommand,
             DocsUrl = DocsUrl,
             SupportsNativeLogin = SupportsNativeLogin,

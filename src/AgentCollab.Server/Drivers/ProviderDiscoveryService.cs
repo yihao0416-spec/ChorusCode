@@ -133,6 +133,18 @@ public sealed class ProviderDiscoveryService
 
     private async Task ProbeAgentInstallAndAuthAsync(AgentConfig agent, CliCatalogEntry? entry)
     {
+        if (agent.Driver == AgentDriverType.OpenAiCompatible)
+        {
+            agent.Installed = OpenAiCompatibleDriver.TryGetEndpoints(agent.CustomBaseUrl, out _, out _);
+            agent.Version = "OpenAI-compatible API";
+            agent.StatusMessage = agent.Installed ? "API 配置已就绪" : "请配置 Base URL";
+            agent.AuthStatus = string.IsNullOrWhiteSpace(agent.CustomApiKey) ? "logged_out" : "custom_api";
+            agent.AuthSummary = string.IsNullOrWhiteSpace(agent.CustomApiKey) ? "请配置 API Key" : "已配置 API Key";
+            var (model, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent);
+            agent.CliDefaultModel = model;
+            agent.AvailableModels = models;
+            return;
+        }
         var resolved = CliProcessHelper.FindOnPath(agent.CommandPath);
         if (resolved is null)
         {

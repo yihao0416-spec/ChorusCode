@@ -101,6 +101,20 @@ public sealed class RecoveryAndPrivacyTests : IDisposable
     }
 
     [Fact]
+    public void AgentModelDiscoveryStatusIsPersistedAcrossReads()
+    {
+        var db = new AppDatabase(_root);
+        db.UpsertAgent(new AgentConfig
+        {
+            Id = "catalog-fixture", Name = "Relay", Handle = "relay", Driver = AgentDriverType.OpenAiCompatible,
+            IsCustom = true, ModelDiscoveryStatus = "API 返回 2 个模型",
+            AvailableModels = [new AgentModelOption("model-a", "Model A", "custom-endpoint")]
+        });
+        Assert.Equal("API 返回 2 个模型", Assert.Single(db.GetAgents(), a => a.Id == "catalog-fixture").ModelDiscoveryStatus);
+        Assert.Single(db.GetAgent("catalog-fixture")!.AvailableModels);
+    }
+
+    [Fact]
     public void ABackgroundProbeCannotOverwriteAnEditOrReviveADeletedAgent()
     {
         var db = new AppDatabase(_root);

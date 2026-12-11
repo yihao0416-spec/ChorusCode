@@ -5664,3 +5664,10 @@ body.compact-messages .msg-body {
 
 
 
+
+/* Relay connection settings use the existing settings form tokens and controls. */
+.relay-form { display: grid; gap: 8px; margin-block: 12px 24px; }
+.relay-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; }
+.relay-field { display: grid; gap: 4px; min-width: 0; color: var(--text-secondary); }
+.relay-field .input-compact, .relay-field .select-full { width: 100%; min-width: 0; }
+.relay-card-status { overflow-wrap: anywhere; }

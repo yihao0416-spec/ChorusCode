@@ -66,11 +66,33 @@ internal static class DeepSeekHarness
 
     public static JsonElement FindModelOption(JsonElement result)
     {
-        if (result.ValueKind == JsonValueKind.Object &&
-            result.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
+        return FindModelOptionRecursive(result, 0);
+    }
+
+    private static JsonElement FindModelOptionRecursive(JsonElement element, int depth)
+    {
+        if (depth > 12) return default;
+        if (element.ValueKind == JsonValueKind.Object)
         {
-            foreach (var option in options.EnumerateArray())
-                if (GetString(option, "category") == "model") return option;
+            var category = GetString(element, "category");
+            var id = GetString(element, "id");
+            if (category.Equals("model", StringComparison.OrdinalIgnoreCase) ||
+                (id.Equals("model", StringComparison.OrdinalIgnoreCase) &&
+                 (TryGetPropertyIgnoreCase(element, "options", out _) || TryGetPropertyIgnoreCase(element, "currentValue", out _))))
+                return element;
+            foreach (var property in element.EnumerateObject())
+            {
+                var found = FindModelOptionRecursive(property.Value, depth + 1);
+                if (found.ValueKind == JsonValueKind.Object) return found;
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+            {
+                var found = FindModelOptionRecursive(item, depth + 1);
+                if (found.ValueKind == JsonValueKind.Object) return found;
+            }
         }
         return default;
     }
@@ -120,23 +142,25 @@ internal static class DeepSeekHarness
 
     private static IEnumerable<(string Value, string Label)> ModelChoices(JsonElement modelOption)
     {
-        if (modelOption.ValueKind != JsonValueKind.Object ||
-            !modelOption.TryGetProperty("options", out var options) || options.ValueKind != JsonValueKind.Array)
+        if (!TryGetPropertyIgnoreCase(modelOption, "options", out var options) || options.ValueKind != JsonValueKind.Array)
             yield break;
+        foreach (var model in FlattenChoices(options, string.Empty)) yield return model;
+    }
 
+    private static IEnumerable<(string Value, string Label)> FlattenChoices(JsonElement options, string groupName)
+    {
         foreach (var choice in options.EnumerateArray())
         {
-            if (choice.ValueKind == JsonValueKind.Object && choice.TryGetProperty("options", out var group) && group.ValueKind == JsonValueKind.Array)
+            if (TryGetPropertyIgnoreCase(choice, "options", out var nested) && nested.ValueKind == JsonValueKind.Array)
             {
-                var groupName = GetString(choice, "name");
-                if (groupName.Length == 0) groupName = GetString(choice, "group");
-                foreach (var item in group.EnumerateArray())
-                    if (ReadChoice(item, groupName) is { } model) yield return model;
+                var name = GetString(choice, "name");
+                if (name.Length == 0) name = GetString(choice, "group");
+                if (name.Length == 0) name = groupName;
+                else if (groupName.Length > 0) name = $"{groupName} / {name}";
+                foreach (var model in FlattenChoices(nested, name)) yield return model;
+                continue;
             }
-            else if (ReadChoice(choice, string.Empty) is { } model)
-            {
-                yield return model;
-            }
+            if (ReadChoice(choice, groupName) is { } parsed) yield return parsed;
         }
     }
 
@@ -154,10 +178,26 @@ internal static class DeepSeekHarness
     }
 
     private static string GetString(JsonElement element, string name) =>
-        element.ValueKind == JsonValueKind.Object &&
-        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+        TryGetPropertyIgnoreCase(element, name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString() ?? ""
             : "";
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in element.EnumerateObject())
+            {
+                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = property.Value;
+                    return true;
+                }
+            }
+        }
+        value = default;
+        return false;
+    }
 
     private static string ToSelectableId(string value) =>
         TryReadRoute(value, out var provider, out var model) && provider == OfficialProvider ? model : value;
