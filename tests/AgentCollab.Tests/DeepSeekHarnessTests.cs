@@ -441,22 +441,13 @@ public class DeepSeekHarnessTests
         var workspace = Directory.CreateTempSubdirectory("chorus-dsh-timeout-");
         try
         {
-            var script = Path.Combine(workspace.FullName, "hang-acp.ps1");
             var launcher = Path.Combine(workspace.FullName, "hang-acp.cmd");
-            await File.WriteAllTextAsync(script, """
-                [Console]::Error.WriteLine('listing upstream failed with key sk-dsh-secret-12345678')
-                while ($null -ne ($line = [Console]::In.ReadLine())) {
-                    $req = $line | ConvertFrom-Json
-                    if ($req.method -eq 'initialize') {
-                        $reply = @{ jsonrpc = '2.0'; id = $req.id; result = @{ protocolVersion = 1 } }
-                        [Console]::Out.WriteLine(($reply | ConvertTo-Json -Depth 6 -Compress))
-                    }
-                    elseif ($req.method -eq 'session/new') {
-                        Start-Sleep -Seconds 30
-                    }
-                }
-                """);
-            await File.WriteAllTextAsync(launcher, $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{script}\" %*\r\n");
+            await File.WriteAllTextAsync(launcher,
+                "@echo off\r\n" +
+                "echo listing upstream failed with key sk-dsh-secret-12345678 1>&2\r\n" +
+                "set /p _init=\r\n" +
+                "echo {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\r\n" +
+                "ping -n 30 127.0.0.1 >nul\r\n");
 
             var agent = new AgentConfig
             {
@@ -470,8 +461,8 @@ public class DeepSeekHarnessTests
                 EnvVars = new() { ["DSH_HOME"] = Path.Combine(workspace.FullName, "dsh-home") }
             };
 
-            using var driver = new AcpAgentDriver(initTimeoutOverride: TimeSpan.FromSeconds(5));
-            using var turnCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var driver = new AcpAgentDriver(initTimeoutOverride: TimeSpan.FromSeconds(2));
+            using var turnCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var events = await driver.RunTurnAsync(new AgentRunRequest(
                 "room", agent, "hello", workspace.FullName, null, turnCts.Token)).ToListAsync();
 
