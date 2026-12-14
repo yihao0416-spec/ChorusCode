@@ -6,6 +6,7 @@
   <title>ChorusCode · 多智能体协同工作台</title>
   <link rel="icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/workspace.css" />
 </head>
 <body>
   <div id="auroraLayer" class="aurora-layer" aria-hidden="true">
@@ -58,6 +59,11 @@
         <button id="btnNewGroup" class="icon-btn" title="新建协同群聊" type="button">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></svg>
         </button>
+      </div>
+      <div id="inboxTools">
+        <button id="btnInbox" type="button" class="btn btn-ghost btn-xs">待办</button>
+        <select id="inboxFilter" aria-label="筛选会话状态" class="select-compact"><option value="all">全部</option><option value="unread">未读</option><option value="running">运行中</option><option value="failed">最近失败</option><option value="pinned">置顶</option><option value="archived">归档</option></select>
+        <button id="returnReading" class="btn btn-ghost btn-xs" type="button" hidden>回到原位置</button>
       </div>
       <div id="sidebarWsActionRow" class="sidebar-ws-action-row">
         <button id="btnSidebarAddWorkspace" class="btn btn-secondary btn-xs sidebar-add-ws-btn" title="添加或新建工作区目录到左侧列表" type="button">+ 添加工作区</button>
@@ -256,10 +262,11 @@
               </button>
               <button id="groupBannerWtBtn" class="wt-pill-btn" type="button" title="切换是否使用 Git Worktree 隔离分支">💻 本地目录</button>
               <span id="groupWsLockHint" class="ws-lock-hint" hidden>🔒 已锁定</span>
-              <span id="groupBannerMeta" class="group-banner-meta"></span>
+              <button id="groupBannerMeta" class="group-banner-meta btn btn-ghost btn-xs" aria-expanded="false" aria-controls="groupBannerRoster" type="button" title="展开成员与模型"></button>
+              <span id="groupActiveNames" class="group-banner-meta"></span>
               <span id="groupDraftBadge" class="group-draft-badge" hidden>草稿 · 发送首条消息后创建房间</span>
             </div>
-            <div id="groupBannerRoster" class="group-banner-roster"></div>
+            <div id="groupBannerRoster" class="group-banner-roster" hidden></div>
           </div>
           <div class="timeline-stage-shell">
             <div id="floatingDispatchDock" class="floating-dispatch-dock" hidden>
@@ -291,6 +298,7 @@
           <div id="approvalsBanner" class="approvals-banner" hidden></div>
           <div class="composer-dock">
             <div id="directAuthWarn" class="auth-warn-strip" hidden></div>
+            <div id="remainingSteps" class="queued-msg-strip" role="status" hidden></div>
             <div id="queuedMsgStrip" class="queued-msg-strip" hidden></div>
             <div id="mentionChips" class="mention-chips"></div>
             <div class="composer-card composer-docked">
@@ -389,6 +397,7 @@
           <select id="delegateAgentSelect" class="select-full"></select>
           <input id="delegateTitle" class="input-compact" type="text" placeholder="子任务标题" />
           <textarea id="delegatePrompt" class="textarea-compact" rows="3" placeholder="子任务要求…"></textarea>
+          <details id="taskPrerequisites" hidden><summary>前置步骤</summary><div id="taskDependencies"></div></details>
           <label class="checkbox-row">
             <input id="delegateWorktree" type="checkbox" checked />
             <span>在独立 Git Worktree 分支中执行</span>
@@ -411,9 +420,18 @@
         <div id="gitMergeBar" class="git-merge-bar" hidden>
           <button id="btnMergeWorktree" class="btn btn-primary btn-xs btn-full" type="button">合并此 Worktree 到主分支并清理</button>
         </div>
+        <div class="review-tools">
+          <select id="reviewScope" aria-label="比较范围" class="select-compact"><option value="local">未提交</option><option value="turn">本轮</option><option value="branch">分支</option></select>
+          <button id="reviewUndo" type="button" class="btn btn-ghost btn-xs" hidden>恢复上次操作</button>
+          <select id="reviewRecipient" aria-label="审查意见接收人" class="select-compact" hidden></select>
+          <button id="reviewBatch" type="button" class="btn btn-primary btn-xs" hidden></button>
+        </div>
         <div id="gitFilesList" class="git-files-list"></div>
         <pre id="gitStatusBox" class="git-status"></pre>
+        <div id="reviewFile" class="review-tools"></div>
         <div id="gitDiffBox" class="git-diff"></div>
+        <form id="reviewForm" hidden><label id="reviewLine" for="reviewText"></label><textarea id="reviewText" class="textarea-compact" required rows="3"></textarea><button type="submit" class="btn btn-primary btn-xs">添加意见</button></form>
+        <div id="reviewNotes"></div>
       </div>
 
       <div id="tabTerminal" class="drawer-pane">
@@ -614,15 +632,24 @@
           </div>
         </div>
 
+        <div id="arenaActions" hidden>
+          <div class="review-tools"><span id="arenaTarget"></span>
+            <select aria-label="采纳方式" id="adoptionMode" class="select-compact"><option value="choose">只选方案</option><option value="merge">合并并保留工作树</option><option value="cleanup">合并后清理</option></select>
+          </div>
+          <div class="review-tools"><textarea id="arenaCommands" class="textarea-compact" rows="2" placeholder="检查命令，每行一条" aria-label="检查命令"></textarea>
+            <button id="arenaCheck" type="button" class="btn btn-ghost btn-xs">同时验证 A 和 B</button></div>
+          <pre id="arenaOutcome" class="git-status" hidden></pre>
+        </div>
         <div id="arenaCompareGrid" class="arena-grid" hidden>
           <div class="arena-col">
             <div class="arena-col-head">
               <div><strong id="arenaNameA">A</strong> <span id="arenaBranchA" class="branch-badge">-</span></div>
               <div style="display:flex;gap:6px;align-items:center;">
                 <span id="arenaStatusA" class="branch-badge">-</span>
-                <button id="btnAdoptA" class="btn btn-primary btn-xs" type="button" hidden>采纳并合并 A</button>
+                <button id="btnAdoptA" class="btn btn-primary btn-xs" type="button" hidden>采纳 A</button>
               </div>
             </div>
+            <div id="arenaUsageA" class="rc-desc"></div><div id="arenaChecksA"></div>
             <div id="arenaReplyA" class="arena-reply"></div>
             <pre id="arenaDiffA" class="arena-diff"></pre>
           </div>
@@ -631,9 +658,10 @@
               <div><strong id="arenaNameB">B</strong> <span id="arenaBranchB" class="branch-badge">-</span></div>
               <div style="display:flex;gap:6px;align-items:center;">
                 <span id="arenaStatusB" class="branch-badge">-</span>
-                <button id="btnAdoptB" class="btn btn-primary btn-xs" type="button" hidden>采纳并合并 B</button>
+                <button id="btnAdoptB" class="btn btn-primary btn-xs" type="button" hidden>采纳 B</button>
               </div>
             </div>
+            <div id="arenaUsageB" class="rc-desc"></div><div id="arenaChecksB"></div>
             <div id="arenaReplyB" class="arena-reply"></div>
             <pre id="arenaDiffB" class="arena-diff"></pre>
           </div>
@@ -676,7 +704,9 @@
       </div>
       <div class="modal-body">
         <div id="statsOverview" class="stats-grid"></div>
-        <div class="section-header" style="padding-left:0;">各智能体消耗分布</div>
+        <div class="section-header" style="padding-left:0;"><select id="statsGroup" aria-label="查看用量" class="select-compact">
+          <option value="agent">按智能体</option><option value="model">按模型</option><option value="project">按项目</option><option value="team">按团队</option>
+        </select></div>
         <div id="statsAgentList" class="stats-agent-list"></div>
       </div>
     </div>
@@ -684,14 +714,23 @@
 
   <!-- Modal: Context Handoff -->
   <div id="modalHandoff" class="modal-backdrop" hidden>
-    <div class="modal-card">
+    <div class="modal-card handoff-dialog">
       <div class="modal-header">
-        <h2>上下文交接 (Handoff)</h2>
+        <h2>交接预览</h2>
         <button class="icon-btn" data-close="modalHandoff" type="button">✕</button>
       </div>
       <div class="modal-body">
         <label class="field-label">交接给目标智能体</label>
         <select id="handoffAgentSelect" class="select-full"></select>
+        <label class="field-label" for="handoffModel">接力模型</label>
+        <select id="handoffModel" class="select-full"></select>
+        <details class="handoff-selection">
+          <summary id="handoffCount">选择消息与附件</summary>
+          <div id="handoffChoices"></div>
+        </details>
+        <label class="field-label" for="handoffDigest">交接摘要</label>
+        <textarea id="handoffDigest" class="textarea-compact" rows="9"></textarea>
+        <pre id="handoffExcerpt" hidden></pre>
         <label class="field-label">交接指令（可选，填写后会立即继续执行）</label>
         <textarea id="handoffInstructions" class="textarea-compact" rows="4" placeholder="例如：请基于以上讨论方案，开始实现后端接口并运行单元测试。"></textarea>
         <label class="checkbox-row">
@@ -703,6 +742,51 @@
         <button class="btn btn-ghost" data-close="modalHandoff" type="button">取消</button>
         <button id="btnConfirmHandoff" class="btn btn-primary" type="button">创建接力线程</button>
       </div>
+    </div>
+  </div>
+
+  <div id="modalProject" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="projectHeading">项目设置</h2>
+        <button class="icon-btn" data-close="modalProject" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="rc-desc project-path" id="projectPath"></div>
+        <div id="roomPolicyRow">
+          <label class="field-label" for="roomPolicy">当前会话权限</label>
+          <select id="roomPolicy" class="select-full">
+            <option value="">跟随项目</option><option value="safe">安全审批</option><option value="auto">完全访问</option>
+          </select>
+        </div>
+        <label class="field-label" for="projectPolicy">项目默认权限</label>
+        <select id="projectPolicy" class="select-full">
+          <option value="">跟随全局</option><option value="safe">安全审批</option><option value="auto">完全访问</option>
+        </select>
+        <label class="field-label" for="projectAgent">新单聊默认智能体</label>
+        <select id="projectAgent" class="select-full"></select>
+        <label class="field-label" for="projectModel">新单聊默认模型</label>
+        <select id="projectModel" class="select-full"></select>
+        <div id="projectCapabilities" class="rc-desc"></div>
+        <label class="checkbox-row"><input id="keepDrafts" type="checkbox" />在本机保留此项目的未发送草稿</label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalProject" type="button">取消</button>
+        <button id="saveProject" class="btn btn-primary" type="button">保存设置</button>
+      </div>
+    </div>
+  </div>
+  <div id="modalRetry" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="modal-header"><h2>换模型重试</h2><button class="icon-btn" data-close="modalRetry" type="button">✕</button></div>
+      <div class="modal-body">
+        <label class="field-label" for="retryAgent">执行智能体</label>
+        <select id="retryAgent" class="select-full"></select>
+        <label class="field-label" for="retryModel">仅本次重试使用</label>
+        <select id="retryModel" class="select-full"></select>
+        <div id="retryCapabilities" class="rc-desc"></div>
+      </div>
+      <div class="modal-footer"><button class="btn btn-ghost" data-close="modalRetry" type="button">取消</button><button id="confirmRetry" class="btn btn-primary" type="button">重试此回复</button></div>
     </div>
   </div>
 
@@ -1197,6 +1281,8 @@
       <div class="modal-body">
         <div class="input-with-btn" style="margin-bottom:10px;">
           <input id="globalSearchInput" class="input-compact" type="text" placeholder="输入关键词跨所有群聊、智能体回复、报错日志搜索…" />
+          <select id="searchProject" class="select-compact" aria-label="按项目筛选"></select>
+          <input id="searchRole" class="input-compact" type="text" placeholder="角色或智能体" />
           <button id="btnRunGlobalSearch" class="btn btn-primary btn-xs" type="button">搜索</button>
         </div>
         <div id="globalSearchResults" class="search-hits-list"></div>
@@ -1245,6 +1331,12 @@
   <div id="uiTooltip" class="ui-tooltip" hidden></div>
   <div id="toastHost" class="toast-host" role="status" aria-live="polite"></div>
 
+  <div id="modalInbox" class="modal-backdrop" hidden>
+    <div class="modal-card modal-wide">
+      <div class="modal-header"><h2>跨会话待办</h2><button class="icon-btn" data-close="modalInbox" type="button" aria-label="关闭">✕</button></div>
+      <div class="modal-body"><div id="inboxList"></div></div>
+    </div>
+  </div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

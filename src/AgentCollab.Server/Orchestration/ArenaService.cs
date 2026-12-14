@@ -129,8 +129,39 @@ public sealed class ArenaService
 
         var replyA = GetChildReply(taskA);
         var replyB = GetChildReply(taskB);
+        var target = await _git.GetRepoRootAsync(run.WorkspacePath) == null ? "" : await GitWorktreeService.CurrentBranchAsync(run.WorkspacePath);
+        return new ArenaDetailDto(run, taskA, taskB, diffA, diffB, replyA?.Content ?? taskA?.ResultSummary,
+            replyB?.Content ?? taskB?.ResultSummary, target, replyA, replyB);
+    }
 
-        return new ArenaDetailDto(run, taskA, taskB, diffA, diffB, replyA, replyB);
+    public async Task<object> CheckAsync(string id, ArenaCheckRequest req, WorkspaceToolService tools, CancellationToken ct)
+    {
+        var commands = req.Commands?.Where(c => !string.IsNullOrWhiteSpace(c)).ToList();
+        if (commands is not { Count: > 0 }) throw new InvalidOperationException("请输入检查命令。");
+        await _adoptionLock.WaitAsync(ct);
+        try
+        {
+            var detail = await GetArenaDetailAsync(id) ?? throw new InvalidOperationException("竞速记录不存在。");
+            if (detail.Run.Status != "ready" || detail.TaskA == null || detail.TaskB == null ||
+                _orchestrator.IsRunning(detail.TaskA.ChildConversationId) || _orchestrator.IsRunning(detail.TaskB.ChildConversationId))
+                throw new InvalidOperationException("请等待双方执行结束。");
+            var sides = new[] { detail.Run.WorktreeA, detail.Run.WorktreeB };
+            foreach (var path in sides) WorkspacePath.Require(path);
+            async Task<List<ArenaCheckResult>> RunChecks(string path)
+            {
+                var results = new List<ArenaCheckResult>();
+                foreach (var command in commands)
+                {
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    var result = await tools.RunTerminalCommandAsync(path, command, ct);
+                    results.Add(new(command, result.ExitCode, clock.ElapsedMilliseconds, result.Output));
+                }
+                return results;
+            }
+            var results = await Task.WhenAll(sides.Select(RunChecks));
+            return new { a = results[0], b = results[1] };
+        }
+        finally { _adoptionLock.Release(); }
     }
 
     public async Task<(bool Ok, string Message)> AdoptWinnerAsync(string arenaId, AdoptArenaRequest req)
@@ -162,6 +193,8 @@ public sealed class ArenaService
         var msg = "已标记获胜方案。";
         if (req.MergeToMain && !string.IsNullOrWhiteSpace(winnerBranch))
         {
+            if (req.TargetBranch != null && await GitWorktreeService.CurrentBranchAsync(run.WorkspacePath) != req.TargetBranch)
+                return (false, "目标分支已经改变，请刷新后确认。");
             var (ok, mergeMsg) = await _git.MergeWorktreeToMainAsync(
                 run.WorkspacePath,
                 winnerBranch,
@@ -179,7 +212,7 @@ public sealed class ArenaService
                 var otherConversations = _db.GetConversations().Where(c => c.Id != task.ChildConversationId).ToList();
                 var root = await _git.GetRepoRootAsync(task.WorkingDirectory) ?? task.WorkingDirectory;
                 var (removed, report) = await _git.CleanupWorktreeAsync(run.WorkspacePath, root, task.BranchName, true, otherConversations);
-                msg += "\n" + report;
+                msg += $"\n{task.BranchName} · {(removed ? "已清理" : "已保留")} · {report}";
                 if (removed && _db.GetConversation(task.ChildConversationId) is { } child)
                 {
                     child.WorktreePath = "";
@@ -193,11 +226,11 @@ public sealed class ArenaService
         return (true, msg);
     }
 
-    private string? GetChildReply(DelegationTask? task)
+    private ChatMessage? GetChildReply(DelegationTask? task)
     {
-        if (task is null || string.IsNullOrWhiteSpace(task.ChildConversationId)) return task?.ResultSummary;
+        if (task is null || string.IsNullOrWhiteSpace(task.ChildConversationId)) return null;
         var msgs = _db.GetMessages(task.ChildConversationId);
         var lastAgent = msgs.LastOrDefault(m => m.SenderType == "agent");
-        return lastAgent?.Content ?? task.ResultSummary;
+        return lastAgent;
     }
 }

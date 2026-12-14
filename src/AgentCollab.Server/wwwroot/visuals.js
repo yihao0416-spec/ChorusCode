@@ -812,12 +812,18 @@ export function buildArchivedSummaryCardHtml(detail, targetMessageId) {
   const nodes = buildTurnParticipantNodes(detail);
   if (nodes.length === 0) return '';
   const doneCount = nodes.filter((n) => n.stateText.startsWith('✓')).length;
+  const progress = detail.progress;
+  const pending = progress?.stages?.flat().length || 0;
+  const status = { running: '执行中', done: '主动结束', completed: '已完成', limit: '达到轮次上限',
+    failed: '执行失败', cancelled: '已取消', interrupted: '执行中断' }[progress?.reason];
+  const result = status ? `${status} · ${progress.replied.length} 位已回复${pending ? `，${pending} 项待执行` : ''}`
+    : `${doneCount}/${nodes.length} 位已回复`;
 
   return `<div class="archived-summary-card">` +
     `<div class="archived-summary-head">` +
       `<div class="archived-summary-title">` +
-        `<span class="archived-check-dot">✓</span>` +
-        `<span>本轮协同调度汇总 · 已归档 (${doneCount}/${nodes.length} 完成)</span>` +
+        `<span class="archived-check-dot">${pending || doneCount < nodes.length ? '·' : '✓'}</span>` +
+        `<span>本轮协同调度汇总 · ${result}</span>` +
       `</div>` +
       `<span class="archived-summary-hint">点击成员可定位完整思考与工具日志</span>` +
     `</div>` +

@@ -122,6 +122,9 @@ public sealed class ChatMessage
 
 public sealed class DelegationTask
 {
+    public List<string> Dependencies { get; set; } = [];
+    public bool Accepted { get; set; }
+    public string PreviousResult { get; set; } = "";
     public string Id { get; set; } = string.Empty;
     public string ConversationId { get; set; } = string.Empty;
     public string ParentAgentId { get; set; } = string.Empty;

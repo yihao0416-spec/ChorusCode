@@ -102,66 +102,72 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             yield break;
         }
 
-        var emittedThinkingPhase = false;
-        int? inputTokens = null;
-        int? outputTokens = null;
-
         using (response)
         {
-            var mediaType = response.Content.Headers.ContentType?.MediaType ?? string.Empty;
-            if (mediaType.Contains("application/json", StringComparison.OrdinalIgnoreCase))
-            {
-                var jsonText = await response.Content.ReadAsStringAsync(request.CancellationToken);
-                var parsed = ParseChatChunkOrResponse(jsonText, config);
-                if (!string.IsNullOrEmpty(parsed.Thinking))
-                {
-                    yield return new AgentStreamEvent(AgentEventKind.Phase, Text: "thinking");
-                    yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: parsed.Thinking);
-                }
-                if (!string.IsNullOrEmpty(parsed.Content))
-                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: parsed.Content);
-                if (parsed.InputTokens.HasValue) inputTokens = parsed.InputTokens;
-                if (parsed.OutputTokens.HasValue) outputTokens = parsed.OutputTokens;
-            }
-            else
-            {
-                using var stream = await response.Content.ReadAsStreamAsync(request.CancellationToken);
-                using var reader = new StreamReader(stream);
-                while (await reader.ReadLineAsync(request.CancellationToken) is { } line)
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    var trimmed = line.Trim();
-                    string? jsonPayload = null;
-                    if (trimmed.StartsWith("data:", StringComparison.Ordinal))
-                    {
-                        var data = trimmed[5..].Trim();
-                        if (data == "[DONE]") break;
-                        jsonPayload = data;
-                    }
-                    else if (trimmed.StartsWith('{'))
-                    {
-                        // Some OpenAI-compatible proxies fall back to single JSON even without application/json header
-                        jsonPayload = trimmed;
-                    }
-                    if (jsonPayload is null) continue;
-
-                    var parsed = ParseChatChunkOrResponse(jsonPayload, config);
-                    if (!string.IsNullOrEmpty(parsed.Thinking))
-                    {
-                        if (!emittedThinkingPhase)
-                        {
-                            emittedThinkingPhase = true;
-                            yield return new AgentStreamEvent(AgentEventKind.Phase, Text: "thinking");
-                        }
-                        yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: parsed.Thinking);
-                    }
-                    if (!string.IsNullOrEmpty(parsed.Content))
-                        yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: parsed.Content);
-                    if (parsed.InputTokens.HasValue) inputTokens = parsed.InputTokens;
-                    if (parsed.OutputTokens.HasValue) outputTokens = parsed.OutputTokens;
-                }
-            }
+            await foreach (var evt in ReadReplyAsync(response.Content, config, request.CancellationToken))
+                yield return evt;
         }
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> ReadReplyAsync(HttpContent body, AgentConfig config,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        var emittedThinkingPhase = false;
+        var hasText = false;
+        var finished = false;
+        int? inputTokens = null;
+        int? outputTokens = null;
+        var mediaType = body.Headers.ContentType?.MediaType ?? "";
+        var json = mediaType.Contains("json", StringComparison.OrdinalIgnoreCase);
+        using var stream = await body.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        while (true)
+        {
+            string? line;
+            string? error = null;
+            try { line = json ? await reader.ReadToEndAsync(ct) : await reader.ReadLineAsync(ct); }
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                line = null;
+                error = "响应传输中断";
+            }
+            if (error != null) { yield return Failure(error); yield break; }
+            if (line == null || (json && string.IsNullOrWhiteSpace(line))) break;
+            var payload = line.Trim();
+            if (payload.StartsWith('<') || mediaType == "text/html")
+            {
+                yield return Failure("收到 HTML 页面，请检查中转站地址或维护状态");
+                yield break;
+            }
+            var sse = payload.StartsWith("data:", StringComparison.Ordinal);
+            if (sse) payload = payload[5..].Trim();
+            if (payload == "[DONE]") { finished = true; break; }
+            if (!json && (payload.Length == 0 || payload.StartsWith(':') || payload.StartsWith("event:") || payload.StartsWith("id:") || payload.StartsWith("retry:"))) continue;
+            var parsed = ParseChatChunkOrResponse(payload, config);
+            if (parsed.Error != null) { yield return Failure(parsed.Error); yield break; }
+            finished |= parsed.Finished || json;
+            if (!string.IsNullOrEmpty(parsed.Thinking))
+            {
+                if (!emittedThinkingPhase) yield return new AgentStreamEvent(AgentEventKind.Phase, Text: "thinking");
+                emittedThinkingPhase = true;
+                yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: parsed.Thinking);
+            }
+            if (!string.IsNullOrEmpty(parsed.Content))
+            {
+                hasText |= !string.IsNullOrWhiteSpace(parsed.Content);
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: parsed.Content);
+            }
+            inputTokens = parsed.InputTokens ?? inputTokens;
+            outputTokens = parsed.OutputTokens ?? outputTokens;
+            if (json) break;
+        }
+        if (!hasText || !finished)
+        {
+            yield return Failure(hasText ? "流式响应中断，未收到结束事件" : "未收到有效的模型回复");
+            yield break;
+        }
+
+        AgentStreamEvent Failure(string reason) => new(AgentEventKind.Error, Text: $"{config.DefaultModel} · {reason}", InputTokens: inputTokens, OutputTokens: outputTokens);
 
         yield return new AgentStreamEvent(
             AgentEventKind.TurnCompleted,
@@ -199,7 +205,7 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
         var payload = new
         {
             model,
-            stream = false,
+            stream = true,
             max_tokens = 8,
             messages = new[] { new { role = "user", content = "ping" } }
         };
@@ -215,7 +221,11 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             var code = (int)resp.StatusCode;
             if (resp.IsSuccessStatusCode)
             {
-                return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {sw.ElapsedMilliseconds}ms）");
+                await foreach (var evt in ReadReplyAsync(resp.Content, config.WithModelOverride(model), ct))
+                    if (evt.Kind == AgentEventKind.Error)
+                        return (false, code, sw.ElapsedMilliseconds, model, $"HTTP {code} 可达，{evt.Text}");
+                var mode = resp.Content.Headers.ContentType?.MediaType == "text/event-stream" ? "支持流式输出" : "可对话，返回普通 JSON";
+                return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {mode} · {sw.ElapsedMilliseconds}ms）");
             }
             if (code is 301 or 302 or 307 or 308 && resp.Headers.Location is { } loc)
             {
@@ -339,11 +349,12 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             || lower.Contains("unknown field");
     }
 
-    private static (string? Thinking, string? Content, int? InputTokens, int? OutputTokens) ParseChatChunkOrResponse(
+    private static (string? Thinking, string? Content, int? InputTokens, int? OutputTokens, bool Finished, string? Error) ParseChatChunkOrResponse(
         string jsonPayload,
         AgentConfig config)
     {
         string? thinking = null;
+        var finished = false;
         string? content = null;
         int? inputTokens = null;
         int? outputTokens = null;
@@ -353,7 +364,12 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             using var doc = JsonDocument.Parse(jsonPayload);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
-                return (null, null, null, null);
+                return (null, null, null, null, false, "中转站响应格式错误");
+            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+            {
+                var detail = error.ValueKind == JsonValueKind.Object ? ExtractStringField(error, "message", config) : null;
+                return (null, null, null, null, false, detail ?? "中转站返回错误事件");
+            }
 
             if (root.TryGetProperty("choices", out var choices) &&
                 choices.ValueKind == JsonValueKind.Array &&
@@ -361,6 +377,7 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
                 choices[0].ValueKind == JsonValueKind.Object)
             {
                 var choice = choices[0];
+                finished = choice.TryGetProperty("finish_reason", out var end) && end.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(end.GetString());
                 if (choice.TryGetProperty("delta", out var obj) && obj.ValueKind == JsonValueKind.Object)
                 {
                     thinking = ExtractReasoningString(obj, config);
@@ -368,6 +385,7 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
                 }
                 else if (choice.TryGetProperty("message", out var msgObj) && msgObj.ValueKind == JsonValueKind.Object)
                 {
+                    finished = true;
                     thinking = ExtractReasoningString(msgObj, config);
                     content = ExtractStringField(msgObj, "content", config);
                 }
@@ -381,9 +399,9 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
                     outputTokens = c;
             }
         }
-        catch (JsonException) { }
+        catch (JsonException) { return (null, null, null, null, false, "中转站返回无效 JSON"); }
 
-        return (thinking, content, inputTokens, outputTokens);
+        return (thinking, content, inputTokens, outputTokens, finished, null);
     }
 
     private static string? ExtractReasoningString(JsonElement obj, AgentConfig config) =>

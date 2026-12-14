@@ -1,0 +1,81 @@
+.main-stage { container: stage / inline-size; }
+#inboxTools { display:flex; padding:2px 10px 5px; flex-wrap:wrap; align-items:center; gap:5px; justify-content:space-between; }
+#btnInbox { font-size:11px; white-space:normal; }
+#inboxTools .cselect-trigger { min-width:0; padding:4px 7px; font-size:11px; }
+.inbox-row { padding:12px 4px; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
+.inbox-badge { font-size:11px; white-space:nowrap; color:var(--accent); }
+.room-flags { display:none; align-items:center; gap:1px; }
+.conv-item:is(:hover,:focus-within) .room-flags { display:flex; }
+.room-flag { border:none; background:none; color:var(--text-secondary); padding:3px; cursor:pointer; font-size:14px; }
+.room-flag:hover { color:var(--text-primary); }
+#searchRole { max-width:150px; }
+.review-tools { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; margin-block:6px; overflow-wrap:anywhere; }
+.review-row { background:transparent; border:0; text-align:left; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; display:block; width:100%; cursor:pointer; color:inherit; }
+.review-row:hover, .review-row:focus-visible { background:#8293ad25; }
+.review-read::before { content:'✓ '; color:#34b985; }
+#gitFilesList { max-height:180px; overflow:auto; font-size:12px; }
+#gitDiffBox .diff-add { color:#34b985; }
+#gitDiffBox .diff-del { color:#f47e80; }
+#reviewNotes, #reviewForm { font-size:12px; overflow-wrap:anywhere; line-height:1.8; }
+#taskList section, #taskPrerequisites, #arenaActions, #arenaCompareGrid details { font-size:12px; overflow-wrap:anywhere; line-height:1.6; }
+#taskList .task-card { margin-bottom:7px; }
+#taskList summary, #taskPrerequisites summary, #arenaCompareGrid summary { cursor:pointer; }
+#arenaCommands { flex:1 1 200px; }
+#groupBannerRoster[hidden], #groupActiveNames:empty, #mentionChips { display: none; }
+#groupActiveNames { max-width: 210px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+#groupBannerRoster { max-height: 98px; overflow-y: auto; }
+.group-welcome-roles { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.group-welcome-role { min-width: 0; overflow-wrap: anywhere; }
+.group-welcome-role > div:first-child { flex-wrap: wrap; }
+.group-welcome-role > div:first-child span { overflow-wrap: anywhere; min-width: 0; }
+.group-welcome-card { margin-block: auto; }
+.member-capabilities { font-size: 11.5px; line-height: 1.5; padding-block: 3px; }
+.composer-toolbar, .composer-tools-right { flex-wrap: wrap; }
+.composer-tools-left { flex: 1 1 auto; }
+.composer-tools-right { max-width: 100%; justify-content: flex-end; margin-left: auto; }
+.composer-tools-right .cselect-wrap { flex-shrink: 1; }
+.composer-tools-right .cselect-trigger { min-width: 0; }
+.composer-tools-right > button { flex-shrink: 0; }
+.hero-footnote { flex-wrap: wrap; gap: 6px; }
+.msg-action-bar { flex-wrap: wrap; }
+.project-path { overflow-wrap: anywhere; }
+#modalProject .field-label, #modalRetry .field-label, .handoff-dialog .field-label { margin-top: 10px; }
+#modalProject .checkbox-row, #projectCapabilities, #retryCapabilities { margin-top: 12px; }
+.handoff-dialog { width: 660px; }
+.handoff-selection { font-size: 13px; margin-block: 10px; color: var(--text-secondary); }
+.handoff-selection summary { cursor: pointer; padding: 5px 0; }
+#handoffChoices, #handoffExcerpt { max-height: 180px; overflow: auto; background: var(--bg-panel); }
+#handoffChoices label { display: flex; align-items: baseline; gap: 7px; padding: 5px; overflow-wrap: anywhere; }
+#handoffChoices .handoff-file { color: var(--text-muted); padding-left: 25px; }
+#handoffExcerpt { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: var(--text-secondary); }
+@container stage (max-width: 800px) {
+  .composer-tools-right .cselect-wrap.pill .cselect-trigger { max-width: 165px; }
+  .composer-toolbar { gap: 6px; }
+  .composer-tools-right { gap: 5px; }
+  .composer-dock { padding-inline: 12px; }
+  .composer-card { padding: 10px 12px; }
+  .group-room-banner { gap: 5px; padding: 6px 12px; }
+  .group-banner-left { gap: 6px; }
+  .group-banner-left .group-draft-badge { display: none; }
+  .group-welcome-card { padding: 12px; }
+}
+@container stage (max-width: 620px) {
+  .composer-tools-right { width: 100%; }
+  .composer-tools-right .cselect-wrap.pill { flex: 1 1 80px; }
+  .composer-tools-right .cselect-wrap.pill .cselect-trigger { padding-inline: 5px; }
+  .group-banner-badge, #groupWsLockHint { display: none; }
+  .timeline { padding-inline: 12px; }
+  .header-right, .header-conv-controls { gap: 2px; }
+}
+@media (max-width: 1140px) {
+  .app-shell:not(.drawer-collapsed) { grid-template-columns: var(--sidebar-width) minmax(0, 1fr) 0; }
+  .app-shell:not(.drawer-collapsed) .right-drawer {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 24;
+    width: min(85vw, max(360px, var(--drawer-width)));
+    background: #0c1019;
+    box-shadow: -12px 0 30px #0005;
+  }
+  .sidebar .dock-left { gap: 2px; }
+}

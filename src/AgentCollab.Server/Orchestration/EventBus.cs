@@ -10,6 +10,7 @@ public sealed record ToolUpdate(long MessageId, ToolCallEntry Tool);
 
 public sealed class EventBus
 {
+    public const string Inbox = "__inbox__";
     private readonly Lock _gate = new();
     private readonly Dictionary<string, List<Channel<SseEvent>>> _subscribers = [];
     private readonly Dictionary<long, PartialMessage> _streaming = [];
@@ -55,6 +56,11 @@ public sealed class EventBus
                 case ToolUpdate update when _streaming.TryGetValue(update.MessageId, out var partial):
                     partial.Tools[update.Tool.Id] = update.Tool;
                     break;
+            }
+            if (type is "room_status" or "approval_requested" or "approval_resolved" or "task_updated" or "message_completed" or "message_deleted" or "run_progress"
+                && _subscribers.TryGetValue(Inbox, out var global))
+            {
+                foreach (var channel in global) channel.Writer.TryWrite(new("changes", new { id }));
             }
             if (!_subscribers.TryGetValue(id, out var subscribers)) return;
             var evt = new SseEvent(type, payload);

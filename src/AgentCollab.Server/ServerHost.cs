@@ -118,6 +118,47 @@ public static class ServerHost
 
         // ---- System & Settings API ----
 
+        app.MapGet("/api/usage", (string? group, long? messageId, AppDatabase db) => Results.Ok(db.UsageBreakdown(group, messageId)));
+        app.MapGet("/api/preferences", (AppDatabase db) => Results.Ok(db.GetWorkspacePreferences()));
+        app.MapPut("/api/preferences/project", (ProjectPreferences req, AppDatabase db) => Results.Ok(db.SaveProjectPreference(req)));
+        app.MapPut("/api/preferences/draft", (SavedDraft req, AppDatabase db) =>
+        {
+            db.SaveDraft(req);
+            return Results.NoContent();
+        });
+        app.MapPut("/api/conversations/{id}/permission", (string id, RoomPreference req, AppDatabase db) =>
+        {
+            db.SaveRoomPermission(id, req.Permission);
+            return Results.Ok(new { effective = db.GetEffectiveSettings(id).PermissionPolicy });
+        });
+        app.MapPut("/api/conversations/{id}/pins/{messageId:long}", (string id, long messageId, bool pinned, AppDatabase db) =>
+        {
+            db.SetPin(id, messageId, pinned);
+            return Results.NoContent();
+        });
+        app.MapGet("/api/conversations/{id}/context", async (string id, AppDatabase db, GitWorktreeService git) =>
+        {
+            var room = db.GetConversation(id);
+            if (room is null) return Results.NotFound();
+            var messages = db.GetMessages(id);
+            var pins = db.GetPins(id);
+            var root = string.IsNullOrEmpty(room.WorktreePath) ? room.WorkspacePath : room.WorktreePath;
+            var status = "";
+            try { status = (await git.GetDiffSummaryAsync(root)).StatusShort; }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException) { status = "工作区状态不可用"; }
+            return Results.Ok(new
+            {
+                changes = status,
+                messages = messages.Where(m => m.Status != MessageStatuses.Streaming).Select(m => new
+                {
+                    m.Id, m.SenderName, m.SenderType, m.Content, m.Status,
+                    attachmentsJson = m.SenderType == "user" ? m.AttachmentsJson : "[]",
+                    pinned = pins.Contains(m.Id)
+                }),
+                tasks = db.GetTasks(id).Select(t => new { t.Title, t.Status, t.ResultSummary })
+            });
+        });
+
         app.MapGet("/api/settings", (AppDatabase db) => Results.Ok(db.GetAppSettings()));
 
         app.MapPut("/api/settings", (AppSettings req, AppDatabase db) =>
@@ -269,7 +310,7 @@ public static class ServerHost
                 roles.Add(new CreateMemberInput(usableAgents[0].Id, IsModerator: true, DisplayName: usableAgents[0].Name));
 
             return await CreateRoomAsync(db, git, title, ConversationKinds.Group, team.GroupMode,
-                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles);
+                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles, team);
         });
 
         app.MapDelete("/api/presets/{id}", (string id, AppDatabase db) =>
@@ -349,8 +390,23 @@ public static class ServerHost
             }
         });
 
-        app.MapGet("/api/search", (string? q, int? limit, AppDatabase db) =>
-            Results.Ok(db.SearchMessagesGlobal(q ?? string.Empty, limit ?? 50)));
+        app.MapGet("/api/search", (string? q, int? limit, string? project, string? role, AppDatabase db) =>
+            Results.Ok(db.SearchMessagesGlobal(q ?? string.Empty, limit ?? 50, project, role)));
+
+        app.MapPut("/api/inbox/{id}/{flag}", (string id, string flag, long value, AppDatabase db) =>
+        {
+            db.SetReadingState(id, flag, value);
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapGet("/api/inbox", (AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
+        {
+            var rooms = db.GetConversations();
+            return Results.Ok(new {
+                activity = db.InboxActivity(), running = rooms.Where(c => orch.IsRunning(c.Id)).Select(c => c.Id),
+                approvals = rooms.SelectMany(c => approvals.GetPending(c.Id))
+            });
+        });
 
         app.MapGet("/api/system/ports", async (HttpContext ctx, WorkspaceToolService ws) =>
         {
@@ -679,7 +735,9 @@ public static class ServerHost
             };
 
             var (ok, statusCode, latencyMs, model, message) = await OpenAiCompatibleDriver.TestConnectionAsync(tempAgent, req.Model, ct);
-            return Results.Ok(new { ok, statusCode, latencyMs, model, message });
+            var recorded = savedAgent is not null && savedAgent.CustomBaseUrl == tempAgent.CustomBaseUrl && savedAgent.CustomApiKey == resolvedKey;
+            if (recorded) db.RecordRelayCheck(savedAgent!.Id, model, latencyMs, ok);
+            return Results.Ok(new { ok, statusCode, latencyMs, model, message, recorded });
         });
 
         app.MapDelete("/api/agents/{id}", (string id, AppDatabase db, AcpAgentDriver acpDriver) =>
@@ -718,7 +776,9 @@ public static class ServerHost
                 : req.Title.Trim();
 
             var maxHops = req.MaxAutoHops ?? (kind == ConversationKinds.Group ? db.GetAppSettings().DefaultMaxAutoHops : 3);
-            return await CreateRoomAsync(db, git, title, kind, mode, maxHops, workspace, req.UseWorktree, req.Members ?? []);
+            var team = kind == ConversationKinds.Group && req.TeamId != null
+                ? GetMergedTeams(db).FirstOrDefault(t => t.Id == req.TeamId) : null;
+            return await CreateRoomAsync(db, git, title, kind, mode, maxHops, workspace, req.UseWorktree, req.Members ?? [], team);
         });
 
         ConversationDetailDto? Detail(string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch)
@@ -727,7 +787,7 @@ public static class ServerHost
             if (conv is null) return null;
             var page = db.GetMessagePage(id);
             return new(conv, db.GetMembers(id), page.Messages, db.GetTasks(id), page.Checkpoints,
-                approvals.GetPending(id), page.HasOlder, orch.IsRunning(id), orch.GetQueuedMessages(id));
+                approvals.GetPending(id), page.HasOlder, orch.IsRunning(id), orch.GetQueuedMessages(id), db.GetPins(id), db.GetRunProgress(id), db.GetRoomPermission(id));
         }
 
         app.MapGet("/api/conversations/{id}", (string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
@@ -987,7 +1047,7 @@ public static class ServerHost
 
             try
             {
-                var (msg, queued, queue) = await orch.SubmitUserMessageAsync(id, effectiveContent, req.FilePaths, req.Attachments, req.Mode);
+                var (msg, queued, queue) = await orch.SubmitUserMessageAsync(id, effectiveContent, req.FilePaths, req.Attachments, req.Mode, req.RecipientMemberId);
                 if (queued is not null)
                     return Results.Ok(new { queued = true, item = queued, queue });
                 return Results.Ok(msg);
@@ -1030,11 +1090,13 @@ public static class ServerHost
         app.MapPost("/api/conversations/{id}/messages/{msgId:long}/retry", async (
             string id,
             long msgId,
+            string? agentId,
+            string? model,
             GroupChatOrchestrator orch) =>
         {
             try
             {
-                await orch.RetryAgentMessageAsync(id, msgId);
+                await orch.RetryAgentMessageAsync(id, msgId, agentId, model);
                 return Results.Ok(new { ok = true });
             }
             catch (InvalidOperationException ex)
@@ -1149,6 +1211,12 @@ public static class ServerHost
         app.MapPost("/api/approvals/{approvalId}/resolve", (string approvalId, ResolveApprovalRequest req, ApprovalService approvals) =>
             approvals.ResolveApproval(approvalId, req.Approved) ? Results.Ok(new { resolved = true }) : Results.NotFound());
 
+        app.MapPost("/api/conversations/{id}/resume", (string id, long triggerId, GroupChatOrchestrator orch) =>
+        {
+            try { orch.ResumeRun(id, triggerId); return Results.Ok(new { ok = true }); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+        });
+
         app.MapPost("/api/conversations/{id}/stop", (string id, GroupChatOrchestrator orch) =>
         {
             var stopped = orch.StopConversation(id);
@@ -1190,7 +1258,8 @@ public static class ServerHost
                     targetAgentIdOrHandle: req.TargetAgentId,
                     title: string.IsNullOrWhiteSpace(req.Title) ? "手动委派子任务" : req.Title.Trim(),
                     prompt: req.Prompt.Trim(),
-                    useWorktree: req.UseWorktree
+                    useWorktree: req.UseWorktree,
+                    dependencies: req.Dependencies
                 );
                 return Results.Ok(task);
             }
@@ -1198,6 +1267,14 @@ public static class ServerHost
             {
                 return Results.BadRequest(new { error = ex.Message });
             }
+        });
+
+        app.MapPost("/api/tasks/{taskId}/step", (string taskId, bool accept, DelegationService delegation, AppDatabase db, GroupChatOrchestrator orch) =>
+        {
+            if (!accept && db.GetTask(taskId) is { } task && orch.IsRunning(task.ChildConversationId))
+                return Results.Conflict(new { error = "子会话正在执行。" });
+            delegation.ChangeStep(taskId, accept);
+            return Results.Ok(db.GetTask(taskId));
         });
 
         app.MapPost("/api/tasks/{taskId}/cancel", (string taskId, DelegationService delegation) =>
@@ -1208,13 +1285,27 @@ public static class ServerHost
 
         // ---- Git & Worktrees ----
 
-        app.MapGet("/api/conversations/{id}/git/diff", async (string id, AppDatabase db, GitWorktreeService git) =>
+        app.MapGet("/api/conversations/{id}/git/diff", async (string id, AppDatabase db, GitWorktreeService git,
+            string? scope, int? offset, string? file, bool? listOnly) =>
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
             var cwd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
-            var diff = await git.GetDiffSummaryAsync(cwd, !string.IsNullOrWhiteSpace(conv.BranchName));
-            return Results.Ok(diff);
+            var managed = !string.IsNullOrWhiteSpace(conv.BranchName);
+            var baseline = scope switch
+            {
+                "turn" => db.GetCheckpoints(id).Where(cp => cp.WorkingDirectory == cwd).MaxBy(cp => cp.MessageId)?.GitRef,
+                "branch" when await git.GetRepoRootAsync(cwd) != null => await git.BranchBaseAsync(cwd),
+                _ => null
+            };
+            if (baseline == null && scope is "turn" or "branch")
+                return Results.Ok(new GitDiffResponse(false, cwd, "", "", "", scope == "turn" ? "本轮没有可用的检查点" : "当前分支没有可比较的基线"));
+            var version = file == null ? null : await git.FileVersionAsync(cwd, file);
+            if (version != null && baseline != null) version = $"{baseline}:{version}";
+            var diff = await git.GetDiffSummaryAsync(cwd, managed && scope == null, Math.Max(0, offset ?? 0), file, baseline, listOnly == true);
+            return Results.Ok(diff with { Version = version, CanMergeToMain = managed,
+                RecoveryToken = scope == "local" && file == null && offset is null or 0 ? await git.LatestRecoveryTokenAsync(cwd) : null,
+                TargetBranch = managed ? await GitWorktreeService.CurrentBranchAsync(conv.WorkspacePath) : null });
         });
 
         app.MapPost("/api/conversations/{id}/git/revert-file", async (string id, RevertFileRequest req, AppDatabase db, GitWorktreeService git) =>
@@ -1222,8 +1313,18 @@ public static class ServerHost
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
             var cwd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
-            var (ok, err) = await git.RevertFileAsync(cwd, req.FilePath);
-            return ok ? Results.Ok(new { ok = true }) : Results.BadRequest(new { error = err });
+            if (string.IsNullOrWhiteSpace(req.Version)) return Results.BadRequest(new { error = "请先预览并确认当前版本。" });
+            var (ok, err, token) = await git.DiscardFileAsync(cwd, req.FilePath, req.Version);
+            return ok ? Results.Ok(new { ok = true, token }) : Results.BadRequest(new { error = err });
+        });
+
+        app.MapPost("/api/conversations/{id}/git/undo/{token}", async (string id, string token, AppDatabase db, GitWorktreeService git) =>
+        {
+            var conv = db.GetConversation(id);
+            if (conv is null) return Results.NotFound();
+            var cwd = string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorkspacePath : conv.WorktreePath;
+            await git.UndoDiscardAsync(cwd, token);
+            return Results.Ok(new { ok = true });
         });
 
         app.MapPost("/api/conversations/{id}/git/merge", async (string id, MergeWorktreeRequest req, AppDatabase db, GitWorktreeService git, GroupChatOrchestrator orch) =>
@@ -1237,6 +1338,8 @@ public static class ServerHost
             if (workRoot is null) return Results.BadRequest(new { error = "找不到工作树，请刷新后重试。" });
             var linked = db.GetConversations().Where(c => WorkspacePath.Contains(workRoot, c.WorktreePath) || WorkspacePath.Contains(workRoot, c.WorkspacePath)).ToList();
             if (linked.Any(c => orch.IsRunning(c.Id))) return Results.Conflict(new { error = "该工作树正在使用中。" });
+            if (req.TargetBranch != null && await GitWorktreeService.CurrentBranchAsync(conv.WorkspacePath) != req.TargetBranch)
+                return Results.Conflict(new { error = "目标分支已经改变，请刷新后确认。" });
             var (ok, msg) = await git.MergeWorktreeToMainAsync(conv.WorkspacePath, conv.BranchName, conv.WorktreePath,
                 req.RemoveAfter && linked.Count == 1, req.CommitMessage);
             if (ok && req.RemoveAfter && linked.Count > 1) msg += " 其他会话仍关联此工作树，已保留。";
@@ -1283,6 +1386,9 @@ public static class ServerHost
             var detail = await arena.GetArenaDetailAsync(arenaId);
             return detail is null ? Results.NotFound() : Results.Ok(detail);
         });
+
+        app.MapPost("/api/arena/{arenaId}/check", async (string arenaId, ArenaCheckRequest req, ArenaService arena, WorkspaceToolService tools, CancellationToken ct) =>
+            Results.Ok(await arena.CheckAsync(arenaId, req, tools, ct)));
 
         app.MapPost("/api/arena/{arenaId}/adopt", async (string arenaId, AdoptArenaRequest req, ArenaService arena) =>
         {
@@ -1367,6 +1473,24 @@ public static class ServerHost
 
         // ---- SSE Stream ----
 
+        app.MapGet("/api/inbox/events", async (HttpContext ctx, EventBus bus) =>
+        {
+            ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+            ctx.Response.Headers.CacheControl = "no-cache, no-transform";
+            using var sub = bus.Subscribe(EventBus.Inbox, out var reader);
+            var abort = ctx.RequestAborted;
+            try
+            {
+                do
+                {
+                    while (reader.TryRead(out _)) { }
+                    await ctx.Response.WriteAsync("data: changed\n\n", abort);
+                    await ctx.Response.Body.FlushAsync(abort);
+                } while (await reader.WaitToReadAsync(abort));
+            }
+            catch (OperationCanceledException) when (abort.IsCancellationRequested) { }
+        });
+
         app.MapGet("/api/conversations/{id}/events", async (string id, HttpContext ctx, EventBus bus, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
@@ -1416,7 +1540,7 @@ public static class ServerHost
     }
 
     private static async Task<IResult> CreateRoomAsync(AppDatabase db, GitWorktreeService git, string title,
-        string kind, string groupMode, int maxHops, string workspace, bool useWorktree, IReadOnlyList<CreateMemberInput> roles)
+        string kind, string groupMode, int maxHops, string workspace, bool useWorktree, IReadOnlyList<CreateMemberInput> roles, TeamPreset? team = null)
     {
         var now = DateTimeOffset.UtcNow.ToString("O");
         var conv = new Conversation
@@ -1459,7 +1583,7 @@ public static class ServerHost
         }
         try
         {
-            db.InsertConversationWithMembers(conv, members);
+            db.InsertConversationWithMembers(conv, members, team);
         }
         catch
         {

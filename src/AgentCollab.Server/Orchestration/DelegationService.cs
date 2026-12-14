@@ -112,10 +112,14 @@ public sealed partial class DelegationService
         CancellationToken parentCt = default,
         string? modelOverride = null,
         (string Path, string Branch)? preparedWorktree = null,
-        string? arenaWorkspace = null)
+        string? arenaWorkspace = null,
+        List<string>? dependencies = null)
     {
         var parentConv = _db.GetConversation(parentConversationId)
             ?? throw new InvalidOperationException("Parent conversation not found.");
+        var prerequisites = dependencies?.Distinct().ToList() ?? [];
+        if (prerequisites.Any(id => _db.GetTask(id)?.ConversationId != parentConversationId))
+            throw new InvalidOperationException("前置任务不属于此会话。");
 
         var allAgents = _db.GetAgents();
         var targetAgent = allAgents.FirstOrDefault(a =>
@@ -156,6 +160,7 @@ public sealed partial class DelegationService
             UpdatedAt = now
         };
         _db.InsertConversation(childConv);
+        _db.CopyRoomPermission(parentConv.Id, childConvId);
 
         var childMember = _db.UpsertMember(new ConversationMember
         {
@@ -180,21 +185,73 @@ public sealed partial class DelegationService
             UseWorktree = useWorktree && branchName != "",
             WorkingDirectory = workDir,
             BranchName = branchName,
-            Status = TaskStatuses.Running,
+            Dependencies = prerequisites,
+            Status = prerequisites.Count > 0 ? TaskStatuses.Queued : TaskStatuses.Running,
             ChildConversationId = childConvId,
             CreatedAt = now
         };
         _db.InsertTask(task);
         _bus.Publish(parentConversationId, "task_updated", task);
+        if (task.Status == TaskStatuses.Queued)
+        {
+            StartAvailable(parentConversationId);
+            return _db.GetTask(task.Id)!;
+        }
+        Launch(task, childConv, childMember, targetAgent.WithModelOverride(modelOverride), parentCt);
+        return task;
+    }
 
+    private void Launch(DelegationTask task, Conversation childConv, ConversationMember childMember, AgentConfig effectiveAgent, CancellationToken parentCt)
+    {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(parentCt);
         _activeTasks[task.Id] = cts;
         _childTasks[childConv.Id] = task.Id;
         _bus.Publish(childConv.Id, "room_status", new { running = true });
-        var effectiveAgent = targetAgent.WithModelOverride(modelOverride);
-
         _ = Task.Run(() => ExecuteDelegatedTaskAsync(task, childConv, childMember, effectiveAgent, cts), CancellationToken.None);
-        return task;
+    }
+
+    private void StartAvailable(string room)
+    {
+        foreach (var task in _db.GetTasks(room).Where(t => t.Status == TaskStatuses.Queued))
+        {
+            if (task.Dependencies.Any(id => _db.GetTask(id)?.Status != TaskStatuses.Completed)) continue;
+            try { StartExisting(task); }
+            catch (InvalidOperationException ex)
+            {
+                if (_db.GetTask(task.Id)?.Status != TaskStatuses.Queued) continue;
+                _db.UpdateTask(task.Id, TaskStatuses.Failed, ex.Message);
+                PublishTaskUpdate(task.Id);
+            }
+        }
+    }
+
+    private void StartExisting(DelegationTask task)
+    {
+        var child = _db.GetConversation(task.ChildConversationId) ?? throw new InvalidOperationException("子会话已删除。");
+        var member = _db.GetMembers(child.Id).FirstOrDefault(m => m.AgentId == task.TargetAgentId)
+            ?? throw new InvalidOperationException("原负责人已移除。");
+        var agent = _db.GetAgent(task.TargetAgentId) ?? throw new InvalidOperationException("智能体不可用。");
+        WorkspacePath.Require(task.WorkingDirectory);
+        if (_activeTasks.ContainsKey(task.Id) || !_db.TransitionTask(task.Id, task.Status, false))
+            throw new InvalidOperationException("该步骤的状态已变化。");
+        PublishTaskUpdate(task.Id);
+        Launch(_db.GetTask(task.Id)!, child, member, agent.WithModelOverride(member.ModelOverride), CancellationToken.None);
+    }
+
+    public void ChangeStep(string id, bool accept)
+    {
+        var task = _db.GetTask(id) ?? throw new InvalidOperationException("步骤不存在。");
+        if (task.ParentAgentId == "arena") throw new InvalidOperationException("请在 Arena 中处理该方案。");
+        if (accept && task.Status == TaskStatuses.Completed && _db.TransitionTask(id, task.Status, true))
+        {
+            PublishTaskUpdate(id);
+            return;
+        }
+        if (accept || task.Status is not (TaskStatuses.Failed or TaskStatuses.Cancelled))
+            throw new InvalidOperationException("该操作不适用于当前状态。");
+        if (task.Dependencies.Any(dep => _db.GetTask(dep)?.Status != TaskStatuses.Completed))
+            throw new InvalidOperationException("请先完成前置步骤。");
+        StartExisting(task);
     }
 
     public bool IsChildRunning(string id) => _childTasks.ContainsKey(id);
@@ -206,6 +263,24 @@ public sealed partial class DelegationService
         try { cts.Cancel(); }
         catch (ObjectDisposedException) { return false; }
         return true;
+    }
+
+    private string BuildTaskPrompt(DelegationTask task)
+    {
+        if (task.Dependencies.Count == 0) return task.Prompt;
+        var prompt = new StringBuilder(task.Prompt);
+        prompt.AppendLine().AppendLine().AppendLine("前置步骤结果（供参考）");
+        foreach (var id in task.Dependencies)
+        {
+            var previous = _db.GetTask(id);
+            if (previous?.ConversationId != task.ConversationId || previous.Status != TaskStatuses.Completed)
+                throw new InvalidOperationException("前置步骤已发生变化，请刷新看板。");
+            prompt.AppendLine($"- {previous.Title} · {previous.TargetAgentId}");
+            if (!string.IsNullOrEmpty(previous.BranchName)) prompt.AppendLine($"分支 {previous.BranchName} · {previous.WorkingDirectory}");
+            var summary = previous.ResultSummary;
+            prompt.AppendLine(summary.Length > 2000 ? summary[..2000] + "…" : summary);
+        }
+        return prompt.ToString();
     }
 
     private async Task ExecuteDelegatedTaskAsync(
@@ -226,15 +301,19 @@ public sealed partial class DelegationService
         int outputTokens = 0;
         double costUsd = 0;
         var sw = new Stopwatch();
+        long? firstTokenMs = null;
+        bool costKnown = false;
+        bool estimated = true;
         try
         {
+            var prompt = BuildTaskPrompt(task);
             var userMsg = _db.InsertMessage(new ChatMessage
             {
                 ConversationId = childConv.Id,
                 SenderType = "user",
                 SenderName = "委派任务",
                 SenderColor = "#3B82F6",
-                Content = task.Prompt,
+                Content = prompt,
                 Status = MessageStatuses.Completed,
                 CreatedAt = DateTimeOffset.UtcNow.ToString("O")
             });
@@ -256,6 +335,7 @@ public sealed partial class DelegationService
                 SenderName = agent.Name,
                 SenderColor = agent.Color,
                 Status = MessageStatuses.Streaming,
+                ModelUsed = string.IsNullOrWhiteSpace(agent.DefaultModel) ? agent.CliDefaultModel ?? "" : agent.DefaultModel,
                 ParentMessageId = userMsg.Id,
                 CreatedAt = DateTimeOffset.UtcNow.ToString("O")
             });
@@ -264,13 +344,13 @@ public sealed partial class DelegationService
             string? sessionId = null;
             string? errText = null;
             sw.Start();
-            var appSettings = _db.GetAppSettings();
+            var appSettings = _db.GetEffectiveSettings(childConv.Id);
             var policy = appSettings.PermissionPolicy;
 
             var req = new AgentRunRequest(
                 ConversationId: childConv.Id,
                 Agent: agent,
-                Prompt: task.Prompt,
+                Prompt: prompt,
                 WorkingDirectory: task.WorkingDirectory,
                 ProviderSessionId: null,
                 CancellationToken: cts.Token,
@@ -288,6 +368,7 @@ public sealed partial class DelegationService
                         _db.UpdateMemberRuntime(childMember.Id, providerSessionId: sessionId);
                         break;
                     case AgentEventKind.TextDelta when !string.IsNullOrEmpty(evt.Text):
+                        firstTokenMs ??= sw.ElapsedMilliseconds;
                         var textDelta = redaction.RedactDelta(evt.Text, textCarry);
                         if (textDelta.Length > 0)
                         {
@@ -324,11 +405,15 @@ public sealed partial class DelegationService
                         }
                         break;
                     case AgentEventKind.TurnCompleted:
+                        costKnown = evt.CostUsd.HasValue;
+                        estimated = !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
                         if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
                         if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
                         if (evt.OutputTokens.HasValue) outputTokens = evt.OutputTokens.Value;
                         break;
                     case AgentEventKind.Error:
+                        costKnown = evt.CostUsd.HasValue;
+                        estimated = !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
                         errText = evt.Text ?? "执行失败";
                         if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
                         if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
@@ -348,12 +433,13 @@ public sealed partial class DelegationService
             if (errText is not null && string.IsNullOrWhiteSpace(finalContent))
                 finalContent = $"[错误] {errText}";
 
-            if (inputTokens == 0) inputTokens = Math.Max(1, task.Prompt.Length / 3);
-            if (outputTokens == 0 && finalContent.Length > 0) outputTokens = Math.Max(1, finalContent.Length / 3);
+            if (estimated && inputTokens == 0) inputTokens = Math.Max(1, prompt.Length / 3);
+            if (estimated && outputTokens == 0 && content.Length > 0) outputTokens = Math.Max(1, content.Length / 3);
 
             _db.UpdateMessage(agentMsg.Id, finalContent, thinking.ToString(), toolsJson, msgStatus, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd);
             _db.UpdateMemberRuntime(childMember.Id, lastSeenMessageId: agentMsg.Id);
             var completedMsg = _db.GetMessage(agentMsg.Id)!;
+            _db.RecordUsage(completedMsg, agent, firstTokenMs, estimated, costKnown, errText);
             _bus.Publish(childConv.Id, "message_completed", completedMsg);
 
             var taskStatus = cts.IsCancellationRequested ? TaskStatuses.Cancelled
@@ -406,6 +492,7 @@ public sealed partial class DelegationService
             _childTasks.TryRemove(childConv.Id, out _);
             _bus.Publish(childConv.Id, "room_status", new { running = false });
             cts.Dispose();
+            if (_db.GetTask(task.Id)?.Status == TaskStatuses.Completed) StartAvailable(task.ConversationId);
         }
     }
 

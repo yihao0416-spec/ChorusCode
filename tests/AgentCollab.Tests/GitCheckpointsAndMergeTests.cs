@@ -28,6 +28,84 @@ public class GitCheckpointsAndMergeTests
         temp.Delete(true);
     }
 
+    [Theory]
+    [InlineData("new")]
+    [InlineData("unstaged")]
+    [InlineData("staged")]
+    [InlineData("mixed")]
+    public async Task FileRecoveryRestoresExactIndexAndBytesAndProtectsNewEdits(string kind)
+    {
+        var temp = Directory.CreateTempSubdirectory("chorus-recovery-");
+        try
+        {
+            var git = new GitWorktreeService(temp.FullName);
+            var repo = temp.CreateSubdirectory("repo").FullName;
+            const string name = "测试 [1].txt";
+            var file = Path.Combine(repo, name);
+            await RunGit(repo, "init");
+            await RunGit(repo, "config", "user.email", "test@chorus.local");
+            await RunGit(repo, "config", "user.name", "Test");
+            if (kind != "new")
+            {
+                await File.WriteAllTextAsync(file, "original");
+                await RunGit(repo, "add", ".");
+            }
+            await RunGit(repo, "commit", "--allow-empty", "-m", "init");
+            await File.WriteAllTextAsync(file, "staged");
+            if (kind is "staged" or "mixed") await RunGit(repo, "add", ".");
+            if (kind == "mixed") await File.WriteAllTextAsync(file, "unstaged");
+            Assert.Equal(kind, Assert.Single((await git.GetDiffSummaryAsync(repo)).Files!).Staging);
+            var version = await git.FileVersionAsync(repo, name);
+            var first = await git.DiscardFileAsync(repo, name, version);
+            Assert.True(first.Ok, first.Error);
+            Assert.Equal(kind != "new", File.Exists(file));
+            git = new GitWorktreeService(temp.FullName);
+            Assert.Equal(first.Token, await git.LatestRecoveryTokenAsync(repo));
+            Assert.Null(await git.LatestRecoveryTokenAsync(temp.FullName));
+            await git.UndoDiscardAsync(repo, first.Token);
+            Assert.Null(await git.LatestRecoveryTokenAsync(repo));
+            Assert.Equal(version, await git.FileVersionAsync(repo, name));
+            var second = await git.DiscardFileAsync(repo, name, version);
+            Assert.True(second.Ok, second.Error);
+            await File.WriteAllTextAsync(file, "new work");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => git.UndoDiscardAsync(repo, second.Token));
+            Assert.Equal("new work", await File.ReadAllTextAsync(file));
+        }
+        finally { DeleteTestRepository(temp); }
+    }
+
+    [Fact]
+    public async Task TurnDiffUsesActualCheckpointForPreviouslyUntrackedFiles()
+    {
+        var temp = Directory.CreateTempSubdirectory("chorus-turn-diff-");
+        try
+        {
+            var git = new GitWorktreeService(temp.FullName);
+            var repo = temp.CreateSubdirectory("repo").FullName;
+            await RunGit(repo, "init");
+            await RunGit(repo, "config", "user.email", "test@chorus.local");
+            await RunGit(repo, "config", "user.name", "Test");
+            await RunGit(repo, "commit", "--allow-empty", "-m", "init");
+            var project = Directory.CreateDirectory(Path.Combine(repo, "project")).FullName;
+            var path = Path.Combine(project, "before.txt");
+            await File.WriteAllTextAsync(path, "unchanged\nbefore\n");
+            var checkpoint = await git.CreateCheckpointSnapshotAsync(project, "before");
+            Assert.True(checkpoint.Ok, checkpoint.Summary);
+            Assert.Empty((await git.GetDiffSummaryAsync(project, checkpoint: checkpoint.GitRef)).Files!);
+            await File.WriteAllTextAsync(path, "unchanged\nafter\n");
+            await File.WriteAllTextAsync(Path.Combine(project, "new.txt"), "added\n");
+            var diff = await git.GetDiffSummaryAsync(project, checkpoint: checkpoint.GitRef);
+            Assert.Equal(2, diff.Total);
+            var modified = Assert.Single(diff.Files!, f => f.Path == "before.txt");
+            Assert.Contains("-before", modified.Diff);
+            Assert.Contains("+after", modified.Diff);
+            Assert.DoesNotContain("+unchanged", modified.Diff);
+            Assert.Contains(diff.Files!, f => f.Path == "new.txt" && f.Diff.Contains("+added"));
+            Assert.All((await git.GetDiffSummaryAsync(project)).Files!, f => Assert.Equal("??", f.Status));
+        }
+        finally { DeleteTestRepository(temp); }
+    }
+
     [Fact]
     public async Task SubprojectRestorePreservesTheSiblingIndexAndWorkingTree()
     {

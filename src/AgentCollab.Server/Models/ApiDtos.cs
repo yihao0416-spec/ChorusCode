@@ -23,7 +23,8 @@ public sealed record CreateConversationRequest(
     int? MaxAutoHops,
     string WorkspacePath,
     bool UseWorktree = false,
-    List<CreateMemberInput>? Members = null
+    List<CreateMemberInput>? Members = null,
+    string? TeamId = null
 );
 
 public sealed record CreateMemberInput(
@@ -68,7 +69,8 @@ public sealed record SendMessageRequest(
     string Content,
     List<string>? FilePaths = null,
     List<AttachmentRef>? Attachments = null,
-    string? Mode = null // null|"auto" | "queue" | "interject"
+    string? Mode = null, // null|"auto" | "queue" | "interject"
+    string? RecipientMemberId = null
 );
 
 public sealed record QueuedMessageDto(
@@ -77,8 +79,13 @@ public sealed record QueuedMessageDto(
     string Content,
     List<string> FilePaths,
     List<AttachmentRef> Attachments,
-    string CreatedAt
+    string CreatedAt,
+    bool Recovered = false,
+    string? RecipientMemberId = null
 );
+
+public sealed record RunProgress(long TriggerId, long ParentId, int Hop, string Reason,
+    List<string> Replied, List<List<string>> Stages, bool Sequential = false);
 
 public sealed record UploadImageRequest(
     string DataUrl,
@@ -94,14 +101,18 @@ public sealed record HandoffRequest(
     string TargetAgentId,
     string? Title,
     string? Instructions,
-    bool UseWorktree = false
+    bool UseWorktree = false,
+    string? Summary = null,
+    List<string>? AttachmentIds = null,
+    string? Model = null
 );
 
 public sealed record DelegateTaskRequest(
     string TargetAgentId,
     string Title,
     string Prompt,
-    bool UseWorktree = false
+    bool UseWorktree = false,
+    List<string>? Dependencies = null
 );
 
 public sealed record RestoreCheckpointRequest(
@@ -133,16 +144,22 @@ public sealed record StartArenaRequest(
 public sealed record AdoptArenaRequest(
     string Side, // "A" | "B"
     bool MergeToMain = true,
-    bool CleanupWorktrees = true
+    bool CleanupWorktrees = true,
+    string? TargetBranch = null
 );
+
+public sealed record ArenaCheckRequest(List<string> Commands);
+public sealed record ArenaCheckResult(string Command, int ExitCode, long DurationMs, string Output);
 
 public sealed record MergeWorktreeRequest(
     bool RemoveAfter = false,
-    string? CommitMessage = null
+    string? CommitMessage = null,
+    string? TargetBranch = null
 );
 
 public sealed record RevertFileRequest(
-    string FilePath
+    string FilePath,
+    string? Version = null
 );
 
 public sealed record CreatePrRequest(
@@ -239,7 +256,10 @@ public sealed record ConversationDetailDto(
     List<ApprovalRequestDto>? PendingApprovals = null,
     bool HasOlder = false,
     bool Running = false,
-    List<QueuedMessageDto>? QueuedMessages = null
+    List<QueuedMessageDto>? QueuedMessages = null,
+    HashSet<long>? Pins = null,
+    RunProgress? Progress = null,
+    string? RoomPermission = null
 );
 
 public sealed record MessagePage(List<ChatMessage> Messages, List<CheckpointRecord> Checkpoints, bool HasOlder, bool HasNewer);
@@ -250,7 +270,8 @@ public sealed record GitFileDiff(
     int Additions,
     int Deletions,
     string Diff,
-    bool CanRevert = true
+    bool CanRevert = true,
+    string? Staging = null
 );
 
 public sealed record GitDiffResponse(
@@ -261,7 +282,11 @@ public sealed record GitDiffResponse(
     string DiffText,
     string? Error = null,
     List<GitFileDiff>? Files = null,
-    bool CanMergeToMain = false
+    bool CanMergeToMain = false,
+    int Total = 0,
+    string? Version = null,
+    string? TargetBranch = null,
+    string? RecoveryToken = null
 );
 
 public sealed record WorktreeInfo(
@@ -304,7 +329,10 @@ public sealed record ArenaDetailDto(
     GitDiffResponse? DiffA,
     GitDiffResponse? DiffB,
     string? ReplyA,
-    string? ReplyB
+    string? ReplyB,
+    string TargetBranch = "",
+    ChatMessage? UsageA = null,
+    ChatMessage? UsageB = null
 );
 
 public sealed record ProjectRuleFileInfo(

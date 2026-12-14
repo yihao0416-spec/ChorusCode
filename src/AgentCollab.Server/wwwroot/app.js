@@ -8,6 +8,9 @@ import {
   createDispatchHubController,
   buildArchivedSummaryCardHtml
 } from './visuals.js';
+import { initWorkspace, agentCapabilities } from './workspace.js';
+import { initReview } from './review.js';
+import { initInbox } from './inbox.js';
 
 let dispatchHub = null;
 
@@ -751,10 +754,11 @@ async function init() {
   bindModalFocus();
   $('btnRetryStartup').onclick = () => loadStartup(false);
   await loadStartup(true);
+  inbox.start();
 }
 
 async function loadStartup(firstVisit) {
-  const results = await Promise.allSettled([loadSystemInfo(), loadSettings(), loadAgents(), loadPresets(), loadConversations()]);
+  const results = await Promise.allSettled([loadSystemInfo(), loadSettings(), loadAgents(), loadPresets(), loadConversations(), workspace.load()]);
   $('startupFailure').hidden = results.every(r => r.status === 'fulfilled');
   if (!state.settings.defaultWorkspace) {
     state.settings.defaultWorkspace =
@@ -771,7 +775,7 @@ async function loadStartup(firstVisit) {
   if (restoredComposerKey) {
     const key = restoredComposerKey;
     restoredComposerKey = null;
-    if (key === 'home') { renderHeroState(); return; }
+    if (key === 'home' || key.startsWith('home:')) { renderHeroState(); return; }
     if (state.conversations.some(c => c.conversation.id === key)) {
       await selectConversation(key, false);
       return;
@@ -1769,10 +1773,12 @@ function openEffortPopover(anchorBtn) {
 }
 
 function updatePermissionPills() {
-  const isSafe = state.settings.permissionPolicy === 'safe';
+  const scope = workspace.scope();
+  const isSafe = scope.policy === 'safe';
   document.querySelectorAll('[data-toggle-perm]').forEach((btn) => {
     btn.classList.toggle('safe', isSafe);
-    btn.textContent = isSafe ? '🛡️ 安全审批' : '⚡ 完全访问';
+    btn.title = '项目默认模型、权限和本机草稿';
+    btn.textContent = `${scope.name} · ${isSafe ? '安全审批' : '完全访问'}`;
   });
 }
 
@@ -1839,7 +1845,7 @@ function syncHeroDirectSelectors() {
   const selA = $('heroDirectAgent');
   if (!selA) return;
   const usable = state.agents.filter((a) => a.installed && a.enabled);
-  const prev = selA.value;
+  const prev = workspace.homeAgent() || selA.value;
   const ordered = [...usable].sort((a, b) => {
     const rank = (x) => (x.authStatus === 'logged_in' || x.authStatus === 'custom_api' ? 0 : 1);
     return rank(a) - rank(b);
@@ -1857,7 +1863,9 @@ function syncHeroDirectModelSelect() {
   const selM = $('heroDirectModel');
   if (!selA || !selM) return;
   const agent = state.agents.find((a) => a.id === selA.value) || null;
-  const { html } = buildAgentModelOptionsHtml(agent, agent?.defaultModel || '', false, '默认模型');
+  const preferred = workspace.project();
+  const selected = preferred?.agentId === selA.value ? preferred.model : agent?.defaultModel;
+  const { html } = buildAgentModelOptionsHtml(agent, selected || '', false, '默认模型');
   selM.innerHTML = html;
   state.heroDirectEffort = getRememberedModelEffort(agent, selM.value || agent?.defaultModel || agent?.cliDefaultModel || '');
   syncCustomSelect(selM);
@@ -1939,7 +1947,7 @@ function renderConversationLists() {
           circle: true,
           active: isConvRunning
         });
-    const runningBadge = isConvRunning ? `<span class="conv-running-tag">● 对话中</span>` : '';
+    const runningBadge = isConvRunning ? `<span class="conv-running-tag">● 对话中</span>` : inbox.badge(c.id);
     const subText = isGroup
       ? `${MODE_LABELS[c.groupMode] || c.groupMode} · ${members.length}人`
       : (lead?.effectiveName || lead?.agentName || '单聊');
@@ -1949,7 +1957,7 @@ function renderConversationLists() {
         `<div class="conv-item-title-row"><div class="conv-item-title">${escapeHtml(c.title)}</div>${runningBadge}</div>` +
         `<div class="conv-item-sub">${isGroup ? '<span class="conv-kind-badge">[群]</span>' : ''}<span>${escapeHtml(subText)}</span></div>` +
       `</div>` +
-      `<button class="conv-del" data-del-conv="${escapeHtml(c.id)}" title="删除会话" type="button">✕</button>` +
+      inbox.actions(c.id) + `<button class="conv-del" data-del-conv="${escapeHtml(c.id)}" title="删除会话" type="button">✕</button>` +
     `</div>`;
   };
 
@@ -1971,7 +1979,8 @@ function renderConversationLists() {
     const wsName = basename(ws) || ws;
     const wsMatched = !q || wsName.toLowerCase().includes(q) || key.includes(q);
     const allChildren = (state.conversations || []).filter((x) => (x.conversation?.workspacePath || '').trim().toLowerCase() === key);
-    const shownChildren = wsMatched ? allChildren : allChildren.filter(convMatches);
+    const shownChildren = inbox.filter(wsMatched ? allChildren : allChildren.filter(convMatches));
+    if (!shownChildren.length && $('inboxFilter').value !== 'all') return null;
     if (q && !wsMatched && shownChildren.length === 0) return null;
 
     const isCollapsed = !q && collapsedWorkspaces.has(key);
@@ -2087,7 +2096,8 @@ function restoreComposerSession() {
   } catch {} finally { restoringComposerSession = false; }
 }
 
-function composerInput() { return $(composerKey === 'home' ? 'heroInput' : 'composerInput'); }
+function composerInput() { return $(composerKey === 'home' || composerKey.startsWith('home:') ? 'heroInput' : 'composerInput'); }
+function homeComposerKey() { return `home:${workspace.projectKey(state.heroWorkspace || state.settings.defaultWorkspace)}`; }
 function composerDraft() {
   if (!drafts.has(composerKey)) drafts.set(composerKey, { text: '', files: state.pendingFiles, attachments: state.pendingAttachments });
   return drafts.get(composerKey);
@@ -2108,6 +2118,7 @@ function switchComposer(key) {
   renderAttachmentStrips();
 }
 function leaveSelection(key) {
+  inbox.remember();
   pageVersion++;
   selectionVersion++;
   loadingConversation = false;
@@ -2123,6 +2134,7 @@ async function selectConversation(id, recordHistory = true, createdDetail = null
   try { detail = createdDetail || await api(`/api/conversations/${id}`); }
   finally { if (version === selectionVersion) loadingConversation = false; }
   if (version !== selectionVersion) return;
+  inbox.remember();
   state.eventSource?.close();
   closeWorkspacePopover();
   closeRosterModelPopover();
@@ -2134,6 +2146,8 @@ async function selectConversation(id, recordHistory = true, createdDetail = null
   $('gitMergeBar').hidden = true;
   state.detail = detail;
   state.isRunning = detail.running;
+  inbox.view(id);
+  workspace.restore(id);
   if (recordHistory) pushHistory(id);
   renderConversationLists();
   renderActiveConversation();
@@ -2181,7 +2195,7 @@ async function refreshActiveConversation() {
 }
 
 function clearActiveConversation() {
-  leaveSelection('home');
+  leaveSelection(homeComposerKey());
   closeWorkspacePopover();
   closeRosterModelPopover();
   if (state.eventSource) {
@@ -2264,6 +2278,7 @@ function updateContextControls(uiMode) {
   const isDraft = uiMode === 'draft-group' || uiMode === 'draft-direct';
   const isDirect = uiMode === 'direct' || uiMode === 'draft-direct';
   const enteringGroup = isGroup && drawerGroupKey !== composerKey;
+  updatePermissionPills();
   drawerGroupKey = isGroup ? composerKey : null;
 
   $('headerConvControls').hidden = isHome;
@@ -2302,8 +2317,12 @@ function updateContextControls(uiMode) {
     } else if (workbench.activeTabId) {
       activateWorkbenchTab(workbench.activeTabId, { ensureOpen: !shell.classList.contains('drawer-collapsed') });
     }
-  } else if (enteringGroup && !state.userCollapsedDrawerInGroup) {
-    openWorkbenchTool('members', { allowToggle: false });
+  } else if (enteringGroup) {
+    shell.classList.add('drawer-collapsed');
+    $('groupBannerRoster').hidden = true;
+    $('groupBannerMeta').setAttribute('aria-expanded', 'false');
+    syncDrawerButtons(null);
+    renderWorkbenchTabs();
   } else {
     renderWorkbenchTabs();
   }
@@ -2313,6 +2332,15 @@ function renderHeroState() {
   if (state.draftRoom) {
     renderDraftRoom();
     return;
+  }
+  if (!state.activeId) {
+    const key = homeComposerKey();
+    if (composerKey === 'home' && drafts.has('home') && !drafts.has(key)) {
+      drafts.set(key, drafts.get('home'));
+      drafts.delete('home');
+      composerKey = key;
+    }
+    switchComposer(key);
   }
   dispatchHub?.hide();
 
@@ -2361,9 +2389,14 @@ function renderHeroState() {
       `<button class="team-select-pill" data-open-teams-from-hero="1" type="button">+ 管理团队</button>`;
   }
 
+  const relayAgents = readyAgents.filter(a => a.driver === 'OpenAiCompatible');
+  const relayCount = relayAgents.length;
+  const pendingCount = readyAgents.filter(a => a.authStatus === 'logged_out').length;
+  $('heroReadyStatus').title = heroWs;
   $('heroReadyStatus').textContent = state.discoveryPending?.length ? '正在探测 ' + state.discoveryPending.join('、') : readyAgents.length > 0
-    ? `${basename(heroWs)} · ${readyAgents.length} 个本机智能体就绪（直接提问开启单聊，或点击下方团队进群聊）`
-    : '未检测到可用智能体，请点击左下角进入设置探测 CLI';
+    ? `${basename(heroWs)} · 本地 CLI ${readyAgents.length - relayCount} · 中转站 ${relayCount}` + (pendingCount ? ` · 待配置 ${pendingCount}` : '') + workspace.relaySummary(relayAgents)
+    : '暂无可用智能体，请在设置中添加';
+  workspace.restore('home');
 
   renderAttachmentStrips();
   renderQueuedMessages();
@@ -2381,9 +2414,11 @@ function openDirectDraftRoom(preferredAgentId = null, preferredWorkspace = null)
     const rank = (x) => (x.authStatus === 'logged_in' || x.authStatus === 'custom_api' ? 0 : 1);
     return rank(a) - rank(b);
   });
-  const pickId = preferredAgentId || $('heroDirectAgent')?.value || ordered[0].id;
+  const ws = String(preferredWorkspace || '').trim() || state.heroWorkspace || state.settings.defaultWorkspace;
+  const prefs = workspace.project(ws);
+  const pickId = preferredAgentId || prefs?.agentId || $('heroDirectAgent')?.value || ordered[0].id;
   const ag = usable.find((a) => a.id === pickId) || ordered[0];
-  const heroModel = (!preferredAgentId && $('heroDirectAgent')?.value === ag.id)
+  const heroModel = (!preferredAgentId && prefs?.agentId === ag.id) ? prefs.model : (!preferredAgentId && $('heroDirectAgent')?.value === ag.id)
     ? ($('heroDirectModel')?.value || '')
     : (ag.defaultModel || '');
 
@@ -2397,7 +2432,6 @@ function openDirectDraftRoom(preferredAgentId = null, preferredWorkspace = null)
   state.detail = null;
   state.isRunning = false;
 
-  const ws = String(preferredWorkspace || '').trim() || state.heroWorkspace || state.settings.defaultWorkspace;
   if (ws) collapsedWorkspaces.delete(ws.toLowerCase());
   leaveSelection(crypto.randomUUID());
   state.draftRoom = {
@@ -2773,7 +2807,7 @@ function renderGroupRoomChrome({ title, groupMode, maxAutoHops, workspacePath, u
   }
   $('groupModeSelect').value = groupMode || 'mention';
   syncCustomSelect($('groupModeSelect'));
-  $('groupBannerMeta').textContent = `${describeHopLimit(maxAutoHops)} · ${members.length} 位角色`;
+  $('groupBannerMeta').textContent = `${describeHopLimit(maxAutoHops)} · ${members.length} 位角色 ▾`;
   $('groupDraftBadge').hidden = !isDraft;
   $('groupBannerRoster').innerHTML = members.map((m, idx) => {
     const effHandle = m.effectiveHandle || m.memberHandle || m.agentHandle;
@@ -2820,37 +2854,29 @@ function buildGroupWelcomeCardHtml(title, description, groupMode, maxAutoHops, w
         `<span style="font-size:11px;color:#a5b4fc;font-family:var(--font-mono);">@${escapeHtml(effHandle)}${m.isModerator ? ' ★' : ''}</span>` +
       `</div>` +
       `<div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${escapeHtml(m.agentName)} · ${escapeHtml(shortModelLabel(effModel))}</div>` +
-      (m.rolePrompt ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;">${escapeHtml(m.rolePrompt)}</div>` : '') +
     `</button>`;
   }).join('');
-
-  const pickerScope = isDraft ? 'draft' : 'active';
-  const controlsBar =
-    `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;">` +
-      `<button class="ws-pill-btn" data-open-ws-picker="${pickerScope}" type="button" title="点击选择或切换当前群聊的工作区目录">` +
-        `📁 ${escapeHtml(basename(workspacePath))} <span class="pill-caret">▾</span>` +
-      `</button>` +
-      (isDraft
-        ? `<button class="wt-pill-btn ${useWorktree ? 'active' : ''}" data-toggle-draft-wt="1" type="button" title="点击切换是否在独立 Worktree 分支开启群聊">${useWorktree ? '🌿 Worktree 隔离' : '💻 本地目录'}</button>`
-        : '') +
-    `</div>`;
 
   return `<div class="group-welcome-card">` +
     `<div class="group-welcome-head">` +
       `<div>` +
         `<div class="group-welcome-title">👥 ${escapeHtml(title)}${isDraft ? ' <span class="group-draft-badge">未建房草稿</span>' : ''}</div>` +
         `<div class="group-welcome-sub">${escapeHtml(description || `${MODE_LABELS[groupMode] || groupMode} · ${describeHopLimit(maxAutoHops)}`)}</div>` +
-        controlsBar +
       `</div>` +
     `</div>` +
     `<div class="group-welcome-roles">${rolesHtml}</div>` +
-    `<div style="font-size:11.5px;color:var(--text-muted);margin-top:10px;">在下方输入框发送第一条消息即可正式创建群聊房间（可点上方工作区目录自由切换，或在右侧面板调整角色与智能体）。</div>` +
   `</div>`;
 }
 
 function renderDraftRoom() {
   const draft = state.draftRoom;
   if (!draft) { renderHeroState(); return; }
+  const project = workspace.projectKey(draft.workspacePath);
+  if (draft.composerProject !== project) {
+    draft.composerProject = project;
+    draft.composerRoom = workspace.draftRoomKey();
+    switchComposer(`${draft.composerRoom}|${project}`);
+  }
   dispatchHub?.hide();
 
   const isGroup = draft.kind === 'group';
@@ -2919,6 +2945,7 @@ function renderDraftRoom() {
     ? '在群聊中发言… @ 点名角色或引用文件，/ 输入命令，Ctrl+V 粘贴截图，支持拖拽文件'
     : '输入消息开始单聊… @ 引用文件，/ 输入命令，Ctrl+V 粘贴截图，支持拖拽文件';
 
+  workspace.restore(draft.composerRoom);
   renderAttachmentStrips();
   updateWorkspaceBreadcrumb();
   updateRunningUi();
@@ -3312,6 +3339,9 @@ function renderMessageCard(m) {
   const canRetry = m.senderType === 'agent' && (m.status === 'error' || m.status === 'cancelled');
   const canEditResend = m.senderType === 'user';
   const actionsHtml = `<span class="msg-action-bar">` +
+    (canRetry ? `<button class="msg-mini-btn" data-retry-alternate="${m.id}" type="button">换模型</button>` : '') +
+    (m.senderType === 'agent' && m.status !== 'streaming' ? `<button class="msg-mini-btn" data-message-usage="${m.id}" type="button">用量</button>` : '') +
+    (m.status !== 'streaming' ? `<button class="msg-mini-btn" data-pin-context="${m.id}" type="button">${state.detail?.pins?.includes(m.id) ? '取消固定' : '固定'}</button>` : '') +
     (canRetry ? `<button class="msg-mini-btn" data-retry-msg="${m.id}" title="重试该轮智能体回复" type="button">↻ 重试</button>` : '') +
     (canEditResend ? `<button class="msg-mini-btn" data-edit-resend="${m.id}" title="填回输入框重新编辑发送" type="button">✎ 重发</button>` : '') +
     `<button class="msg-mini-btn" data-copy-msg="${m.id}" title="复制整条消息文本" type="button">复制</button>` +
@@ -3604,6 +3634,23 @@ function renderApprovalsBanner() {
 function connectSse(convId) {
   const es = new EventSource(`/api/conversations/${convId}/events`);
   state.eventSource = es;
+  const redraws = new Map();
+  let frame = 0;
+  function scheduleRedraw(msg, kind) {
+    const previous = redraws.get(msg.id);
+    redraws.set(msg.id, previous && previous !== kind ? 'full' : kind);
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (state.eventSource !== es || state.activeId !== convId) return;
+      for (const [id, patch] of redraws) {
+        const current = findMsg(id);
+        if (current?.status === 'streaming') updateMessageElement(current, patch);
+      }
+      redraws.clear();
+      dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
+    });
+  }
   function listen(type, handle) {
     es.addEventListener(type, e => {
       if (state.eventSource === es && state.activeId === convId) handle(e);
@@ -3682,8 +3729,7 @@ function connectSse(convId) {
     const msg = findMsg(messageId);
     if (!msg) return;
     msg.content += delta;
-    updateMessageElement(msg, 'text');
-    dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
+    scheduleRedraw(msg, 'text');
   });
 
   listen('thinking_delta', (e) => {
@@ -3691,8 +3737,7 @@ function connectSse(convId) {
     const msg = findMsg(messageId);
     if (!msg) return;
     msg.thinking += delta;
-    updateMessageElement(msg, 'thinking');
-    dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
+    scheduleRedraw(msg, 'thinking');
   });
 
   listen('agent_phase', (e) => {
@@ -3732,6 +3777,7 @@ function connectSse(convId) {
   listen('message_completed', (e) => {
     const msg = JSON.parse(e.data);
     liveMsgPhases.delete(msg.id);
+    redraws.delete(msg.id);
     upsertMessage(msg);
     updateRunningUi();
     dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
@@ -3777,6 +3823,10 @@ function connectSse(convId) {
     renderTasksPane();
   });
 
+  listen('run_progress', e => {
+    state.detail.progress = JSON.parse(e.data);
+    renderRemainingSteps();
+  });
   listen('queue_updated', (e) => {
     const data = JSON.parse(e.data);
     if (state.detail) {
@@ -3791,7 +3841,27 @@ function getQueuedMessages() {
   return Array.isArray(state.detail.queuedMessages) ? state.detail.queuedMessages : [];
 }
 
+function renderRemainingSteps() {
+  const el = $('remainingSteps');
+  const progress = state.detail?.progress;
+  const ids = progress?.stages?.flat() || [];
+  el.hidden = !state.activeId || state.isRunning || !ids.length || state.detail?.conversation.kind !== 'group';
+  if (el.hidden) return;
+  const names = ids.map(id => state.detail.members.find(m => m.id === id)?.effectiveName || '已移除成员');
+  const reason = {limit:'已达轮次上限', failed:'执行失败', cancelled:'已取消', interrupted:'上次运行中断'}[progress.reason] || '已暂停';
+  const label = `${reason} · ${progress.replied.length} 位已回复，${ids.length} 项待执行 · ${names.join('、')}`;
+  el.innerHTML = `<div class="queued-strip-head"><span>${escapeHtml(label)}</span><button class="btn btn-primary btn-xs" type="button">继续剩余步骤</button></div>`;
+  const room = state.activeId;
+  el.querySelector('button').onclick = async e => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try { await api(`/api/conversations/${room}/resume?triggerId=${progress.triggerId}`, { method:'POST' }); }
+    finally { button.disabled = false; }
+  };
+}
+
 function renderQueuedMessages() {
+  renderRemainingSteps();
   const strip = $('queuedMsgStrip');
   if (!strip) return;
   const items = getQueuedMessages();
@@ -3801,7 +3871,8 @@ function renderQueuedMessages() {
     return;
   }
   strip.hidden = false;
-  const primaryLabel = state.isRunning ? '⚡ 立即插话' : '▶ 立即发送';
+  const recovered = items.filter(item => item.recovered).length;
+  const primaryLabel = state.isRunning ? '⚡ 立即插话' : recovered ? '继续发送' : '▶ 立即发送';
   const primaryTip = state.isRunning
     ? '立即中止当前执行并发送此条插话'
     : '立即发送此条消息';
@@ -3811,7 +3882,7 @@ function renderQueuedMessages() {
 
   strip.innerHTML =
     `<div class="queued-strip-head">` +
-      `<span class="queued-strip-title">⏳ 待发送队列 (${items.length})</span>` +
+      `<span class="queued-strip-title">${recovered ? `恢复待发 ${recovered} 条` : `待发送队列 (${items.length})`}</span>` +
       `<span class="queued-strip-hint">${escapeHtml(hint)}</span>` +
     `</div>` +
     `<div class="queued-strip-list">` +
@@ -3837,6 +3908,8 @@ function findMsg(id) {
 }
 
 function updateRunningUi() {
+  $('groupActiveNames').textContent = state.isRunning ? (state.detail?.messages || [])
+    .filter(m => m.status === 'streaming').map(m => m.senderName).join(' · ') : '';
   $('btnStop').hidden = !state.isRunning;
   $('runningIndicator').hidden = !state.isRunning;
   const composerStop = $('btnComposerStop');
@@ -4329,6 +4402,7 @@ function renderMembersPaneFromList(members, isDraft = false) {
         `<div class="member-agent-wrap"><select class="select-full member-agent-select" data-draft-agent-idx="${idx}" title="切换此角色绑定的智能体 CLI">${agentOpts}</select></div>` +
         `<input class="input-compact member-role-input" data-draft-role-idx="${idx}" value="${escapeHtml(m.rolePrompt || '')}" placeholder="职责设定…" />` +
         (agent ? `<div class="member-model-wrap"><select class="select-full member-model-select" data-draft-model-idx="${idx}" title="调整此角色的模型">${modelOpts}</select></div>` : '') +
+        `<div class="rc-desc member-capabilities">${escapeHtml(agentCapabilities(agent))}</div>` +
         `<div class="member-card-actions">` +
           `<button class="btn btn-ghost btn-xs" data-draft-mod-idx="${idx}" type="button">${m.isModerator ? '已是主持人' : '设为主持人'}</button>` +
           `<button class="btn btn-danger btn-xs" data-draft-del-idx="${idx}" ${canRemoveMember ? '' : 'disabled'} title="${removeTitle}" type="button">移除</button>` +
@@ -4347,6 +4421,7 @@ function renderMembersPaneFromList(members, isDraft = false) {
       `<div class="member-agent-wrap"><select class="select-full member-agent-select" data-member-agent-id="${escapeHtml(m.id)}" title="更换底层智能体 CLI（自动继承上下文）">${agentOpts}</select></div>` +
       `<input class="input-compact member-role-input" data-role-member="${escapeHtml(m.id)}" value="${escapeHtml(m.rolePrompt)}" placeholder="职责设定（如：只负责审查并发安全）" />` +
       (agent ? `<div class="member-model-wrap"><select class="select-full member-model-select" data-member-model-id="${escapeHtml(m.id)}" title="仅为当前会话切换此角色使用的模型">${modelOpts}</select></div>` : '') +
+      `<div class="rc-desc member-capabilities">${escapeHtml(agentCapabilities(agent))}</div>` +
       `<div class="member-card-actions">` +
         `<div style="display:flex;gap:6px;">` +
           `<button class="btn btn-ghost btn-xs" data-set-mod="${escapeHtml(m.id)}" type="button">${m.isModerator ? '已是主持人' : '设为主持人'}</button>` +
@@ -4399,66 +4474,41 @@ function renderMembersPane() {
 function renderTasksPane() {
   const d = state.detail;
   if (!d) return;
+  const dependencies = $('taskDependencies');
+  const selected = new Set([...dependencies.querySelectorAll(':checked')].map(input => input.value));
+  const tasks = d.tasks.filter(t => t.parentAgentId !== 'arena');
+  $('taskPrerequisites').hidden = !tasks.length;
+  dependencies.innerHTML = tasks.map(t => `<label class="checkbox-row"><input type="checkbox" value="${escapeHtml(t.id)}" ${selected.has(t.id) ? 'checked' : ''}>${escapeHtml(t.title)}</label>`).join('');
   if (d.tasks.length === 0) {
     $('taskList').innerHTML = `<div style="font-size:12px;color:var(--text-muted)">暂无子任务记录。Agent 回复中输出 &lt;&lt;&lt;DELEGATE&gt;&gt;&gt; 或在此手动派发。</div>`;
     return;
   }
-  $('taskList').innerHTML = d.tasks.map((t) =>
+  const groups = ['待执行','进行中','需处理','待验收','已完成'];
+  const stage = t => ({queued:0, running:1, failed:2, cancelled:2, completed:t.accepted || t.parentAgentId === 'arena' ? 4 : 3})[t.status] ?? 2;
+  const card = t =>
     `<div class="task-card">` +
       `<div class="task-card-head">` +
         `<span>${escapeHtml(t.title)}</span>` +
         `<span class="branch-badge">${escapeHtml(t.status)}</span>` +
       `</div>` +
       `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">执行者: ${escapeHtml(t.targetAgentName)}${t.branchName ? ` · 分支 ${escapeHtml(t.branchName)}` : ''}</div>` +
+      (t.dependencies?.length ? `<div class="rc-desc">依赖 ${escapeHtml(t.dependencies.map(id => tasks.find(other => other.id === id)?.title || '已移除').join('、'))}</div>` : '') +
+      (t.resultSummary ? `<details><summary>执行结果</summary>${escapeHtml(t.resultSummary)}</details>` : '') +
+      (t.previousResult ? `<details><summary>上次结果</summary>${escapeHtml(t.previousResult)}</details>` : '') +
       `<div style="display:flex;gap:8px;margin-top:6px;">` +
         (t.childConversationId ? `<button class="btn btn-ghost btn-xs" data-jump-conv="${escapeHtml(t.childConversationId)}" type="button">查看子线程</button>` : '') +
         (t.status === 'running' ? `<button class="btn btn-danger btn-xs" data-cancel-task="${escapeHtml(t.id)}" type="button">取消</button>` : '') +
+        (t.parentAgentId !== 'arena' && [2,3].includes(stage(t)) ? `<button class="btn btn-primary btn-xs" data-step="${escapeHtml(t.id)}" data-accept="${stage(t) === 3}" type="button">${stage(t) === 3 ? '验收通过' : '重试此步'}</button>` : '') +
       `</div>` +
-    `</div>`
-  ).join('');
+    `</div>`;
+  $('taskList').innerHTML = groups.map((label,i) => {
+    const rows = d.tasks.filter(t => stage(t) === i);
+    return `<section><div class="section-header">${label} · ${rows.length}</div>${rows.map(card).join('')}</section>`;
+  }).join('');
 }
 
 async function loadGitDiff() {
-  if (!state.activeId) {
-    $('gitBranchBadge').textContent = '-';
-    $('gitFilesList').innerHTML = '';
-    $('gitMergeBar').hidden = true;
-    $('gitStatusBox').textContent = '请先创建或选择一个会话';
-    $('gitDiffBox').textContent = '';
-    return;
-  }
-  const id = state.activeId;
-  const data = await api(`/api/conversations/${id}/git/diff`);
-  if (state.activeId !== id) return;
-  $('gitBranchBadge').textContent = data.isGitRepo ? (data.branch || 'detached') : '非 Git 仓库';
-  $('gitMergeBar').hidden = !data.canMergeToMain;
-  $('gitStatusBox').textContent = data.isGitRepo ? (data.statusShort || '工作区干净') : (data.error || '');
-
-  const files = data.files || [];
-  $('gitFilesList').innerHTML = files.map((f) =>
-    `<div class="git-file-row">` +
-      `<span class="git-file-name" title="${escapeHtml(f.path)}">${escapeHtml(f.status || 'M')} · ${escapeHtml(f.path)}</span>` +
-      `<span class="git-stat-add">+${f.additions}</span>` +
-      `<span class="git-stat-del">-${f.deletions}</span>` +
-      (f.canRevert ? `<button class="msg-mini-btn" data-revert-file="${escapeHtml(f.path)}" type="button">撤销</button>` : '') +
-    `</div>`
-  ).join('');
-
-  const fullText = files.length > 0
-    ? files.map((f) => f.diff).filter(Boolean).join('\n\n')
-    : data.diffText;
-
-  if (!fullText) {
-    $('gitDiffBox').textContent = data.isGitRepo ? '暂无未提交改动' : '';
-    return;
-  }
-  $('gitDiffBox').innerHTML = fullText.split('\n').map((line) => {
-    const safe = escapeHtml(line);
-    if (line.startsWith('+') && !line.startsWith('+++')) return `<div class="diff-add">${safe}</div>`;
-    if (line.startsWith('-') && !line.startsWith('---')) return `<div class="diff-del">${safe}</div>`;
-    if (line.startsWith('@@')) return `<div class="diff-hunk">${safe}</div>`;
-    return `<div>${safe}</div>`;
-  }).join('');
+  return review.load();
 }
 
 // ---- Terminal Tab ----
@@ -4724,6 +4774,7 @@ async function applyPopupChoice(textarea, popup, mState, idx) {
   if (!state.pendingFiles.includes(choice.path)) {
     state.pendingFiles.push(choice.path);
     renderAttachmentStrips();
+    workspace.persist();
   }
   textarea.focus();
 }
@@ -4743,8 +4794,7 @@ async function handleSlashUiOrServer(cmd) {
   if (trimmed === '/summary') { openSummaryModal('summary'); return; }
   if (trimmed === '/handoff') {
     if (!state.activeId) { showToast('请先进入一个会话再执行上下文交接', 'error'); return false; }
-    $('handoffInstructions').value = '';
-    $('modalHandoff').hidden = false;
+    await workspace.handoff();
     return;
   }
 
@@ -4766,6 +4816,9 @@ async function handleSlashUiOrServer(cmd) {
 // ---- Image Upload / Paste ----
 
 async function uploadAttachments(files, destination = composerDraft()) {
+  const projectPath = workspace.path();
+  const key = composerKey;
+  const room = workspace.draftRoomKey();
   destination.uploads = (destination.uploads || 0) + files.length;
   if (composerDraft() === destination) renderAttachmentStrips();
   for (const file of files) {
@@ -4789,7 +4842,10 @@ async function uploadAttachments(files, destination = composerDraft()) {
       if (!error.reported) showToast(error.message || '附件上传失败', 'error');
     } finally {
       destination.uploads--;
-      if (composerDraft() === destination) renderAttachmentStrips();
+      if (composerDraft() === destination) {
+        renderAttachmentStrips();
+        workspace.persist();
+      } else if (drafts.get(key) === destination) workspace.saveDraft(projectPath, room, destination);
     }
   }
 }
@@ -5025,6 +5081,13 @@ async function refreshArenaDetail() {
   clearTimeout(state.arenaPollTimer);
   if (!id || id !== displayedArenaId) {
     displayedArenaId = null;
+    $('arenaActions').hidden = true;
+    $('arenaOutcome').hidden = true;
+    $('arenaChecksA').replaceChildren();
+    $('arenaChecksB').replaceChildren();
+    $('arenaCommands').value = '';
+    $('adoptionMode').value = 'choose';
+    syncCustomSelect($('adoptionMode'));
     $('arenaCompareGrid').hidden = true;
     $('btnAdoptA').hidden = $('btnAdoptB').hidden = true;
   }
@@ -5046,6 +5109,16 @@ async function refreshArenaDetail() {
   $('arenaDiffB').innerHTML = formatColoredDiff(d.diffB?.diffText || d.diffB?.statusShort);
 
   const canAdopt = r.status === 'ready';
+  $('arenaActions').hidden = false;
+  $('arenaTarget').textContent = `合并目标 · ${d.targetBranch || '未检出分支'}`;
+  $('arenaTarget').dataset.branch = d.targetBranch || '';
+  $('arenaCheck').disabled = !canAdopt;
+  for (const side of ['A','B']) {
+    const usage = d['usage' + side];
+    const diff = d['diff' + side];
+    $('arenaUsage' + side).textContent = `${diff?.total || 0} 个文件` + (usage ? ` · ${usage.inputTokens + usage.outputTokens} Tokens · ${usage.durationMs} ms` : '');
+    if (diff?.statusShort) $('arenaDiff' + side).innerHTML = formatColoredDiff(diff.statusShort + '\n' + diff.diffText);
+  }
   $('btnAdoptA').hidden = !(canAdopt && d.taskA?.status === 'completed');
   $('btnAdoptB').hidden = !(canAdopt && d.taskB?.status === 'completed');
 
@@ -5122,27 +5195,30 @@ function openSummaryModal(defaultFormat = 'summary') {
   $('modalSummary').hidden = false;
 }
 
-async function openStatsModal() {
-  const stats = await api('/api/stats');
+let statsRequest = 0;
+async function openStatsModal(messageId = null) {
+  const seq = ++statsRequest;
+  const group = $('statsGroup');
+  const single = Number.isSafeInteger(messageId);
+  const rows = await api('/api/usage?' + (single ? `messageId=${messageId}` : `group=${group.value}`));
+  if (seq !== statsRequest) return;
+  group.parentElement.hidden = single;
+  group.onchange = () => openStatsModal();
+  const sum = key => rows.reduce((total, row) => total + row[key], 0);
+  const price = (known, turns, cost) => known ? `$${cost.toFixed(4)}${known < turns ? '（部分）' : ''}` : '未知';
+  const box = (label, value) => `<div class="stat-box"><div class="stat-val">${value}</div><div class="stat-lbl">${label}</div></div>`;
   $('statsOverview').innerHTML =
-    `<div class="stat-box"><div class="stat-val">${stats.totalTurns}</div><div class="stat-lbl">累计发言轮次</div></div>` +
-    `<div class="stat-box"><div class="stat-val">${(stats.totalDurationMs / 1000).toFixed(1)}s</div><div class="stat-lbl">总执行耗时</div></div>` +
-    `<div class="stat-box"><div class="stat-val">${(stats.totalInputTokens + stats.totalOutputTokens).toLocaleString()}</div><div class="stat-lbl">总 Tokens (估算/实测)</div></div>` +
-    `<div class="stat-box"><div class="stat-val">$${stats.totalCostUsd.toFixed(4)}</div><div class="stat-lbl">已记录 API 费用</div></div>`;
-
-  const maxTurns = Math.max(1, ...stats.byAgent.map((x) => x.turns));
-  $('statsAgentList').innerHTML = stats.byAgent.length
-    ? stats.byAgent.map((a) => {
-        const pct = Math.round((a.turns / maxTurns) * 100);
-        return `<div class="stat-agent-row">` +
-          `<div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;">` +
-            `<span><span class="mini-dot" style="background:${escapeHtml(a.agentColor)};margin-right:7px;"></span><strong>${escapeHtml(a.agentName)}</strong></span>` +
-            `<span style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary)">${a.turns} 轮 · ${(a.totalDurationMs / 1000).toFixed(1)}s · ${(a.totalInputTokens + a.totalOutputTokens).toLocaleString()} tok</span>` +
-          `</div>` +
-          `<div class="stat-bar-track"><div class="stat-bar-fill" style="width:${pct}%;background:${escapeHtml(a.agentColor)}"></div></div>` +
-        `</div>`;
-      }).join('')
-    : `<div style="font-size:12.5px;color:var(--text-muted);padding:12px 0;">暂无智能体执行记录。</div>`;
+    box('发言轮次', sum('turns')) + box('总执行耗时', (sum('duration') / 1000).toFixed(1) + 's') +
+    box('Tokens', (sum('input') + sum('output')).toLocaleString()) + box('API 费用', price(sum('known'), sum('turns'), sum('cost')));
+  $('statsAgentList').innerHTML = rows.map(row => {
+    const first = row.firstMs == null ? '未知' : `${Math.round(row.firstMs)} ms`;
+    const kind = !row.estimated ? '实测' : row.estimated === row.turns ? '估算' : `${row.estimated} 轮估算`;
+    const name = single ? `${row.name} · ${row.model || '默认模型'} · ${row.status}` : row.name;
+    return `<div class="stat-agent-row" style="overflow-wrap:anywhere"><strong>${escapeHtml(name)}</strong>` +
+      `<div class="rc-desc">${row.turns} 轮 · 失败 ${row.failures} · 首字 ${first} · ${(row.duration/1000).toFixed(1)}s</div>` +
+      `<div class="rc-desc">输入 ${row.input} · 输出 ${row.output} Tokens（${kind}） · 费用 ${price(row.known, row.turns, row.cost)}</div>` +
+      (row.error ? `<div>${escapeHtml(row.error)}</div>` : '') + '</div>';
+  }).join('') || '暂无执行记录';
 
   $('modalStats').hidden = false;
 }
@@ -5282,7 +5358,7 @@ function relayManagerCardHtml(a) {
         ${a.hasCustomApiKey ? '<label class="checkbox-row"><input type="checkbox" data-mgr-clear-key />清除密钥</label>' : ''}
       </div>
     </div>
-    <div class="rc-desc relay-card-status${statusTone}" data-relay-card-status="${id}" role="status">${escapeHtml(statusBase)}</div>
+    <div class="rc-desc relay-card-status${statusTone}" data-relay-card-status="${id}" role="status">${escapeHtml(statusBase)} · ${escapeHtml(workspace.relayStatus(a.id))}</div>
     <div class="relay-grid" style="margin-bottom:8px;">
       <label class="relay-field">显示名称
         <input class="input-compact" type="text" data-mgr-name value="${escapeHtml(a.name)}" placeholder="中转站名称" />
@@ -6258,6 +6334,14 @@ async function pruneOrphanWorktrees() {
 let searchRequest = 0;
 function openSearchModal() {
   ++searchRequest;
+  const projects = $('searchProject');
+  const previous = projects.value;
+  projects.replaceChildren(new Option('所有项目', ''), ...getKnownWorkspaces().map(ws => new Option(basename(ws), ws)));
+  projects.value = previous;
+  if (projects.selectedIndex < 0) projects.selectedIndex = 0;
+  syncCustomSelect(projects);
+  projects.onchange = runGlobalSearch;
+  $('searchRole').oninput = runGlobalSearch;
   $('modalSearch').hidden = false;
   $('globalSearchInput').focus();
   $('globalSearchInput').select();
@@ -6275,7 +6359,8 @@ async function runGlobalSearch() {
   results.textContent = '正在搜索…';
   let hits;
   try {
-    hits = await api(`/api/search?q=${encodeURIComponent(q)}&limit=50`);
+    const params = new URLSearchParams({q, limit:50, project:$('searchProject').value, role:$('searchRole').value});
+    hits = await api(`/api/search?${params}`);
   } catch (error) {
     if (stillCurrent()) results.textContent = '搜索失败，请重试。';
     return;
@@ -7110,6 +7195,9 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
   const attachments = [...state.pendingAttachments];
 
   const sourceKey = composerKey;
+  const sourceProject = workspace.path();
+  const sourceRoom = workspace.draftRoomKey();
+  const recipientMemberId = review.recipientFor(effectiveText);
   const version = selectionVersion;
   let recipient = state.activeId;
   origin.sending = true;
@@ -7156,6 +7244,7 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
           body: JSON.stringify({
             title: cleanTitle,
             kind: draft.kind,
+            teamId: draft.teamId,
             groupMode: draft.groupMode || 'mention',
             maxAutoHops: draft.maxAutoHops ?? 3,
             workspacePath: draft.workspacePath || state.heroWorkspace || state.settings.defaultWorkspace,
@@ -7202,8 +7291,9 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
 
     const res = await api(`/api/conversations/${recipient}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content: effectiveText, filePaths, attachments, mode: sendMode })
+      body: JSON.stringify({ content: effectiveText, filePaths, attachments, mode: sendMode, recipientMemberId })
     });
+    if (sourceRoom !== recipient) await workspace.saveDraft(sourceProject, sourceRoom, null, true);
     if (res?.queued) {
       if (state.detail && state.activeId === recipient && Array.isArray(res.queue)) {
         state.detail.queuedMessages = res.queue;
@@ -7221,7 +7311,11 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
     origin.attachments.unshift(...attachments.filter(a => !origin.attachments.some(b => b.id === a.id)));
     if (visible) { composerInput().value = origin.text; renderAttachmentStrips(); }
     if (!error.reported) showToast(error.message, 'error');
-  } finally { origin.sending = false; }
+  } finally {
+    origin.sending = false;
+    if (composerDraft() === origin) origin.text = composerInput().value;
+    await workspace.saveDraft(sourceProject, recipient || sourceRoom, origin, true);
+  }
 }
 
 function initTooltips() {
@@ -7443,14 +7537,13 @@ function bindEvents() {
 
   // Permission mode quick toggle
   document.querySelectorAll('[data-toggle-perm]').forEach((btn) => {
-    btn.onclick = async () => {
-      const next = state.settings.permissionPolicy === 'safe' ? 'auto' : 'safe';
-      state.settings.permissionPolicy = next;
-      state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(state.settings) });
-      updatePermissionPills();
-      showToast(next === 'safe' ? '已切换至 🛡️ 安全审批模式' : '已切换至 ⚡ 完全访问模式');
-    };
+    btn.onclick = workspace.configure;
   });
+  $('groupBannerMeta').onclick = () => {
+    const roster = $('groupBannerRoster');
+    roster.hidden = !roster.hidden;
+    $('groupBannerMeta').setAttribute('aria-expanded', String(!roster.hidden));
+  };
 
   // Folder pickers
   const pickFolder = async (onPicked) => {
@@ -7859,9 +7952,9 @@ function bindEvents() {
 
   document.addEventListener('click', (e) => {
     const rmFile = e.target.closest('[data-remove-file]');
-    if (rmFile) { state.pendingFiles.splice(Number(rmFile.dataset.removeFile), 1); renderAttachmentStrips(); return; }
+    if (rmFile) { state.pendingFiles.splice(Number(rmFile.dataset.removeFile), 1); renderAttachmentStrips(); workspace.persist(); return; }
     const rmAtt = e.target.closest('[data-remove-att]');
-    if (rmAtt) { state.pendingAttachments.splice(Number(rmAtt.dataset.removeAtt), 1); renderAttachmentStrips(); return; }
+    if (rmAtt) { state.pendingAttachments.splice(Number(rmAtt.dataset.removeAtt), 1); renderAttachmentStrips(); workspace.persist(); return; }
     const lbTrigger = e.target.closest('[data-lightbox-url]');
     if (lbTrigger) {
       openLightbox(lbTrigger.dataset.lightboxUrl || lbTrigger.src, lbTrigger.dataset.lightboxName || lbTrigger.alt || '');
@@ -8330,6 +8423,8 @@ function bindEvents() {
       return;
     }
     const item = e.target.closest('[data-conv-id]');
+    const action = e.target.closest('[data-inbox-flag]');
+    if (action && item) return inbox.toggle(item.dataset.convId,action.dataset.inboxFlag);
     if (item && !e.target.closest('.rename-inline-input')) {
       await selectConversation(item.dataset.convId);
       return;
@@ -8503,7 +8598,8 @@ function bindEvents() {
   }
   if ($('queuedMsgStrip')) {
     $('queuedMsgStrip').onclick = async (e) => {
-      if (!state.activeId) return;
+      const room = state.activeId;
+      if (!room) return;
       const interjectBtn = e.target.closest('[data-queue-interject]');
       if (interjectBtn) {
         const qid = interjectBtn.dataset.queueInterject;
@@ -8522,20 +8618,21 @@ function bindEvents() {
       const editBtn = e.target.closest('[data-queue-edit]');
       if (editBtn) {
         const qid = editBtn.dataset.queueEdit;
+        const draft = composerDraft();
+        const projectPath = workspace.path();
         editBtn.disabled = true;
         try {
-          const res = await api(`/api/conversations/${state.activeId}/queue/${encodeURIComponent(qid)}`, { method: 'DELETE' });
-          if (state.detail && Array.isArray(res?.items)) {
+          const res = await api(`/api/conversations/${room}/queue/${encodeURIComponent(qid)}`, { method: 'DELETE' });
+          if (state.activeId === room && state.detail && Array.isArray(res?.items)) {
             state.detail.queuedMessages = res.items;
             renderQueuedMessages();
           }
           const removed = res?.removed;
           if (removed) {
-            const draft = composerDraft();
             const ta = $('composerInput');
-            const prev = ta.value;
+            const visible = composerDraft() === draft;
+            const prev = visible ? ta.value : draft.text;
             const nextText = prev ? `${removed.content}\n${prev}` : (removed.content || '');
-            ta.value = nextText;
             draft.text = nextText;
             if (Array.isArray(removed.filePaths)) {
               for (const fp of removed.filePaths) {
@@ -8547,10 +8644,14 @@ function bindEvents() {
                 if (att && !draft.attachments.some((x) => x.id === att.id)) draft.attachments.push(att);
               }
             }
-            renderAttachmentStrips();
-            autoGrow(ta);
+            if (visible) {
+              ta.value = nextText;
+              renderAttachmentStrips();
+              autoGrow(ta);
+              ta.focus();
+            }
+            workspace.saveDraft(projectPath, room, draft, true);
             persistComposerSession();
-            ta.focus();
             showToast('已撤回至输入框');
           }
         } catch (err) {
@@ -8567,7 +8668,7 @@ function bindEvents() {
         delBtn.disabled = true;
         try {
           const res = await api(`/api/conversations/${state.activeId}/queue/${encodeURIComponent(qid)}`, { method: 'DELETE' });
-          if (state.detail && Array.isArray(res?.items)) {
+          if (state.activeId === room && state.detail && Array.isArray(res?.items)) {
             state.detail.queuedMessages = res.items;
             renderQueuedMessages();
           }
@@ -8840,6 +8941,24 @@ function bindEvents() {
     if (welcomeRole) {
       $('composerInput').value += welcomeRole.dataset.welcomeMention;
       $('composerInput').focus();
+      return;
+    }
+    const usage = e.target.closest('[data-message-usage]');
+    if (usage) return openStatsModal(Number(usage.dataset.messageUsage));
+    const alternate = e.target.closest('[data-retry-alternate]');
+    if (alternate) return workspace.retry(findMsg(Number(alternate.dataset.retryAlternate)));
+    const pin = e.target.closest('[data-pin-context]');
+    if (pin && state.activeId) {
+      const id = state.activeId;
+      const msgId = Number(pin.dataset.pinContext);
+      const pins = new Set(state.detail.pins || []);
+      const pinned = !pins.has(msgId);
+      await api(`/api/conversations/${id}/pins/${msgId}?pinned=${pinned}`, {method:'PUT'});
+      if (state.activeId !== id) return;
+      if (pinned) pins.add(msgId);
+      else pins.delete(msgId);
+      state.detail.pins = [...pins];
+      pin.textContent = pinned ? '取消固定' : '固定';
       return;
     }
     const retryBtn = e.target.closest('[data-retry-msg]');
@@ -9233,50 +9352,43 @@ function bindEvents() {
 
   $('btnStartDelegate').onclick = async () => {
     if (!state.activeId) return;
-    const task = await api(`/api/conversations/${state.activeId}/delegate`, {
-      method: 'POST',
-      body: JSON.stringify({ targetAgentId: $('delegateAgentSelect').value, title: $('delegateTitle').value.trim(), prompt: $('delegatePrompt').value.trim(), useWorktree: $('delegateWorktree').checked })
-    });
-    $('delegateTitle').value = ''; $('delegatePrompt').value = '';
-    state.detail.tasks.unshift(task);
-    renderTasksPane(); await loadConversations();
+    const id = state.activeId;
+    $('btnStartDelegate').disabled = true;
+    try {
+      const dependencies = [...$('taskDependencies').querySelectorAll(':checked')].map(input => input.value);
+      await api(`/api/conversations/${id}/delegate`, {
+        method: 'POST', body: JSON.stringify({ targetAgentId: $('delegateAgentSelect').value, title: $('delegateTitle').value.trim(),
+          prompt: $('delegatePrompt').value.trim(), useWorktree: $('delegateWorktree').checked, dependencies })
+      });
+      if (state.activeId === id) {
+        $('delegateTitle').value = ''; $('delegatePrompt').value = '';
+        $('taskDependencies').replaceChildren();
+        await refreshActiveConversation();
+      }
+      await loadConversations();
+    } finally { $('btnStartDelegate').disabled = false; }
   };
   $('taskList').onclick = async (e) => {
     const jump = e.target.closest('[data-jump-conv]');
     const cancel = e.target.closest('[data-cancel-task]');
+    const step = e.target.closest('[data-step]');
+    if (step) return api(`/api/tasks/${step.dataset.step}/step?accept=${step.dataset.accept}`,{method:'POST'});
     if (jump) await selectConversation(jump.dataset.jumpConv);
     else if (cancel) await api(`/api/tasks/${cancel.dataset.cancelTask}/cancel`, { method: 'POST' });
   };
 
-  $('btnHandoff').onclick = () => { if (state.activeId) { $('handoffInstructions').value = ''; $('modalHandoff').hidden = false; } };
-  $('btnConfirmHandoff').onclick = async () => {
-    if (!state.activeId) return;
-    const created = await api(`/api/conversations/${state.activeId}/handoff`, {
-      method: 'POST',
-      body: JSON.stringify({ targetAgentId: $('handoffAgentSelect').value, instructions: $('handoffInstructions').value.trim(), useWorktree: $('handoffWorktree').checked })
-    });
-    $('modalHandoff').hidden = true;
-    await loadConversations();
-    await selectConversation(created.id);
-  };
+  $('btnHandoff').onclick = workspace.handoff;
 
   $('btnRefreshGit').onclick = loadGitDiff;
-  $('gitFilesList').onclick = async (e) => {
-    const rev = e.target.closest('[data-revert-file]');
-    if (!rev || !state.activeId) return;
-    await api(`/api/conversations/${state.activeId}/git/revert-file`, {
-      method: 'POST',
-      body: JSON.stringify({ filePath: rev.dataset.revertFile })
-    });
-    showToast(`已撤销 ${rev.dataset.revertFile}`);
-    await loadGitDiff();
-  };
   $('btnMergeWorktree').onclick = async () => {
     if (!state.activeId) return;
     const mergedId = state.activeId;
+    const targetBranch = review.targetBranch();
+    if (!targetBranch) return;
+    if (!await showConfirmDialog({ title: '合并并清理工作树', message: `将 ${state.detail.conversation.branchName} 合并到 ${targetBranch}，成功后清理工作树。`, confirmText: '确认合并' }) || mergedId !== state.activeId) return;
     const res = await api(`/api/conversations/${mergedId}/git/merge`, {
       method: 'POST',
-      body: JSON.stringify({ removeAfter: true })
+      body: JSON.stringify({ removeAfter: true, targetBranch })
     });
     showToast(res.message);
     if (mergedId !== state.activeId) return;
@@ -9346,14 +9458,51 @@ function bindEvents() {
     state.activeArenaId = e.target.value || null;
     await refreshArenaDetail();
   };
+  $('arenaCheck').onclick = async () => {
+    const id = displayedArenaId;
+    const commands = $('arenaCommands').value.split('\n').map(c => c.trim()).filter(Boolean);
+    if (!commands.length) return showToast('请输入检查命令','error');
+    $('arenaCheck').disabled = true;
+    $('btnAdoptA').disabled = $('btnAdoptB').disabled = true;
+    $('arenaHistorySelect').disabled = true;
+    syncCustomSelect($('arenaHistorySelect'));
+    $('arenaCheck').textContent = '验证中…';
+    try {
+      const result = await api(`/api/arena/${id}/check`,{method:'POST',body:JSON.stringify({commands})});
+      if (id !== displayedArenaId) return;
+      for (const side of ['A','B']) {
+        $('arenaChecks' + side).innerHTML = result[side.toLowerCase()].map(c =>
+          `<details ${c.exitCode ? 'open' : ''}><summary>${c.exitCode ? `失败（退出码 ${c.exitCode}）` : '通过'} · ${c.durationMs} ms · ${escapeHtml(c.command)}</summary>${c.output ? `<pre class="git-status">${escapeHtml(c.output)}</pre>` : ''}</details>`).join('');
+      }
+      await refreshArenaDetail();
+    } finally {
+      $('arenaCheck').textContent = '同时验证 A 和 B';
+      $('btnAdoptA').disabled = $('btnAdoptB').disabled = false;
+      $('arenaHistorySelect').disabled = false;
+      syncCustomSelect($('arenaHistorySelect'));
+      if (displayedArenaId === id) $('arenaCheck').disabled = false;
+    }
+  };
   const adoptSide = async (side) => {
     if (!displayedArenaId || displayedArenaId !== state.activeArenaId) return;
-    const res = await api(`/api/arena/${displayedArenaId}/adopt`, {
+    const id = displayedArenaId;
+    const mode = $('adoptionMode').value;
+    const targetBranch = $('arenaTarget').dataset.branch;
+    if (mode !== 'choose' && !targetBranch) return showToast('当前未检出目标分支','error');
+    const message = mode === 'choose' ? '仅记录方案，保留双方工作树。' : `将 ${side} 合并到 ${targetBranch}，${mode === 'cleanup' ? '尝试清理双方工作树' : '保留双方工作树'}。`;
+    if (!await showConfirmDialog({title:`采纳方案 ${side}`, message, confirmText:'采纳'}) || displayedArenaId !== id) return;
+    const res = await api(`/api/arena/${id}/adopt`, {
       method: 'POST',
-      body: JSON.stringify({ side, mergeToMain: true, cleanupWorktrees: true })
+      body: JSON.stringify({ side, mergeToMain: mode !== 'choose', cleanupWorktrees: mode === 'cleanup', targetBranch })
     });
-    showToast(res.message);
+    if (displayedArenaId !== id) return;
+    $('btnAdoptA').hidden = $('btnAdoptB').hidden = true;
+    $('arenaCheck').disabled = true;
     await refreshArenaDetail();
+    if (displayedArenaId === id) {
+      $('arenaOutcome').textContent = res.message;
+      $('arenaOutcome').hidden = false;
+    }
   };
   $('btnAdoptA').onclick = () => adoptSide('A');
   $('btnAdoptB').onclick = () => adoptSide('B');
@@ -9564,6 +9713,7 @@ function bindEvents() {
             agentId: id
           })
         });
+        workspace.updateRelay(id, res);
         if (statusEl) {
           statusEl.className = `rc-desc relay-card-status ${res?.ok ? 'is-ok' : 'is-err'}`;
           statusEl.textContent = res?.message || (res?.ok ? '连接成功' : '连接失败');
@@ -9914,6 +10064,7 @@ function bindEvents() {
   $('globalSearchResults').onclick = (e) => {
     const item = e.target.closest('[data-hit-conv]');
     if (!item) return;
+    inbox.beforeSearch();
     jumpToSearchHit(item.dataset.hitConv, Number(item.dataset.hitMsg));
   };
 
@@ -10073,6 +10224,12 @@ function bindEvents() {
   });
 }
 
+const inbox = initInbox({ state, $, api, escapeHtml, showToast, loadConversations, renderConversationLists,
+  selectConversation, jumpToSearchHit, openWorkbenchTool, basename });
+const review = initReview({ state, $, api, escapeHtml, showToast, showConfirmDialog });
+const workspace = initWorkspace({ state, $, api, escapeHtml, showToast, showConfirmDialog, syncCustomSelect,
+  buildAgentModelOptionsHtml, loadConversations, selectConversation, renderHeroState, renderAttachmentStrips,
+  normalizeSessionDraft, composerInput, composerDraft, updatePermissionPills });
 window.addEventListener('beforeunload', persistComposerSession);
 restoreComposerSession();
 init();

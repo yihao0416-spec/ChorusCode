@@ -427,11 +427,11 @@ public class OrchestrationRegressionTests
         });
     }
 
-    private static GroupChatOrchestrator CreateOrchestrator(AppDatabase db, GitWorktreeService git, string data)
+    private static GroupChatOrchestrator CreateOrchestrator(AppDatabase db, GitWorktreeService git, string data, IAgentDriver? driver = null)
     {
         var bus = new EventBus();
         var approvals = new ApprovalService(bus);
-        var driver = new CallbackDriver(request => WaitForCancellation(request, NewSignal()));
+        driver ??= new CallbackDriver(request => WaitForCancellation(request, NewSignal()));
         var delegation = new DelegationService(db, bus, git, [driver]);
         return new GroupChatOrchestrator(db, bus, delegation, git,
             new WorkspaceToolService(data), approvals, new AcpAgentDriver(approvals), [driver]);
@@ -608,6 +608,217 @@ public class OrchestrationRegressionTests
             var replies = db.GetMessages(room.Id).Where(m => m.SenderType == "agent").ToList();
             Assert.Equal(Enumerable.Range(0, lastHop + 1), replies.Select(m => m.HopDepth));
             Assert.All(replies, reply => Assert.Equal(MessageStatuses.Completed, reply.Status));
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public void WorkspacePreferencesSurviveRestartAndRespectInheritanceAndOptOut()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-prefs-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var project = new ProjectPreferences(root, "agent", "first", PermissionPolicies.Safe, true);
+            db.SaveProjectPreference(project);
+            Assert.Equal(PermissionPolicies.Safe, db.GetEffectiveSettings(room.Id).PermissionPolicy);
+            db.SaveRoomPermission(room.Id, PermissionPolicies.Auto);
+            db.SaveDraft(new SavedDraft(root, room.Id, "draft-content"));
+            var reopened = new AppDatabase(root);
+            Assert.Equal(PermissionPolicies.Auto, reopened.GetEffectiveSettings(room.Id).PermissionPolicy);
+            Assert.Contains("draft-content", System.Text.Json.JsonSerializer.Serialize(reopened.GetWorkspacePreferences()));
+            reopened.SaveRoomPermission(room.Id, "");
+            Assert.Equal(PermissionPolicies.Safe, reopened.GetEffectiveSettings(room.Id).PermissionPolicy);
+            reopened.SaveProjectPreference(project with { KeepDrafts = false });
+            reopened.SaveDraft(new SavedDraft(root, room.Id, "stale-write"));
+            var prefs = System.Text.Json.JsonSerializer.Serialize(reopened.GetWorkspacePreferences());
+            Assert.DoesNotContain("draft-content", prefs);
+            Assert.DoesNotContain("stale-write", prefs);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task PinsSurviveHistoryLimitCompactAndForkButRespectClear()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-pins-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            var decision = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "original-decision" });
+            db.SetPin(room.Id, decision.Id, true);
+            for (var i = 0; i < 40; i++) db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = $"later-{i}" });
+            Assert.Equal(decision.Id, db.GetFreshContext(room.Id, 32)[0].Id);
+            var fork = await orch.ForkConversationAsync(room.Id, new ForkConversationRequest(decision.Id));
+            var copy = Assert.Single(db.GetPins(fork.Id));
+            Assert.Equal("original-decision", db.GetMessage(copy)?.Content);
+            var compact = await orch.ExecuteSlashCommandAsync(room.Id, "/compact");
+            Assert.Contains("original-decision", compact.SystemMessage!.Content);
+            await orch.ExecuteSlashCommandAsync(room.Id, "/clear");
+            Assert.DoesNotContain(db.GetFreshContext(room.Id, 32), m => m.Content.Contains("original-decision"));
+            var cleared = await orch.ExecuteSlashCommandAsync(room.Id, "/compact");
+            Assert.DoesNotContain("original-decision", cleared.SystemMessage!.Content);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task HandoffCarriesOnlySelectedContextAndRejectsUnavailableFilesBeforeCreatingRoom()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-handoff-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            db.SaveRoomPermission(room.Id, PermissionPolicies.Safe);
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            var file = new AttachmentRef("file-id", "notes.txt", "notes.txt", "", "file");
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "excluded-message",
+                AttachmentsJson = System.Text.Json.JsonSerializer.Serialize(new[] { file }) });
+            var request = new HandoffRequest("agent", null, null, Summary: "edited summary", AttachmentIds: [file.Id], Model: "backup");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.CreateHandoffAsync(room.Id, request));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.CreateHandoffAsync(room.Id, request with { AttachmentIds = ["other"] }));
+            Assert.Single(db.GetConversations());
+            await File.WriteAllTextAsync(Path.Combine(root, file.LocalPath), "file-content");
+            var handoff = await orch.CreateHandoffAsync(room.Id, request);
+            var messages = db.GetMessages(handoff.Id);
+            Assert.Contains("edited summary", messages[0].Content);
+            Assert.DoesNotContain(messages, m => m.Content.Contains("excluded-message"));
+            Assert.Contains(file.Id, messages[1].AttachmentsJson);
+            Assert.Equal("backup", Assert.Single(db.GetMembers(handoff.Id)).ModelOverride);
+            Assert.Equal(PermissionPolicies.Safe, db.GetEffectiveSettings(handoff.Id).PermissionPolicy);
+            Assert.False(orch.IsRunning(handoff.Id));
+            var reopened = new AppDatabase(root);
+            var prompts = new List<string>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                prompts.Add(request.Prompt);
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "received");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var afterRestart = CreateOrchestrator(reopened, new GitWorktreeService(root), root, new CallbackDriver(Reply));
+            var first = await afterRestart.HandleUserMessageAsync(handoff.Id, "continue");
+            await WaitUntilAsync(() => !afterRestart.IsRunning(handoff.Id));
+            Assert.Contains("file-content", Assert.Single(prompts));
+            Assert.Contains(file.Id, first.AttachmentsJson);
+            var second = await afterRestart.HandleUserMessageAsync(handoff.Id, "follow up");
+            await WaitUntilAsync(() => !afterRestart.IsRunning(handoff.Id));
+            Assert.DoesNotContain(file.Id, second.AttachmentsJson);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task AlternateRetryKeepsTheRoleAndOriginalProviderSession()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-retry-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            db.SaveRoomPermission(room.Id, PermissionPolicies.Safe);
+            db.UpdateMemberRuntime("member", providerSessionId: "original-session", modelOverride: "original-model");
+            var trigger = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "retry-input" });
+            var failed = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", SenderAgentId = "agent",
+                SenderName = "Agent", Status = MessageStatuses.Error, ParentMessageId = trigger.Id });
+            db.SaveRunProgress(room.Id, new RunProgress(trigger.Id, trigger.Id, 0, "failed", [], [["member"]]));
+            db.RecordUsage(failed, db.GetAgent("agent")!, null, true, false, "original failure");
+            AgentRunRequest? captured = null;
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                captured = request;
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.SessionStarted, SessionId: "temporary-session");
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "success");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.RetryAgentMessageAsync(room.Id, failed.Id, "missing", "backup"));
+            Assert.NotNull(db.GetMessage(failed.Id));
+            await orch.RetryAgentMessageAsync(room.Id, failed.Id, "agent", "backup");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.NotNull(captured);
+            Assert.Null(captured.ProviderSessionId);
+            Assert.Equal(PermissionPolicies.Safe, captured.PermissionPolicy);
+            Assert.Equal("backup", captured.Agent.DefaultModel);
+            Assert.Contains(trigger.Content, captured.Prompt);
+            var member = Assert.Single(db.GetMembers(room.Id));
+            Assert.Equal("original-model", member.ModelOverride);
+            Assert.Equal("original-session", member.ProviderSessionId);
+            Assert.Equal("success", db.GetMessages(room.Id)[^1].Content);
+            Assert.Equal(MessageStatuses.Error, db.GetMessage(failed.Id)!.Status);
+            Assert.Single(db.UsageBreakdown("agent", failed.Id));
+            Assert.Equal("completed", db.GetRunProgress(room.Id)!.Reason);
+            Assert.Empty(db.GetRunProgress(room.Id)!.Stages);
+            Assert.Throws<InvalidOperationException>(() => orch.ResumeRun(room.Id, trigger.Id));
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public void UsageGroupsTeamSessionsRegardlessOfRoomTitleAndPreservesLegacyRooms()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-team-usage-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            var team = new TeamPreset("delivery", "交付团队", "", GroupModes.Moderator, false, []);
+            foreach (var id in new[] { room.Id, "frontend", "backend" })
+            {
+                if (id != room.Id)
+                    db.InsertConversationWithMembers(new Conversation { Id = id, Title = id, Kind = ConversationKinds.Group, WorkspacePath = root }, [], team);
+                db.InsertMessage(new ChatMessage { ConversationId = id, SenderType = "agent", SenderAgentId = "agent", Content = "done" });
+            }
+            var rows = System.Text.Json.JsonSerializer.SerializeToElement(new AppDatabase(root).UsageBreakdown("team", null));
+            Assert.Equal(2, rows.GetArrayLength());
+            Assert.Equal("交付团队", rows[0].GetProperty("name").GetString());
+            Assert.Equal(2, rows[0].GetProperty("turns").GetInt32());
+            Assert.Equal(room.Title, rows[1].GetProperty("name").GetString());
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task RecoveredReviewGoesOnlyToTheSelectedRoleInModeratorMode()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-directed-review-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            db.UpdateConversation(room);
+            db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent", IsModerator = true });
+            db.UpsertMember(new ConversationMember { Id = "peer", ConversationId = room.Id, AgentId = "agent", MemberHandle = "peer", SortOrder = 1 });
+            db.AddPendingMessage(new QueuedMessageDto("queued", room.Id, "@peer 3 条审查意见", [], [], "2026-12-13", RecipientMemberId: "peer"));
+            db = new AppDatabase(root);
+            var calls = new List<string>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                calls.Add(request.MemberId!);
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "fixed");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.SubmitUserMessageAsync(room.Id, "wrong", recipientMemberId: "removed"));
+            Assert.Empty(db.GetMessages(room.Id));
+            await orch.PromoteQueuedMessageAsync(room.Id, "queued");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Equal("peer", Assert.Single(calls));
+            Assert.Empty(orch.GetQueuedMessages(room.Id));
+            Assert.Empty(db.GetRunProgress(room.Id)!.Stages);
         }
         finally { TryDelete(root); }
     }

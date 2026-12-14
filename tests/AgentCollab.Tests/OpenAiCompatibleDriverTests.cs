@@ -8,6 +8,34 @@ namespace AgentCollab.Tests;
 
 public class OpenAiCompatibleDriverTests
 {
+    [Theory]
+    [InlineData("text/html", "<html>maintenance</html>")]
+    [InlineData("application/json", "{invalid")]
+    [InlineData("application/json", "{\"choices\":[]}")]
+    [InlineData("text/event-stream", "data: [DONE]\n\n")]
+    [InlineData("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")]
+    [InlineData("text/event-stream", "data: {\"error\":{\"message\":\"upstream failed\"}}\n\ndata: [DONE]\n\n")]
+    public async Task InvalidRelayResponseCannotFinishSuccessfully(string type, string value)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(timeout.Token);
+            await using var stream = client.GetStream();
+            await ReadHttpBodyAsync(stream);
+            await WriteHttpResponseAsync(stream, "200 OK", type, value);
+        }, timeout.Token);
+        var agent = CreateTestAgent(((IPEndPoint)listener.LocalEndpoint).Port, "relay-model");
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token))
+            .ToListAsync();
+        await server;
+        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Contains("relay-model", Assert.Single(events, e => e.Kind == AgentEventKind.Error).Text);
+    }
+
     [Fact]
     public async Task Driver_UsesBearerModelAndStreamsOpenAiCompatibleSse()
     {

@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
+from module_fixture import install_module
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,9 +23,7 @@ def install_fixture(page: Page) -> None:
 
     page.route("**/*", serve_fixture)
     page.goto("http://chorus.fixture/", wait_until="domcontentloaded", timeout=15000)
-    source = (ROOT / "src/AgentCollab.Server/wwwroot/app.js").read_text(encoding="utf-8")
-    source = re.sub(r"\r?\ninit\(\);\s*$", "\n", source, count=1)
-    page.add_script_tag(content=source)
+    install_module(page)
     page.evaluate(
         """() => {
           if (!crypto.randomUUID) {

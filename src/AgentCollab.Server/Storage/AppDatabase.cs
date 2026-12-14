@@ -7,7 +7,7 @@ namespace AgentCollab.Server.Storage;
 /// <summary>
 /// Thread-safe SQLite persistence store for agents, conversations, group members, messages, and delegated tasks.
 /// </summary>
-public sealed class AppDatabase
+public sealed partial class AppDatabase
 {
     private readonly string _connectionString;
     private readonly AgentSecrets _secrets;
@@ -28,6 +28,9 @@ public sealed class AppDatabase
 
         _secrets = new AgentSecrets(dataDirectory);
         InitializeSchema();
+        InitializeWorkspacePreferences();
+        InitializeRuns();
+        InitializeUsage();
     }
 
     private SqliteConnection OpenConnection()
@@ -200,6 +203,9 @@ public sealed class AppDatabase
             EnsureColumnExists(conn, "agents", "auth_status", "TEXT NOT NULL DEFAULT 'unknown'");
             EnsureColumnExists(conn, "agents", "auth_summary", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "custom_base_url", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "delegation_tasks", "dependencies", "TEXT NOT NULL DEFAULT '[]'");
+            EnsureColumnExists(conn, "delegation_tasks", "accepted", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "delegation_tasks", "previous_result", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "custom_api_key", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "env_vars_json", "TEXT NOT NULL DEFAULT '{}'");
             EnsureColumnExists(conn, "agents", "cli_default_model", "TEXT NOT NULL DEFAULT ''");
@@ -586,13 +592,23 @@ public sealed class AppDatabase
         }
     }
 
-    public void InsertConversationWithMembers(Conversation conv, IReadOnlyList<ConversationMember> members)
+    public void InsertConversationWithMembers(Conversation conv, IReadOnlyList<ConversationMember> members, TeamPreset? team = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
             InsertConversationNoLock(conn, conv, tx);
+            if (team != null)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "INSERT INTO conversation_teams(room,team_id,name) VALUES($room,$team,$name)";
+                cmd.Parameters.AddWithValue("$room", conv.Id);
+                cmd.Parameters.AddWithValue("$team", team.Id);
+                cmd.Parameters.AddWithValue("$name", team.Name);
+                cmd.ExecuteNonQuery();
+            }
             foreach (var member in members)
                 UpsertMemberNoLock(conn, member, tx);
             SaveAppSettingsNoLock(conn,
@@ -1018,12 +1034,22 @@ public sealed class AppDatabase
         return reader.Read() ? ReadMessage(reader) : null;
     }
 
-    public ChatMessage InsertMessage(ChatMessage msg)
+    public ChatMessage InsertMessage(ChatMessage msg, string? queuedId = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
+            using var tx = queuedId is null ? null : conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            if (queuedId is not null)
+            {
+                cmd.CommandText = "DELETE FROM pending_messages WHERE room=$room AND id=$id AND sending=1";
+                cmd.Parameters.AddWithValue("$id", queuedId);
+                cmd.Parameters.AddWithValue("$room", msg.ConversationId);
+                if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("待发消息已处理。");
+                cmd.Parameters.Clear();
+            }
             cmd.CommandText = """
                 INSERT INTO messages (
                     conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
@@ -1055,6 +1081,7 @@ public sealed class AppDatabase
             cmd.Parameters.AddWithValue("$costUsd", msg.CostUsd);
             cmd.Parameters.AddWithValue("$modelUsed", msg.ModelUsed ?? string.Empty);
             var id = (long)(cmd.ExecuteScalar() ?? 0L);
+            tx?.Commit();
             msg.Id = id;
             return msg;
         }
@@ -1069,12 +1096,15 @@ public sealed class AppDatabase
         long durationMs = 0,
         int inputTokens = 0,
         int outputTokens = 0,
-        double costUsd = 0)
+        double costUsd = 0,
+        Func<RunProgress>? advanceRun = null)
     {
         lock (_writeLock)
         {
             using var conn = OpenConnection();
+            using var tx = advanceRun == null ? null : conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 UPDATE messages SET
                     content = $content,
@@ -1097,6 +1127,16 @@ public sealed class AppDatabase
             cmd.Parameters.AddWithValue("$outputTokens", outputTokens);
             cmd.Parameters.AddWithValue("$costUsd", costUsd);
             cmd.ExecuteNonQuery();
+            if (advanceRun != null)
+            {
+                // Serialize parallel completions with their progress snapshot. Both survive a restart together.
+                var progress = advanceRun();
+                cmd.CommandText = "UPDATE run_progress SET payload=$payload WHERE trigger_id=$trigger AND room=(SELECT conversation_id FROM messages WHERE id=$id)";
+                cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(progress));
+                cmd.Parameters.AddWithValue("$trigger", progress.TriggerId);
+                if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException("会话执行计划已变化。");
+                tx!.Commit();
+            }
         }
     }
 
@@ -1108,8 +1148,10 @@ public sealed class AppDatabase
             using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
-            cmd.CommandText = "DELETE FROM messages WHERE conversation_id = $convId AND id > $keepId;";
+            cmd.CommandText = "DELETE FROM run_progress WHERE room=$convId";
             cmd.Parameters.AddWithValue("$convId", conversationId);
+            cmd.ExecuteNonQuery();
+            cmd.CommandText = "DELETE FROM messages WHERE conversation_id = $convId AND id > $keepId;";
             cmd.Parameters.AddWithValue("$keepId", keepInclusiveMessageId);
             var deleted = cmd.ExecuteNonQuery();
 
@@ -1165,7 +1207,8 @@ public sealed class AppDatabase
             SELECT t.id, t.conversation_id, t.parent_agent_id, t.target_agent_id,
                    COALESCE(a.name, t.target_agent_id), COALESCE(a.color, '#60A5FA'),
                    t.title, t.prompt, t.use_worktree, t.working_directory, t.branch_name,
-                   t.status, t.result_summary, t.child_conversation_id, t.created_at, t.completed_at
+                   t.status, t.result_summary, t.child_conversation_id, t.created_at, t.completed_at,
+                   t.dependencies,t.accepted,t.previous_result
             FROM delegation_tasks t
             LEFT JOIN agents a ON a.id = t.target_agent_id
             WHERE t.conversation_id = $convId
@@ -1205,7 +1248,8 @@ public sealed class AppDatabase
             SELECT t.id, t.conversation_id, t.parent_agent_id, t.target_agent_id,
                    COALESCE(a.name, t.target_agent_id), COALESCE(a.color, '#60A5FA'),
                    t.title, t.prompt, t.use_worktree, t.working_directory, t.branch_name,
-                   t.status, t.result_summary, t.child_conversation_id, t.created_at, t.completed_at
+                   t.status, t.result_summary, t.child_conversation_id, t.created_at, t.completed_at,
+                   t.dependencies,t.accepted,t.previous_result
             FROM delegation_tasks t
             LEFT JOIN agents a ON a.id = t.target_agent_id
             WHERE t.id = $id;
@@ -1225,11 +1269,11 @@ public sealed class AppDatabase
                 INSERT INTO delegation_tasks (
                     id, conversation_id, parent_agent_id, target_agent_id, title, prompt,
                     use_worktree, working_directory, branch_name, status, result_summary,
-                    child_conversation_id, created_at, completed_at
+                    child_conversation_id, created_at, completed_at, dependencies
                 ) VALUES (
                     $id, $convId, $parentAgent, $targetAgent, $title, $prompt,
                     $useWt, $workdir, $branch, $status, $summary,
-                    $childConv, $createdAt, $completedAt
+                    $childConv, $createdAt, $completedAt, $dependencies
                 );
                 """;
             cmd.Parameters.AddWithValue("$id", task.Id);
@@ -1246,7 +1290,26 @@ public sealed class AppDatabase
             cmd.Parameters.AddWithValue("$childConv", task.ChildConversationId);
             cmd.Parameters.AddWithValue("$createdAt", task.CreatedAt);
             cmd.Parameters.AddWithValue("$completedAt", task.CompletedAt);
+            cmd.Parameters.AddWithValue("$dependencies", JsonSerializer.Serialize(task.Dependencies));
             cmd.ExecuteNonQuery();
+        }
+    }
+
+    public bool TransitionTask(string taskId, string from, bool accept)
+    {
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = accept
+                ? "UPDATE delegation_tasks SET accepted=1 WHERE id=$id AND status=$from AND accepted=0"
+                : """
+                  UPDATE delegation_tasks SET status='running',accepted=0,previous_result=result_summary,result_summary='',completed_at=''
+                  WHERE id=$id AND status=$from;
+                  """;
+            cmd.Parameters.AddWithValue("$id", taskId);
+            cmd.Parameters.AddWithValue("$from", from);
+            return cmd.ExecuteNonQuery() == 1;
         }
     }
 
@@ -1295,7 +1358,10 @@ public sealed class AppDatabase
         ResultSummary = r.GetString(12),
         ChildConversationId = r.GetString(13),
         CreatedAt = r.GetString(14),
-        CompletedAt = r.GetString(15)
+        CompletedAt = r.GetString(15),
+        Dependencies = JsonSerializer.Deserialize<List<string>>(r.GetString(16)) ?? [],
+        Accepted = r.GetBoolean(17),
+        PreviousResult = r.GetString(18)
     };
 
     // ---- App Settings ----
@@ -1846,7 +1912,7 @@ public sealed class AppDatabase
 
     // ---- Global Full-Text Search & Markdown Export ----
 
-    public List<GlobalSearchHit> SearchMessagesGlobal(string query, int limit = 50)
+    public List<GlobalSearchHit> SearchMessagesGlobal(string query, int limit = 50, string? project = null, string? role = null)
     {
         var q = (query ?? string.Empty).Trim();
         if (q.Length == 0) return [];
@@ -1858,13 +1924,17 @@ public sealed class AppDatabase
             SELECT m.id, m.conversation_id, c.title, m.sender_name, m.sender_type, m.content, m.thinking, m.created_at
             FROM messages m
             JOIN conversations c ON c.id = m.conversation_id
-            WHERE m.content LIKE $q ESCAPE '\'
+            WHERE (m.content LIKE $q ESCAPE '\'
                OR m.thinking LIKE $q ESCAPE '\'
-               OR c.title LIKE $q ESCAPE '\'
+               OR c.title LIKE $q ESCAPE '\')
+               AND ($project='' OR c.workspace_path=$project COLLATE NOCASE)
+               AND ($role='' OR instr(lower(m.sender_name),lower($role))>0)
             ORDER BY m.id DESC
             LIMIT $limit;
             """;
         cmd.Parameters.AddWithValue("$q", likePattern);
+        cmd.Parameters.AddWithValue("$project", project ?? "");
+        cmd.Parameters.AddWithValue("$role", role?.Trim() ?? "");
         cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 100));
 
         var hits = new List<GlobalSearchHit>();

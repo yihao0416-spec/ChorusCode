@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
+from module_fixture import install_module
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,9 +33,7 @@ def install_ui(page: Page) -> None:
           }
         }"""
     )
-    source = (ROOT / "src/AgentCollab.Server/wwwroot/app.js").read_text(encoding="utf-8")
-    source = re.sub(r"\r?\ninit\(\);\s*$", "\n", source, count=1)
-    page.add_script_tag(content=source)
+    install_module(page)
     page.evaluate(
         """() => {
           state.agents = [
@@ -486,13 +485,7 @@ def verify_escape_closes_most_recent_modal(page: Page) -> None:
 
 
 def install_modal_focus(page: Page) -> None:
-    source = (ROOT / "src/AgentCollab.Server/wwwroot/app.js").read_text(encoding="utf-8")
-    bind_modal_focus = re.search(
-        r"function bindModalFocus\(\) \{[\s\S]*?\n\}",
-        source,
-    )
-    assert bind_modal_focus
-    page.evaluate("() => {\n" + bind_modal_focus.group(0) + "\nbindModalFocus();\n}")
+    page.evaluate("bindModalFocus()")
 
 
 def main() -> None:

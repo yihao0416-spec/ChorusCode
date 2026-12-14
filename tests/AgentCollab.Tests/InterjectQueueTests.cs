@@ -8,6 +8,63 @@ namespace AgentCollab.Tests;
 public class InterjectQueueTests
 {
     [Fact]
+    public async Task RestartRestoresClaimedAndPendingMessagesWithoutAutomaticReplay()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-queue-restart-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var calls = 0;
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                Interlocked.Increment(ref calls);
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "ack");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var driver = new CallbackDriver(Reply);
+            var orch = CreateOrchestrator(root, db, driver);
+            await File.WriteAllTextAsync(Path.Combine(root, "notes.txt"), "notes");
+            var first = orch.EnqueueUserMessage(room.Id, "first", ["notes.txt"]);
+            var second = orch.EnqueueUserMessage(room.Id, "second");
+            Assert.NotNull(db.TakePendingMessage(room.Id, first.Id));
+            var reopened = new AppDatabase(root);
+            var resumed = CreateOrchestrator(root, reopened, driver);
+            var restored = resumed.GetQueuedMessages(room.Id);
+            Assert.Equal([first.Id, second.Id], restored.Select(m => m.Id));
+            Assert.All(restored, m => Assert.True(m.Recovered));
+            Assert.Equal(0, calls);
+            await resumed.PromoteQueuedMessageAsync(room.Id, first.Id);
+            await WaitUntilAsync(() => !resumed.IsRunning(room.Id));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => resumed.PromoteQueuedMessageAsync(room.Id, first.Id));
+            Assert.Equal(1, calls);
+            var last = new AppDatabase(root);
+            Assert.Equal(second.Id, Assert.Single(last.GetPendingMessages(room.Id)).Id);
+            Assert.Contains("notes.txt", Assert.Single(last.GetMessages(room.Id), m => m.SenderType == "user").AttachmentsJson);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task ApprovalChangesPublishAnInboxEventWithoutMessageDeltas()
+    {
+        var bus = new EventBus();
+        var approvals = new ApprovalService(bus);
+        using var subscription = bus.Subscribe(EventBus.Inbox, out var events);
+        bus.Publish("child", "text_delta", new MessageDelta(5, "delta"));
+        Assert.False(events.TryRead(out _));
+        var decision = approvals.RequestApprovalAsync("child", "agent", "Agent", "action", "detail", CancellationToken.None);
+        Assert.True(events.TryRead(out var requested));
+        Assert.Equal("changes", requested.Type);
+        var pending = Assert.Single(approvals.GetPending("child"));
+        Assert.True(approvals.ResolveApproval(pending.Id, true));
+        Assert.True(await decision);
+        Assert.True(events.TryRead(out _));
+        Assert.Empty(approvals.GetPending("child"));
+        Assert.False(approvals.ResolveApproval(pending.Id, false));
+    }
+
+    [Fact]
     public async Task SubmitWhileRunningQueuesAndDrainsAfterNormalCompletion()
     {
         var root = Directory.CreateTempSubdirectory("chorus-queue-drain-").FullName;

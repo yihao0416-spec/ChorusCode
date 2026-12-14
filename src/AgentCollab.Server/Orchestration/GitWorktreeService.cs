@@ -8,7 +8,7 @@ namespace AgentCollab.Server.Orchestration;
 /// Manages isolated Git worktrees, non-destructive turn checkpoints, structured diff parsing,
 /// single-file revert, branch merging, and optional GitHub PR creation.
 /// </summary>
-public sealed class GitWorktreeService
+public sealed partial class GitWorktreeService
 {
     private readonly string _worktreesRoot;
 
@@ -231,54 +231,96 @@ public sealed class GitWorktreeService
     private static async Task<List<(string Code, string Path)>> StatusAsync(string root, string? scope = null)
     {
         scope ??= root;
-        var raw = await CheckedGitAsync(scope, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", "--", "."]);
+        var raw = await CheckedGitAsync(scope, ["--no-optional-locks", "status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", "--", "."]);
         return raw.Split('\0', StringSplitOptions.RemoveEmptyEntries).Where(x => x.Length >= 4)
-            .Select(x => (x[..2].Trim(), Path.GetRelativePath(scope, Path.Join(root, x[3..])).Replace('\\', '/'))).ToList();
+            .Select(x => (x[..2], Path.GetRelativePath(scope, Path.Join(root, x[3..])).Replace('\\', '/'))).ToList();
     }
 
-    public async Task<GitDiffResponse> GetDiffSummaryAsync(string cwd, bool isWorktreeBranch = false)
+    public async Task<GitDiffResponse> GetDiffSummaryAsync(string cwd, bool isWorktreeBranch = false,
+        int offset = 0, string? selected = null, string? checkpoint = null, bool listOnly = false)
     {
         var repoRoot = await GetRepoRootAsync(cwd);
         if (repoRoot is null)
             return new GitDiffResponse(false, cwd, "", "", "", "当前工作区不是 Git 仓库。");
 
         var branch = await CheckedGitAsync(repoRoot, ["branch", "--show-current"]);
-        var baseline = isWorktreeBranch ? await ManagedBaseAsync(repoRoot, branch) : null;
+        var baseline = checkpoint ?? (isWorktreeBranch ? await ManagedBaseAsync(repoRoot, branch) : null);
+        if (baseline == null)
+            return await ReadDiffAsync(repoRoot, cwd, branch, isWorktreeBranch, offset, selected, listOnly, null, null);
+
+        // A checkpoint also tracks files that the user's index still considers untracked.
+        var tempIndex = Path.Combine(Path.GetTempPath(), $"chorus-review-{Guid.NewGuid():N}");
+        var env = new Dictionary<string,string> { ["GIT_INDEX_FILE"] = tempIndex };
+        try
+        {
+            await CheckedGitAsync(repoRoot, ["read-tree", baseline], env);
+            await CheckedGitAsync(cwd, ["add", "--intent-to-add", "--", "."], env);
+            return await ReadDiffAsync(repoRoot, cwd, branch, isWorktreeBranch, offset, selected, listOnly, baseline, env);
+        }
+        finally { File.Delete(tempIndex); File.Delete(tempIndex + ".lock"); }
+    }
+
+    private static async Task<GitDiffResponse> ReadDiffAsync(string repoRoot, string cwd, string branch,
+        bool isWorktreeBranch, int offset, string? selected, bool listOnly, string? baseline, Dictionary<string,string>? env)
+    {
         var changes = await StatusAsync(repoRoot, cwd);
-        var localPaths = changes.Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
+        var local = changes.GroupBy(c => c.Path, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Count() > 1 ? "DM" : g.First().Code, StringComparer.Ordinal);
+        if (changes.Count != local.Count) changes = local.Select(entry => (entry.Value, entry.Key)).ToList();
         if (baseline is not null)
         {
-            var names = await CheckedGitAsync(cwd, ["diff", "--relative", "--no-renames", "--name-status", "-z", baseline, "HEAD", "--", "."]);
+            var names = await CheckedGitAsync(cwd, ["diff", "--relative", "--no-renames", "--name-status", "-z", baseline, "--", "."], env);
+            changes.Clear();
             var fields = names.Split('\0', StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i + 1 < fields.Length; i += 2)
-                if (!changes.Any(c => c.Path == fields[i + 1])) changes.Add((fields[i], fields[i + 1]));
+                changes.Add((fields[i], fields[i + 1]));
         }
         var files = new List<GitFileDiff>();
         var comparison = baseline ?? "HEAD";
         var (headCode, _, _) = await RunGitAsync(repoRoot, ["rev-parse", "--verify", "HEAD"]);
         var combined = new StringBuilder();
-        foreach (var (code, path) in changes.Take(60))
+        var page = selected == null ? changes.Skip(offset).Take(60) : changes.Where(change => change.Path == selected);
+        foreach (var (code, path) in page)
         {
+            var staging = local.GetValueOrDefault(path) switch
+            {
+                null => null,
+                "??" => "new",
+                [' ', _] => "unstaged",
+                [_, ' '] => "staged",
+                _ => "mixed"
+            };
+            if (listOnly)
+            {
+                files.Add(new(path, code.Trim(), 0, 0, "", false, staging));
+                continue;
+            }
             var diff = code == "??" || headCode != 0
                 ? await ReadUntrackedPreviewAsync(cwd, path)
-                : await CheckedGitAsync(cwd, ["--literal-pathspecs", "diff", "--no-ext-diff", comparison, "--", path]);
-            if (diff.Length == 0 && headCode == 0 && localPaths.Contains(path))
+                : await CheckedGitAsync(cwd, ["--literal-pathspecs", "diff", "--no-ext-diff", "--relative", comparison, "--", path], env);
+            if (diff.Length == 0 && headCode == 0 && baseline == null && staging != null)
             {
                 var staged = await CheckedGitAsync(cwd, ["--literal-pathspecs", "diff", "--cached", "--", path]);
                 var unstaged = await CheckedGitAsync(cwd, ["--literal-pathspecs", "diff", "--", path]);
                 diff = $"已暂存\n{staged}\n\n工作区\n{unstaged}";
             }
             var (adds, dels) = CountDiffStats(diff);
-            files.Add(new(path, code, adds, dels, diff.Length > 30000 ? diff[..30000] + "\n… 已截断" : diff,
-                localPaths.Contains(path) && (headCode == 0 || code == "??") && WorkspacePath.ResolveChild(cwd, path) is not null));
+            files.Add(new(path, code.Trim(), adds, dels, diff.Length > 30000 ? diff[..30000] + "\n… 已截断" : diff,
+                staging != null && (headCode == 0 || code == "??") && WorkspacePath.ResolveChild(cwd, path) is not null, staging));
             if (combined.Length < 150000) combined.AppendLine(files[^1].Diff);
         }
-        if (changes.Count > files.Count) combined.AppendLine($"另有 {changes.Count - files.Count} 个文件，可在工作区查看。");
-        return new GitDiffResponse(true, cwd, branch, string.Join('\n', changes.Select(c => $"{c.Code} {c.Path}")),
-            combined.ToString().TrimEnd(), Files: files, CanMergeToMain: isWorktreeBranch);
+        if (selected == null && changes.Count > offset + files.Count) combined.AppendLine($"另有 {changes.Count - offset - files.Count} 个文件，可在工作区查看。");
+        return new GitDiffResponse(true, cwd, branch, string.Join('\n', changes.Select(c => $"{c.Code.Trim()} {c.Path}")),
+            combined.ToString().TrimEnd(), Files: files, CanMergeToMain: isWorktreeBranch, Total: changes.Count);
     }
 
     public async Task<(bool Ok, string Error)> RevertFileAsync(string cwd, string relativePath)
+    {
+        var result = await DiscardFileAsync(cwd, relativePath, null);
+        return (result.Ok, result.Error);
+    }
+
+    private async Task<(bool Ok, string Error)> RestoreHeadAsync(string cwd, string relativePath)
     {
         var root = await GetRepoRootAsync(cwd);
         if (root is null) return (false, "当前目录不是 Git 仓库。");
@@ -531,9 +573,9 @@ public sealed class GitWorktreeService
             var full = WorkspacePath.ResolveChild(repoRoot, relPath);
             if (!File.Exists(full)) return string.Empty;
             using var reader = File.OpenText(full!);
-            var buffer = new char[12000];
+            var buffer = new char[30001];
             var length = await reader.ReadBlockAsync(buffer);
-            var lines = new string(buffer, 0, length).Split('\n').Take(80).Select(l => $"+{l}");
+            var lines = new string(buffer, 0, length).Split('\n').Select(l => $"+{l}");
             return $"--- /dev/null\n+++ b/{relPath}\n{string.Join("\n", lines)}";
         }
         catch
