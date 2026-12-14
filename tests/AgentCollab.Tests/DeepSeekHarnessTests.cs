@@ -432,4 +432,61 @@ public class DeepSeekHarnessTests
             try { workspace.Delete(recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Acp_InitTimeoutReportsStageAndRedactedStderrInsteadOfGenericCancellation()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var workspace = Directory.CreateTempSubdirectory("chorus-dsh-timeout-");
+        try
+        {
+            var script = Path.Combine(workspace.FullName, "hang-acp.ps1");
+            var launcher = Path.Combine(workspace.FullName, "hang-acp.cmd");
+            await File.WriteAllTextAsync(script, """
+                [Console]::Error.WriteLine('listing upstream failed with key sk-dsh-secret-12345678')
+                while ($null -ne ($line = [Console]::In.ReadLine())) {
+                    $req = $line | ConvertFrom-Json
+                    if ($req.method -eq 'initialize') {
+                        $reply = @{ jsonrpc = '2.0'; id = $req.id; result = @{ protocolVersion = 1 } }
+                        [Console]::Out.WriteLine(($reply | ConvertTo-Json -Depth 6 -Compress))
+                    }
+                    elseif ($req.method -eq 'session/new') {
+                        Start-Sleep -Seconds 30
+                    }
+                }
+                """);
+            await File.WriteAllTextAsync(launcher, $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{script}\" %*\r\n");
+
+            var agent = new AgentConfig
+            {
+                Id = DeepSeekHarness.Id,
+                Name = "DeepSeek Harness",
+                Driver = AgentDriverType.Acp,
+                Installed = true,
+                CommandPath = launcher,
+                CommandArgs = ["--profile", "acp"],
+                CustomApiKey = "sk-dsh-secret-12345678",
+                EnvVars = new() { ["DSH_HOME"] = Path.Combine(workspace.FullName, "dsh-home") }
+            };
+
+            using var driver = new AcpAgentDriver(initTimeoutOverride: TimeSpan.FromSeconds(1));
+            using var turnCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var events = await driver.RunTurnAsync(new AgentRunRequest(
+                "room", agent, "hello", workspace.FullName, null, turnCts.Token)).ToListAsync();
+
+            var err = Assert.Single(events, e => e.Kind == AgentEventKind.Error);
+            Assert.NotNull(err.Text);
+            Assert.Contains("ACP 初始化超时", err.Text);
+            Assert.Contains("session/new", err.Text);
+            Assert.Contains("cordis.patch.yml", err.Text);
+            Assert.Contains("[stderr]", err.Text);
+            Assert.DoesNotContain("A task was canceled", err.Text);
+            Assert.DoesNotContain("sk-dsh-secret-12345678", err.Text);
+        }
+        finally
+        {
+            try { workspace.Delete(recursive: true); } catch { }
+        }
+    }
 }

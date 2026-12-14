@@ -20,11 +20,13 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _sessionLocks = new();
     private readonly ApprovalService? _approvals;
     private readonly string? _dataDirectory;
+    private readonly TimeSpan? _initTimeoutOverride;
 
-    public AcpAgentDriver(ApprovalService? approvals = null, string? dataDirectory = null)
+    public AcpAgentDriver(ApprovalService? approvals = null, string? dataDirectory = null, TimeSpan? initTimeoutOverride = null)
     {
         _approvals = approvals;
         _dataDirectory = dataDirectory;
+        _initTimeoutOverride = initTimeoutOverride;
     }
 
     internal static async Task<(string DefaultModel, List<AgentModelOption> Models)> ProbeHarnessModelsAsync(
@@ -34,7 +36,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            timeout.CancelAfter(TimeSpan.FromSeconds(35));
             scratch = Directory.CreateTempSubdirectory("chorus-dsh-models-");
             var patch = Path.Combine(scratch.FullName, "catalog.json");
             // Load the same ACP configuration and credentials as a turn, with temporary session storage.
@@ -238,7 +240,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 existing.Dispose();
             }
 
-            var session = new AcpSession(request, _approvals, _dataDirectory);
+            var session = new AcpSession(request, _approvals, _dataDirectory, initTimeoutOverride: _initTimeoutOverride);
             await session.InitializeAsync(request.ProviderSessionId, request.CancellationToken);
             if (session.StartupError is null)
                 _sessions[key] = session;
@@ -337,6 +339,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
         private readonly ConcurrentDictionary<string, AgentStreamEvent> _approvalTools = new();
+        private readonly ConcurrentQueue<string> _recentStderr = new();
+        private readonly TimeSpan _initTimeout;
         private long _nextId;
         private volatile bool _disposed;
         private volatile bool _stdoutClosed;
@@ -364,12 +368,20 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private string HarnessSessionPrefix => $"dsh:{StartupPermissionPolicy}:";
         public string ProviderSessionId => IsDeepSeekHarness ? HarnessSessionPrefix + SessionId : SessionId;
 
-        public AcpSession(AgentRunRequest request, ApprovalService? approvals, string? dataDirectory, string? catalogPatch = null)
+        public AcpSession(
+            AgentRunRequest request,
+            ApprovalService? approvals,
+            string? dataDirectory,
+            string? catalogPatch = null,
+            TimeSpan? initTimeoutOverride = null)
         {
             _conversationId = request.ConversationId;
             var agent = _agent = request.Agent;
             _approvals = approvals;
             _catalogProbe = catalogPatch is not null;
+            _initTimeout = initTimeoutOverride ?? (_catalogProbe
+                ? TimeSpan.FromSeconds(30)
+                : (DeepSeekHarness.IsAgent(agent.Id) ? TimeSpan.FromSeconds(75) : TimeSpan.FromSeconds(25)));
             WorkingDirectory = request.WorkingDirectory;
             ProviderKey = BuildProviderKey(agent.BorrowedProvider);
             Model = IsDeepSeekHarness && agent.BorrowedProvider is { } bp
@@ -422,10 +434,11 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         public async Task InitializeAsync(string? previousSessionId, CancellationToken ct)
         {
             if (_proc is null || StartupError is not null) return;
+            var stage = "initialize";
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+                timeoutCts.CancelAfter(_initTimeout);
 
                 var initialize = await SendRequestAsync("initialize", new
                 {
@@ -452,6 +465,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 {
                     try
                     {
+                        stage = "session/resume";
                         var resumeId = previousSessionId[HarnessSessionPrefix.Length..];
                         session = await SendRequestAsync("session/resume",
                             new { sessionId = resumeId, cwd, mcpServers }, timeoutCts.Token);
@@ -467,6 +481,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 }
                 if (string.IsNullOrEmpty(SessionId))
                 {
+                    stage = "session/new";
                     session = await SendRequestAsync("session/new", new { cwd, mcpServers }, timeoutCts.Token);
                     if (session.TryGetProperty("sessionId", out var sid) && sid.ValueKind == JsonValueKind.String)
                         SessionId = sid.GetString() ?? string.Empty;
@@ -482,6 +497,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                         var value = IsDeepSeekHarness ? DeepSeekHarness.GetModelConfigValue(Model, option) : Model;
                         if (!option.TryGetProperty("currentValue", out var current) || current.GetString() != value)
                         {
+                            stage = "session/set_config_option";
                             var updated = await SendRequestAsync("session/set_config_option",
                                 new { sessionId = SessionId, configId = option.GetProperty("id").GetString(), value }, timeoutCts.Token);
                             ReadReasoningOptions(updated);
@@ -491,13 +507,29 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                              string.IsNullOrEmpty(CliCatalog.Find(_agent.Id)?.ModelEnvVar))
                     {
                         if (models.ValueKind != JsonValueKind.Object || !models.TryGetProperty("currentModelId", out var current) || current.GetString() != Model)
+                        {
+                            stage = "session/set_model";
                             await SendRequestAsync("session/set_model", new { sessionId = SessionId, modelId = Model }, timeoutCts.Token);
+                        }
                     }
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                StartupError = "已取消执行。";
+                Dispose();
+            }
+            catch (OperationCanceledException)
+            {
+                var secs = Math.Max(1, (int)Math.Round(_initTimeout.TotalSeconds));
+                StartupError = IsDeepSeekHarness
+                    ? $"ACP 初始化超时 ({_agent.Name}，阶段: {stage}，超过 {secs}s)。可能是本机 ~/.dsh/profiles/desktop/cordis.patch.yml 中某个外部/代理供应商响应过慢或不可达，建议检查或清理失效供应商后重试。{FormatStderrTail()}"
+                    : $"ACP 初始化超时 ({_agent.Name}，阶段: {stage}，超过 {secs}s)。{FormatStderrTail()}";
+                Dispose();
+            }
             catch (Exception ex)
             {
-                StartupError = $"ACP 初始化失败 ({_agent.Name}): {ex.Message}";
+                StartupError = $"ACP 初始化失败 ({_agent.Name}，阶段: {stage}): {ex.Message}{FormatStderrTail()}";
                 Dispose();
             }
         }
@@ -858,6 +890,15 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             return WorkspacePath.ResolveChild(WorkingDirectory, relative) ?? throw new InvalidOperationException("文件超出当前项目目录。");
         }
 
+        private string FormatStderrTail()
+        {
+            var lines = _recentStderr.ToArray();
+            if (lines.Length == 0) return string.Empty;
+            var joined = string.Join(" | ", lines);
+            var redacted = CredentialRedactor.Redact(joined, _agent);
+            return string.IsNullOrWhiteSpace(redacted) ? string.Empty : $"\n[stderr] {redacted}";
+        }
+
         private async Task ReadStderrLoopAsync()
         {
             if (_proc is null) return;
@@ -867,6 +908,10 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 {
                     var line = await _proc.StandardError.ReadLineAsync();
                     if (line is null) break;
+                    var trimmed = line.Trim();
+                    if (trimmed.Length == 0) continue;
+                    _recentStderr.Enqueue(trimmed);
+                    while (_recentStderr.Count > 8) _recentStderr.TryDequeue(out _);
                 }
             }
             catch { /* ignore */ }
