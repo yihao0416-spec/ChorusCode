@@ -24,9 +24,103 @@ function jumpToTimelineMessage(msgId) {
   setTimeout(() => el.classList.remove('jump-highlight'), 1800);
 }
 
+const DEFAULT_TEAM_ROLE_CATALOG = [
+  {
+    key: 'lead',
+    title: '主持分工',
+    defaultHandle: 'lead',
+    stage: 0,
+    stageLabel: '主持调度',
+    defaultPrompt: '负责理解需求、拆解步骤、按阶段调度团队成员推进，并汇总最终交付；不要直接大面积编写业务代码。先安排调研/设计或开发落地，待实现完成后再安排审查与测试；全部验收完成后在末尾写 <<<DONE>>>。',
+    defaultIsModerator: true
+  },
+  {
+    key: 'pm',
+    title: '产品需求',
+    defaultHandle: 'pm',
+    stage: 1,
+    stageLabel: '规划与设计',
+    defaultPrompt: '负责澄清用户场景、需求边界、验收标准与交互流程，输出简洁明确的需求清单与验收要点，便于设计与开发直接落地。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'architect',
+    title: '架构调研',
+    defaultHandle: 'architect',
+    stage: 1,
+    stageLabel: '规划与设计',
+    defaultPrompt: '先通读代码库与模块依赖，梳理影响面、数据流与潜在风险，输出清晰、低风险的技术实现方案与改动清单。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'designer',
+    title: 'UI / 交互设计',
+    defaultHandle: 'designer',
+    stage: 1,
+    stageLabel: '规划与设计',
+    defaultPrompt: '负责界面布局、视觉层级、交互流程与状态反馈设计，沿用项目整体设计风格，给出清晰可落地的布局与样式规范。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'coder',
+    title: '代码实现',
+    defaultHandle: 'coder',
+    stage: 2,
+    stageLabel: '开发与落地',
+    defaultPrompt: '专注按方案高质量编码实现与缺陷修复，保持代码简洁并与项目规范一致；完成后清晰列出改动文件、核心实现与自测结果，并交由下一阶段审查或汇报主持。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'frontend',
+    title: '前端开发',
+    defaultHandle: 'frontend',
+    stage: 2,
+    stageLabel: '开发与落地',
+    defaultPrompt: '负责布局、排版、配色、视觉层级与交互反馈，兼顾响应式与可访问性；沿用项目设计风格，按约定与后端接口联调并在实际页面验证效果。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'backend',
+    title: '后端开发',
+    defaultHandle: 'backend',
+    stage: 2,
+    stageLabel: '开发与落地',
+    defaultPrompt: '负责业务规则、接口契约、数据模型与持久化实现；明确输入校验、错误处理、事务与并发边界，用测试验证核心逻辑并与前端联调。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'devops',
+    title: '运维部署',
+    defaultHandle: 'devops',
+    stage: 2,
+    stageLabel: '开发与落地',
+    defaultPrompt: '负责构建脚本、打包发布、CI/CD 流水线、环境配置与运行排障，确保变更可重复构建并安全上线。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'reviewer',
+    title: '代码审查',
+    defaultHandle: 'reviewer',
+    stage: 3,
+    stageLabel: '审查与验收',
+    defaultPrompt: '专注审查实际已落盘的代码改动、边界条件、并发安全、架构合理性与构建测试；发现问题给出具体文件与修改建议并打回对应开发修改，验证通过后向主持汇报。',
+    defaultIsModerator: false
+  },
+  {
+    key: 'qa',
+    title: '测试验证',
+    defaultHandle: 'qa',
+    stage: 3,
+    stageLabel: '审查与验收',
+    defaultPrompt: '编写或补全单元测试、集成测试与端到端回归测试，执行验证并排查边界问题；定位缺陷后明确反馈给对应开发修复，全部通过后向主持汇报。',
+    defaultIsModerator: false
+  }
+];
+
 const state = {
   agents: [],
   presets: [],
+  roleCatalog: DEFAULT_TEAM_ROLE_CATALOG.slice(),
   conversations: [],
   activeId: null,
   detail: null,
@@ -81,7 +175,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.0' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.1' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -882,7 +976,7 @@ async function init() {
 }
 
 async function loadStartup(firstVisit) {
-  const results = await Promise.allSettled([loadSystemInfo(), loadSettings(), loadAgents(), loadPresets(), loadConversations(), workspace.load()]);
+  const results = await Promise.allSettled([loadSystemInfo(), loadSettings(), loadAgents(), loadTeamRoleCatalog(), loadPresets(), loadConversations(), workspace.load()]);
   $('startupFailure').hidden = results.every(r => r.status === 'fulfilled');
   if (!state.settings.defaultWorkspace) {
     state.settings.defaultWorkspace =
@@ -1117,6 +1211,17 @@ async function loadSettings() {
   state.heroMode = state.settings.defaultGroupMode || 'mention';
 }
 
+async function loadTeamRoleCatalog() {
+  try {
+    const items = await api('/api/team-roles');
+    if (Array.isArray(items) && items.length > 0) {
+      state.roleCatalog = items;
+    }
+  } catch {
+    // Keep built-in fallback catalog
+  }
+}
+
 async function loadPresets() {
   state.presets = await api('/api/presets');
   renderTeamQuickList();
@@ -1339,6 +1444,7 @@ async function applyWorkspaceSelection(path, scope) {
 }
 
 function openWorkspacePopover(anchorEl, scope) {
+  closePermPopover();
   const pop = $('workspacePopover');
   if (!pop || !anchorEl) return;
   if (scope === 'active' && isCurrentRoomWorkspaceLocked()) {
@@ -2040,6 +2146,7 @@ function openEffortPopover(anchorBtn) {
     return;
   }
   closeRosterModelPopover();
+  closePermPopover();
   const cur = normalizeEffortId(state.settings?.reasoningEffort);
   pop.dataset.anchorId = anchorBtn.dataset.anchorKey || 'effort';
   renderEffortPopoverContent(cur);
@@ -2065,12 +2172,142 @@ function openEffortPopover(anchorBtn) {
   };
 }
 
+function closePermPopover() {
+  const pop = $('permPopover');
+  if (!pop) return;
+  pop.hidden = true;
+  pop.replaceChildren();
+  delete pop.dataset.anchorId;
+}
+
+function openPermPopover(anchorBtn, preferredScope = null) {
+  const pop = $('permPopover');
+  if (!pop || !anchorBtn) return;
+  const anchorKey = anchorBtn.dataset.anchorKey || 'perm';
+  if (!pop.hidden && !preferredScope && pop.dataset.anchorId === anchorKey) {
+    closePermPopover();
+    return;
+  }
+  closeEffortPopover();
+  closeRosterModelPopover();
+  closeWorkspacePopover();
+  closeActiveCselect();
+
+  const permState = workspace.getPermissionState();
+  const hasRoom = !!permState.roomId;
+  const activeScope = preferredScope && (preferredScope !== 'room' || hasRoom)
+    ? preferredScope
+    : (hasRoom ? 'room' : (permState.projectPermission ? 'project' : 'global'));
+
+  const policyLabel = (p) => (p === 'safe' ? '安全审批' : '完全访问');
+  const scopeTitles = { room: '当前对话', project: '当前项目', global: '全局设置' };
+  const inheritedFromProject = permState.projectPermission || permState.globalPermission || 'auto';
+  const currentValue = activeScope === 'room'
+    ? permState.roomPermission
+    : (activeScope === 'project' ? permState.projectPermission : permState.globalPermission);
+
+  const iconLock = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+  const iconAuto = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>';
+  const iconFollow = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
+
+  const options = [];
+  if (activeScope === 'room') {
+    options.push({
+      value: '',
+      label: '跟随默认',
+      badge: `${permState.projectPermission ? '项目' : '全局'} · ${policyLabel(inheritedFromProject)}`,
+      desc: '未单独覆盖时沿用项目或全局权限策略。',
+      icon: iconFollow
+    });
+  } else if (activeScope === 'project') {
+    options.push({
+      value: '',
+      label: '跟随全局',
+      badge: `全局 · ${policyLabel(permState.globalPermission)}`,
+      desc: '此项目目录不单独锁定，随全局默认策略变化。',
+      icon: iconFollow
+    });
+  }
+  options.push({
+    value: 'safe',
+    label: '安全审批',
+    badge: activeScope === 'global' ? '全局生效' : '',
+    desc: '写文件与执行敏感命令前需经内联审批确认。',
+    icon: iconLock
+  });
+  options.push({
+    value: 'auto',
+    label: '完全访问',
+    badge: activeScope === 'global' ? '默认推荐' : '',
+    desc: '允许智能体直接读写工作区并执行命令，协同全速运行。',
+    icon: iconAuto
+  });
+
+  const scopeBtns = [
+    ...(hasRoom ? [{ id: 'room', label: '会话' }] : []),
+    { id: 'project', label: '项目' },
+    { id: 'global', label: '全局' }
+  ];
+
+  pop.dataset.anchorId = anchorKey;
+  pop.innerHTML =
+    `<div class="perm-pop-head">` +
+      `<span class="perm-pop-title">${escapeHtml(scopeTitles[activeScope])}</span>` +
+      `<div class="perm-scope-tabs" role="tablist" aria-label="权限作用范围">` +
+        scopeBtns.map((t) =>
+          `<button class="perm-scope-tab ${t.id === activeScope ? 'active' : ''}" data-perm-scope="${escapeHtml(t.id)}" type="button" role="tab" aria-selected="${t.id === activeScope}">${escapeHtml(t.label)}</button>`
+        ).join('') +
+      `</div>` +
+    `</div>` +
+    `<div class="perm-opt-list">` +
+      options.map((o) => {
+        const isSel = currentValue === o.value;
+        return `<button class="perm-opt-btn ${isSel ? 'selected' : ''}" data-perm-pick="${escapeHtml(o.value)}" type="button">` +
+          `<span class="perm-opt-icon" aria-hidden="true">${o.icon}</span>` +
+          `<div class="perm-opt-main">` +
+            `<div class="perm-opt-top"><span class="perm-opt-label">${escapeHtml(o.label)}</span>${o.badge ? `<span class="perm-opt-badge">${escapeHtml(o.badge)}</span>` : ''}</div>` +
+            `<div class="perm-opt-desc">${escapeHtml(o.desc)}</div>` +
+          `</div>` +
+          `<span class="perm-opt-check">${isSel ? '✓' : ''}</span>` +
+        `</button>`;
+      }).join('') +
+    `</div>`;
+  pop.hidden = false;
+
+  const rect = anchorBtn.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const left = Math.min(window.innerWidth - popRect.width - 12, Math.max(12, rect.right - popRect.width));
+  const top = Math.max(12, rect.top - popRect.height - 10);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+
+  pop.onclick = async (ev) => {
+    const scopeBtn = ev.target.closest('[data-perm-scope]');
+    if (scopeBtn) {
+      ev.stopPropagation();
+      openPermPopover(anchorBtn, scopeBtn.dataset.permScope);
+      return;
+    }
+    const pickBtn = ev.target.closest('[data-perm-pick]');
+    if (pickBtn) {
+      ev.stopPropagation();
+      const val = pickBtn.dataset.permPick ?? '';
+      try {
+        await workspace.setPermission(activeScope, val);
+        closePermPopover();
+      } catch (err) {
+        if (!err?.reported) showToast(err?.message || '权限更新失败', 'error');
+      }
+    }
+  };
+}
+
 function updatePermissionPills() {
   const scope = workspace.scope();
   const isSafe = scope.policy === 'safe';
   document.querySelectorAll('[data-toggle-perm]').forEach((btn) => {
     btn.classList.toggle('safe', isSafe);
-    btn.title = '项目默认模型、权限和本机草稿';
+    btn.title = '点击切换权限策略（安全审批 / 完全访问）';
     btn.textContent = `${scope.name} · ${isSafe ? '安全审批' : '完全访问'}`;
   });
 }
@@ -2932,6 +3169,7 @@ function openCascadingModelPicker(cfg) {
   closeWorkspacePopover();
   closeActiveCselect();
   closeEffortPopover();
+  closePermPopover();
 
   const { defHint, groups } = buildCascadingModelGroups(agent, currentModel);
   const groupKeyOf = (mid) => {
@@ -5237,23 +5475,196 @@ async function uploadAttachments(files, destination = composerDraft()) {
 
 // ---- Shared Multi-Role Slot Builder (Team Manager & Group Create) ----
 
+const ROLE_HANDLE_ALIASES = {
+  lead: 'lead',
+  coordinator: 'lead',
+  pm: 'pm',
+  product: 'pm',
+  architect: 'architect',
+  research: 'architect',
+  planner: 'architect',
+  plan: 'architect',
+  designer: 'designer',
+  ui: 'designer',
+  ux: 'designer',
+  design: 'designer',
+  coder: 'coder',
+  dev: 'coder',
+  developer: 'coder',
+  engineer: 'coder',
+  frontend: 'frontend',
+  fe: 'frontend',
+  backend: 'backend',
+  be: 'backend',
+  devops: 'devops',
+  ops: 'devops',
+  sre: 'devops',
+  reviewer: 'reviewer',
+  review: 'reviewer',
+  audit: 'reviewer',
+  qa: 'qa',
+  test: 'qa',
+  tester: 'qa',
+  qc: 'qa'
+};
+
+const ROLE_STAGE_LABELS = {
+  0: '主持调度',
+  1: '规划与设计',
+  2: '开发与落地',
+  3: '审查与验收'
+};
+
+const ROLE_APPEND_ORDER = ['lead', 'coder', 'reviewer', 'architect', 'qa', 'frontend', 'backend', 'designer', 'pm', 'devops'];
+
+function getTeamRoleCatalog() {
+  return Array.isArray(state.roleCatalog) && state.roleCatalog.length > 0
+    ? state.roleCatalog
+    : DEFAULT_TEAM_ROLE_CATALOG;
+}
+
+function findBuiltInRoleByKey(key) {
+  const clean = String(key || '').trim().toLowerCase();
+  if (!clean) return null;
+  return getTeamRoleCatalog().find((r) => r.key.toLowerCase() === clean) || null;
+}
+
+function resolveBuiltInRole(role) {
+  if (!role) return null;
+  if (role.roleKey) {
+    const exact = findBuiltInRoleByKey(role.roleKey);
+    if (exact) return exact;
+  }
+  const cleanHandle = String(role.handle || '').trim().replace(/^@+/, '').toLowerCase();
+  if (cleanHandle) {
+    const mappedExact = ROLE_HANDLE_ALIASES[cleanHandle];
+    if (mappedExact) {
+      const hit = findBuiltInRoleByKey(mappedExact);
+      if (hit) return hit;
+    }
+    const baseHandle = cleanHandle.replace(/(?:-\d+|\d+)$/, '');
+    if (baseHandle && ROLE_HANDLE_ALIASES[baseHandle]) {
+      const hit = findBuiltInRoleByKey(ROLE_HANDLE_ALIASES[baseHandle]);
+      if (hit) return hit;
+    }
+  }
+  const title = String(role.roleTitle || '').trim().toLowerCase();
+  if (title) {
+    if (title.includes('主持') || title.includes('统筹')) return findBuiltInRoleByKey('lead');
+    if (title.includes('产品') || title.includes('需求')) return findBuiltInRoleByKey('pm');
+    if (title.includes('架构') || title.includes('调研') || title.includes('方案')) return findBuiltInRoleByKey('architect');
+    if (title.includes('ui') || title.includes('交互') || title.includes('设计') || title.includes('视觉')) return findBuiltInRoleByKey('designer');
+    if (title.includes('前端')) return findBuiltInRoleByKey('frontend');
+    if (title.includes('后端')) return findBuiltInRoleByKey('backend');
+    if (title.includes('运维') || title.includes('部署') || title.includes('发布')) return findBuiltInRoleByKey('devops');
+    if (title.includes('审查') || title.includes('评审') || title.includes('审计')) return findBuiltInRoleByKey('reviewer');
+    if (title.includes('测试') || title.includes('验收') || title.includes('质检') || title.includes('qa')) return findBuiltInRoleByKey('qa');
+    if (title.includes('代码实现') || title.includes('编码') || title.includes('开发')) return findBuiltInRoleByKey('coder');
+  }
+  return null;
+}
+
+function cleanSlotHandleBase(raw, fallback = 'member') {
+  const cleaned = String(raw || '').trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '');
+  return cleaned || fallback;
+}
+
+function computeAssignedHandles(roleEntries) {
+  const used = new Set();
+  return roleEntries.map((entry) => {
+    const base = cleanSlotHandleBase(entry.builtIn ? entry.builtIn.defaultHandle : entry.legacyHandle, 'member');
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${base}-${suffix++}`;
+    }
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+function pickNextBuiltInRoleForAppend(currentSlots) {
+  const usedKeys = new Set(
+    currentSlots
+      .map((s) => resolveBuiltInRole(s)?.key)
+      .filter(Boolean)
+  );
+  for (const key of ROLE_APPEND_ORDER) {
+    if (!usedKeys.has(key)) {
+      const hit = findBuiltInRoleByKey(key);
+      if (hit) return hit;
+    }
+  }
+  return findBuiltInRoleByKey('coder') || getTeamRoleCatalog()[0];
+}
+
+function buildRoleSelectOptionsHtml(selectedKey, legacyInfo = null) {
+  const catalog = getTeamRoleCatalog();
+  const groups = new Map();
+  for (const r of catalog) {
+    if (!groups.has(r.stage)) groups.set(r.stage, []);
+    groups.get(r.stage).push(r);
+  }
+  let html = '';
+  if (legacyInfo) {
+    html += `<optgroup label="历史自定义岗位（兼容）">` +
+      `<option value="__legacy__" selected data-legacy-title="${escapeHtml(legacyInfo.title)}" data-legacy-handle="${escapeHtml(legacyInfo.handle)}">${escapeHtml(legacyInfo.title || legacyInfo.handle || '自定义岗位')}（历史自定义）</option>` +
+      `</optgroup>`;
+  }
+  const sortedStages = [...groups.keys()].sort((a, b) => a - b);
+  for (const stage of sortedStages) {
+    const label = groups.get(stage)[0]?.stageLabel || ROLE_STAGE_LABELS[stage] || '协作岗位';
+    const opts = groups.get(stage).map((r) =>
+      `<option value="${escapeHtml(r.key)}" ${!legacyInfo && r.key === selectedKey ? 'selected' : ''}>${escapeHtml(r.title)}</option>`
+    ).join('');
+    html += `<optgroup label="${escapeHtml(label)}">${opts}</optgroup>`;
+  }
+  return html;
+}
+
 function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false } = {}) {
   const usable = getExecutableAgents();
+  const catalog = getTeamRoleCatalog();
+  const defaultLead = findBuiltInRoleByKey('lead') || catalog[0];
+  const defaultCoder = findBuiltInRoleByKey('coder') || catalog[1] || defaultLead;
   const safeRoles = Array.isArray(roles) && roles.length > 0
     ? roles
     : (usable.length > 0
-      ? usable.slice(0, 2).map((a, idx) => ({
-          roleTitle: idx === 0 ? '主持分工' : '代码实现',
-          handle: a.handle,
-          agentId: a.id,
+      ? usable.slice(0, 2).map((a, idx) => {
+          const defRole = idx === 0 ? defaultLead : defaultCoder;
+          return {
+            roleKey: defRole.key,
+            roleTitle: defRole.title,
+            handle: defRole.defaultHandle,
+            agentId: a.id,
+            modelOverride: '',
+            rolePrompt: defRole.defaultPrompt,
+            isModerator: idx === 0
+          };
+        })
+      : [{
+          roleKey: defaultLead.key,
+          roleTitle: defaultLead.title,
+          handle: defaultLead.defaultHandle,
+          agentId: '',
           modelOverride: '',
-          rolePrompt: '',
-          isModerator: idx === 0
-        }))
-      : [{ roleTitle: '协作成员', handle: 'member', agentId: '', modelOverride: '', rolePrompt: '', isModerator: true }]);
+          rolePrompt: defaultLead.defaultPrompt,
+          isModerator: true
+        }]);
+
+  const roleEntries = safeRoles.map((r, idx) => {
+    const builtIn = resolveBuiltInRole(r);
+    const legacyHandle = cleanSlotHandleBase(r.handle, `role${idx + 1}`);
+    const legacyTitle = String(r.roleTitle || '').trim() || legacyHandle;
+    return { raw: r, builtIn, legacyHandle, legacyTitle };
+  });
+  const assignedHandles = computeAssignedHandles(roleEntries);
 
   const hasMod = safeRoles.some((r) => r.isModerator);
-  container.innerHTML = safeRoles.map((r, idx) => {
+  container.innerHTML = roleEntries.map((entry, idx) => {
+    const r = entry.raw;
+    const builtIn = entry.builtIn;
+    const assignedHandle = assignedHandles[idx];
     const resolvedAgentId = r.agentId || (allowAutoAgent ? '' : (usable[idx % Math.max(1, usable.length)]?.id || ''));
     const selectedAgent = state.agents.find((a) => a.id === resolvedAgentId) || null;
     const unavailReason = (selectedAgent && isModelProvider(selectedAgent)) ? '仅作模型提供方，请改选本地 CLI' : '不可用，请改选';
@@ -5266,10 +5677,20 @@ function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false 
     const { html: modelHtml } = buildAgentModelOptionsHtml(selectedAgent, r.modelOverride || '', false, '跟随智能体默认');
     const isMod = r.isModerator || (!hasMod && idx === 0);
 
-    return `<div class="team-role-slot" data-slot-prefix="${escapeHtml(prefix)}" data-slot-idx="${idx}">` +
+    const legacyInfo = builtIn ? null : { title: entry.legacyTitle, handle: entry.legacyHandle };
+    const roleOpts = buildRoleSelectOptionsHtml(builtIn?.key || '', legacyInfo);
+
+    const rawPrompt = String(r.rolePrompt || '').trim();
+    const promptValue = builtIn ? (rawPrompt || builtIn.defaultPrompt) : rawPrompt;
+    const isCustomized = builtIn
+      ? (promptValue !== builtIn.defaultPrompt)
+      : rawPrompt.length > 0;
+    const showReset = !!builtIn && isCustomized;
+
+    return `<div class="team-role-slot" data-slot-prefix="${escapeHtml(prefix)}" data-slot-idx="${idx}" data-slot-prompt-custom="${isCustomized ? '1' : '0'}" data-resolved-handle="${escapeHtml(assignedHandle)}">` +
       `<div class="team-slot-head">` +
-        `<input class="input-compact" style="flex:1.1;" data-slot-title value="${escapeHtml(r.roleTitle || '')}" placeholder="角色名称（如：主持分工 / 代码审查）" />` +
-        `<input class="input-compact" style="flex:0.8;" data-slot-handle value="${escapeHtml(r.handle || '')}" placeholder="@别名（如 coder）" />` +
+        `<select class="select-full team-slot-role-select" data-slot-role aria-label="选择岗位" title="选择系统内置岗位">${roleOpts}</select>` +
+        `<span class="team-slot-handle-badge" data-slot-handle-badge title="系统自动分配的 @别名">@${escapeHtml(assignedHandle)}</span>` +
         `<label class="checkbox-row" style="flex-shrink:0;"><input type="radio" name="${escapeHtml(prefix)}SlotMod" value="${idx}" ${isMod ? 'checked' : ''} />主持</label>` +
         `<button class="btn btn-ghost btn-xs team-slot-move" data-slot-up="${idx}" ${idx === 0 ? 'disabled' : ''} title="上移角色" type="button">↑</button>` +
         `<button class="btn btn-ghost btn-xs team-slot-move" data-slot-down="${idx}" ${idx === safeRoles.length - 1 ? 'disabled' : ''} title="下移角色" type="button">↓</button>` +
@@ -5279,25 +5700,35 @@ function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false 
         `<select class="select-full" data-slot-agent title="选择执行此角色的智能体 CLI">${agentOpts}</select>` +
         `<select class="select-full" data-slot-model title="选择此角色使用的模型（可与同智能体其他角色相同或不同）">${modelHtml}</select>` +
       `</div>` +
-      `<input class="input-compact" style="font-size:12px;" data-slot-prompt value="${escapeHtml(r.rolePrompt || '')}" placeholder="角色职责说明（例如：只负责审查并发安全与边界条件）" />` +
+      `<div class="team-slot-prompt-row">` +
+        `<input class="input-compact" style="font-size:12px;" data-slot-prompt value="${escapeHtml(promptValue)}" placeholder="岗位职责提示词（选岗后自动带出，可按项目微调）" />` +
+        `<button class="btn btn-ghost btn-xs team-slot-prompt-reset" data-slot-prompt-reset type="button" title="恢复该岗位内置默认提示词"${showReset ? '' : ' hidden'}>恢复默认</button>` +
+      `</div>` +
     `</div>`;
   }).join('');
   initCustomSelects();
 }
 
 function collectRoleSlotsFrom(container, prefix) {
-  const usable = getExecutableAgents();
   const rows = [...container.querySelectorAll(`.team-role-slot[data-slot-prefix="${prefix}"]`)];
   const checkedMod = container.querySelector(`input[name="${prefix}SlotMod"]:checked`)?.value;
   return rows.map((row, idx) => {
+    const roleSel = row.querySelector('[data-slot-role]');
+    const roleVal = roleSel?.value || '';
+    const builtIn = roleVal && roleVal !== '__legacy__' ? findBuiltInRoleByKey(roleVal) : null;
+    const selectedOpt = roleSel?.options?.[roleSel.selectedIndex];
+    const roleKey = builtIn ? builtIn.key : '';
+    const roleTitle = builtIn
+      ? builtIn.title
+      : (selectedOpt?.dataset?.legacyTitle || `角色${idx + 1}`);
+    const handle = builtIn
+      ? (row.dataset.resolvedHandle || builtIn.defaultHandle)
+      : (row.dataset.resolvedHandle || selectedOpt?.dataset?.legacyHandle || `role${idx + 1}`);
     const agentId = row.querySelector('[data-slot-agent]')?.value || '';
-    const ag = usable.find((a) => a.id === agentId);
-    const roleTitle = row.querySelector('[data-slot-title]')?.value?.trim() || ag?.name || `角色${idx + 1}`;
-    const handle = (row.querySelector('[data-slot-handle]')?.value || '').trim().replace(/^@+/, '');
     const modelOverride = row.querySelector('[data-slot-model]')?.value || '';
-    const rolePrompt = row.querySelector('[data-slot-prompt]')?.value?.trim() || '';
+    const rolePrompt = row.querySelector('[data-slot-prompt]')?.value?.trim() || (builtIn?.defaultPrompt || '');
     const isModerator = String(idx) === String(checkedMod);
-    return { roleTitle, handle, agentId, modelOverride, rolePrompt, isModerator };
+    return { roleKey, roleTitle, handle, agentId, modelOverride, rolePrompt, isModerator };
   });
 }
 
@@ -5305,15 +5736,45 @@ function appendRoleSlotTo(container, prefix, options = {}) {
   const current = collectRoleSlotsFrom(container, prefix);
   const usable = getExecutableAgents();
   const nextAgent = usable[current.length % Math.max(1, usable.length)];
+  const nextRole = pickNextBuiltInRoleForAppend(current);
   current.push({
-    roleTitle: '',
-    handle: `role${current.length + 1}`,
+    roleKey: nextRole.key,
+    roleTitle: nextRole.title,
+    handle: nextRole.defaultHandle,
     agentId: nextAgent?.id || '',
     modelOverride: '',
-    rolePrompt: '',
+    rolePrompt: nextRole.defaultPrompt,
     isModerator: current.length === 0
   });
   renderRoleSlotsInto(container, prefix, current, options);
+}
+
+function refreshRoleSlotsMeta(container, prefix) {
+  const rows = [...container.querySelectorAll(`.team-role-slot[data-slot-prefix="${prefix}"]`)];
+  const entries = rows.map((row, idx) => {
+    const roleSel = row.querySelector('[data-slot-role]');
+    const roleVal = roleSel?.value || '';
+    const builtIn = roleVal && roleVal !== '__legacy__' ? findBuiltInRoleByKey(roleVal) : null;
+    const selectedOpt = roleSel?.options?.[roleSel.selectedIndex];
+    return {
+      row,
+      builtIn,
+      legacyHandle: cleanSlotHandleBase(selectedOpt?.dataset?.legacyHandle, `role${idx + 1}`)
+    };
+  });
+  const handles = computeAssignedHandles(entries);
+  entries.forEach((entry, idx) => {
+    const handle = handles[idx];
+    entry.row.dataset.resolvedHandle = handle;
+    const badge = entry.row.querySelector('[data-slot-handle-badge]');
+    if (badge) badge.textContent = `@${handle}`;
+    const promptInput = entry.row.querySelector('[data-slot-prompt]');
+    const resetBtn = entry.row.querySelector('[data-slot-prompt-reset]');
+    const trimmed = promptInput?.value?.trim() || '';
+    const isCustom = entry.builtIn ? (trimmed !== entry.builtIn.defaultPrompt) : (trimmed.length > 0);
+    entry.row.dataset.slotPromptCustom = isCustom ? '1' : '0';
+    if (resetBtn) resetBtn.hidden = !(entry.builtIn && isCustom);
+  });
 }
 
 function bindRoleSlotContainer(container, prefix, options = {}) {
@@ -5321,9 +5782,36 @@ function bindRoleSlotContainer(container, prefix, options = {}) {
   const markDirtyIfTeam = () => {
     if (prefix === 'team') setTeamEditorDirty(true);
   };
-  container.addEventListener('input', markDirtyIfTeam);
+  container.addEventListener('input', (e) => {
+    markDirtyIfTeam();
+    const promptInput = e.target.closest('[data-slot-prompt]');
+    if (!promptInput) return;
+    const slot = promptInput.closest('.team-role-slot');
+    if (!slot) return;
+    const roleVal = slot.querySelector('[data-slot-role]')?.value || '';
+    const builtIn = roleVal && roleVal !== '__legacy__' ? findBuiltInRoleByKey(roleVal) : null;
+    const trimmed = promptInput.value.trim();
+    const isCustom = builtIn ? (trimmed !== builtIn.defaultPrompt) : (trimmed.length > 0);
+    slot.dataset.slotPromptCustom = isCustom ? '1' : '0';
+    const resetBtn = slot.querySelector('[data-slot-prompt-reset]');
+    if (resetBtn) resetBtn.hidden = !(builtIn && isCustom);
+  });
   container.addEventListener('change', (e) => {
     markDirtyIfTeam();
+    const roleSel = e.target.closest('[data-slot-role]');
+    if (roleSel) {
+      const slot = roleSel.closest('.team-role-slot');
+      const builtIn = roleSel.value !== '__legacy__' ? findBuiltInRoleByKey(roleSel.value) : null;
+      const promptInput = slot?.querySelector('[data-slot-prompt]');
+      if (slot && builtIn && promptInput) {
+        if (slot.dataset.slotPromptCustom !== '1' || !promptInput.value.trim()) {
+          promptInput.value = builtIn.defaultPrompt;
+          slot.dataset.slotPromptCustom = '0';
+        }
+      }
+      refreshRoleSlotsMeta(container, prefix);
+      return;
+    }
     const agentSel = e.target.closest('[data-slot-agent]');
     if (!agentSel) return;
     const slot = agentSel.closest('.team-role-slot');
@@ -5335,6 +5823,20 @@ function bindRoleSlotContainer(container, prefix, options = {}) {
     syncCustomSelect(modelSel);
   });
   container.addEventListener('click', (e) => {
+    const resetPromptBtn = e.target.closest('[data-slot-prompt-reset]');
+    if (resetPromptBtn) {
+      const slot = resetPromptBtn.closest('.team-role-slot');
+      const roleVal = slot?.querySelector('[data-slot-role]')?.value || '';
+      const builtIn = roleVal && roleVal !== '__legacy__' ? findBuiltInRoleByKey(roleVal) : null;
+      const promptInput = slot?.querySelector('[data-slot-prompt]');
+      if (slot && builtIn && promptInput) {
+        promptInput.value = builtIn.defaultPrompt;
+        slot.dataset.slotPromptCustom = '0';
+        resetPromptBtn.hidden = true;
+        markDirtyIfTeam();
+      }
+      return;
+    }
     const upBtn = e.target.closest('[data-slot-up]');
     if (upBtn) {
       const idx = Number(upBtn.dataset.slotUp);
@@ -6383,6 +6885,7 @@ async function duplicateTeamPreset(teamId, triggerBtn = null) {
   }
   try {
     const roles = (t.roles || []).map((r) => ({
+      roleKey: r.roleKey || resolveBuiltInRole(r)?.key || '',
       roleTitle: r.roleTitle || '',
       handle: r.handle || '',
       agentId: r.agentId || '',
@@ -6608,6 +7111,7 @@ function openTeamDraftRoom(teamId, { fromHero = false, preferredWorkspace = null
     return {
       id: `draft_${idx}`,
       agentId,
+      roleKey: r.roleKey || resolveBuiltInRole(r)?.key || '',
       displayName: r.roleTitle || '',
       memberHandle: effHandle,
       effectiveName: r.roleTitle || ag?.name || agentId,
@@ -7661,6 +8165,7 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
             useWorktree: !!draft.useWorktree,
             members: draft.members.map((m) => ({
               agentId: m.agentId,
+              roleKey: m.roleKey || '',
               displayName: m.displayName || '',
               memberHandle: m.memberHandle || '',
               rolePrompt: m.rolePrompt || '',
@@ -7945,9 +8450,13 @@ function bindEvents() {
     };
   });
 
-  // Permission mode quick toggle
-  document.querySelectorAll('[data-toggle-perm]').forEach((btn) => {
-    btn.onclick = workspace.configure;
+  // Permission mode quick popover
+  document.querySelectorAll('[data-toggle-perm]').forEach((btn, idx) => {
+    btn.dataset.anchorKey = `perm_${idx}`;
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openPermPopover(btn);
+    };
   });
 
   // Folder pickers
@@ -8921,6 +9430,7 @@ function bindEvents() {
         return {
           id: `draft_${idx}`,
           agentId: r.agentId,
+          roleKey: r.roleKey || resolveBuiltInRole(r)?.key || '',
           displayName: r.roleTitle,
           memberHandle: effHandle,
           effectiveName: r.roleTitle || ag?.name || '',
@@ -10674,6 +11184,10 @@ function bindEvents() {
     if (effPop && !effPop.hidden && !effPop.contains(e.target) && !e.target.closest('[data-open-effort]')) {
       closeEffortPopover();
     }
+    const permPop = $('permPopover');
+    if (permPop && !permPop.hidden && !permPop.contains(e.target) && !e.target.closest('[data-toggle-perm]')) {
+      closePermPopover();
+    }
     const menu = $('refContextMenu');
     if (menu && !menu.hidden && !menu.contains(e.target)) closeRefContextMenu();
     const ov = $('wbOverviewPopover');
@@ -10687,6 +11201,7 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeEffortPopover();
+      closePermPopover();
       closeRefContextMenu();
       closeWorkbenchPopovers();
     }

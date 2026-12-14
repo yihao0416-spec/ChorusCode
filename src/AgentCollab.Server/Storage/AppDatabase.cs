@@ -93,7 +93,8 @@ public sealed partial class AppDatabase
                     model_override TEXT NOT NULL DEFAULT '',
                     reasoning_effort_override TEXT NOT NULL DEFAULT '',
                     display_name TEXT NOT NULL DEFAULT '',
-                    member_handle TEXT NOT NULL DEFAULT ''
+                    member_handle TEXT NOT NULL DEFAULT '',
+                    role_key TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_members_conv_id ON conversation_members(conversation_id);
@@ -216,6 +217,7 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "conversation_members", "reasoning_effort_override", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "display_name", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "member_handle", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "conversation_members", "role_key", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "custom_presets", "max_auto_hops", "INTEGER NOT NULL DEFAULT 3");
             MigrateDropConversationMembersUniqueConstraint(conn);
             MigrateCustomPresetIds(conn);
@@ -263,17 +265,18 @@ public sealed partial class AppDatabase
                     model_override TEXT NOT NULL DEFAULT '',
                     reasoning_effort_override TEXT NOT NULL DEFAULT '',
                     display_name TEXT NOT NULL DEFAULT '',
-                    member_handle TEXT NOT NULL DEFAULT ''
+                    member_handle TEXT NOT NULL DEFAULT '',
+                    role_key TEXT NOT NULL DEFAULT ''
                 );
 
                 INSERT INTO conversation_members_new (
                     id, conversation_id, agent_id, role_prompt, is_moderator, sort_order,
                     provider_session_id, last_seen_message_id, worktree_path, model_override,
-                    reasoning_effort_override, display_name, member_handle
+                    reasoning_effort_override, display_name, member_handle, role_key
                 )
                 SELECT id, conversation_id, agent_id, role_prompt, is_moderator, sort_order,
                        provider_session_id, last_seen_message_id, worktree_path, model_override,
-                       reasoning_effort_override, display_name, member_handle
+                       reasoning_effort_override, display_name, member_handle, role_key
                 FROM conversation_members;
 
                 DROP TABLE conversation_members;
@@ -727,7 +730,7 @@ public sealed partial class AppDatabase
                    m.display_name, m.member_handle,
                    a.name, a.handle, a.color, a.driver, a.installed, a.enabled,
                    a.default_model, a.cli_default_model, a.auth_status,
-                   m.reasoning_effort_override
+                   m.reasoning_effort_override, m.role_key
             FROM conversation_members m
             JOIN agents a ON a.id = m.agent_id
             """ + (conversationId is null ? "" : " WHERE m.conversation_id = $convId") + """
@@ -753,7 +756,7 @@ public sealed partial class AppDatabase
                    m.display_name, m.member_handle,
                    a.name, a.handle, a.color, a.driver, a.installed, a.enabled,
                    a.default_model, a.cli_default_model, a.auth_status,
-                   m.reasoning_effort_override
+                   m.reasoning_effort_override, m.role_key
             FROM conversation_members m
             JOIN agents a ON a.id = m.agent_id
             WHERE m.id = $id;
@@ -781,11 +784,11 @@ public sealed partial class AppDatabase
             INSERT INTO conversation_members (
                 id, conversation_id, agent_id, role_prompt, is_moderator, sort_order,
                 provider_session_id, last_seen_message_id, worktree_path, model_override,
-                reasoning_effort_override, display_name, member_handle
+                reasoning_effort_override, display_name, member_handle, role_key
             ) VALUES (
                 $id, $convId, $agentId, $rolePrompt, $isMod, $sortOrder,
                 $sessionId, $lastSeen, $worktree, $modelOverride,
-                $effortOverride, $displayName, $memberHandle
+                $effortOverride, $displayName, $memberHandle, $roleKey
             )
             ON CONFLICT(id) DO UPDATE SET
                 role_prompt = excluded.role_prompt,
@@ -793,7 +796,8 @@ public sealed partial class AppDatabase
                 model_override = excluded.model_override,
                 reasoning_effort_override = excluded.reasoning_effort_override,
                 display_name = excluded.display_name,
-                member_handle = excluded.member_handle;
+                member_handle = excluded.member_handle,
+                role_key = excluded.role_key;
             """;
         cmd.Parameters.AddWithValue("$id", member.Id);
         cmd.Parameters.AddWithValue("$convId", member.ConversationId);
@@ -808,13 +812,14 @@ public sealed partial class AppDatabase
         cmd.Parameters.AddWithValue("$effortOverride", member.ReasoningEffortOverride ?? string.Empty);
         cmd.Parameters.AddWithValue("$displayName", member.DisplayName ?? string.Empty);
         cmd.Parameters.AddWithValue("$memberHandle", member.MemberHandle ?? string.Empty);
+        cmd.Parameters.AddWithValue("$roleKey", member.RoleKey ?? string.Empty);
         cmd.ExecuteNonQuery();
     }
 
     public void UpdateMemberRuntime(string memberId, string? rolePrompt = null, bool? isModerator = null,
         string? providerSessionId = null, long? lastSeenMessageId = null, bool clearSession = false,
         string? modelOverride = null, string? displayName = null, string? memberHandle = null,
-        string? agentId = null, string? reasoningEffortOverride = null)
+        string? agentId = null, string? reasoningEffortOverride = null, string? roleKey = null)
     {
         lock (_writeLock)
         {
@@ -869,6 +874,11 @@ public sealed partial class AppDatabase
             {
                 sets.Add("member_handle = $memberHandle");
                 cmd.Parameters.AddWithValue("$memberHandle", memberHandle.Trim());
+            }
+            if (roleKey is not null)
+            {
+                sets.Add("role_key = $roleKey");
+                cmd.Parameters.AddWithValue("$roleKey", roleKey.Trim());
             }
             if (sets.Count == 0) return;
 
@@ -953,7 +963,8 @@ public sealed partial class AppDatabase
             AgentDefaultModel = r.GetString(18),
             AgentCliDefaultModel = r.GetString(19),
             AgentAuthStatus = r.GetString(20),
-            ReasoningEffortOverride = r.GetString(21)
+            ReasoningEffortOverride = r.GetString(21),
+            RoleKey = r.GetString(22)
         };
     }
 

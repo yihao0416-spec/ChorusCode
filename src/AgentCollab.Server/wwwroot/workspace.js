@@ -131,6 +131,52 @@ export function initWorkspace({ state, $, api, escapeHtml, showToast, showConfir
     return { name: room ? '会话' : policy ? '项目' : '全局', policy: room || policy || state.settings.permissionPolicy };
   }
 
+  function getPermissionState() {
+    const roomId = state.activeId || '';
+    const wsPath = path();
+    const curProj = project(wsPath);
+    return {
+      roomId,
+      workspacePath: wsPath,
+      roomPermission: roomId ? (permissions[roomId] || '') : '',
+      projectPermission: curProj?.permission || '',
+      globalPermission: state.settings.permissionPolicy || 'auto',
+      effectiveScope: scope()
+    };
+  }
+
+  async function setPermission(targetScope, policy) {
+    const clean = policy === 'safe' || policy === 'auto' ? policy : '';
+    if (targetScope === 'room' && state.activeId) {
+      const roomId = state.activeId;
+      await api(`/api/conversations/${roomId}/permission`, { method: 'PUT', body: JSON.stringify({ permission: clean }) });
+      permissions[roomId] = clean;
+    } else if (targetScope === 'project') {
+      const wsPath = path();
+      const curProj = project(wsPath);
+      const saved = await api('/api/preferences/project', {
+        method: 'PUT',
+        body: JSON.stringify({
+          workspacePath: wsPath,
+          agentId: curProj?.agentId || '',
+          model: curProj?.model || '',
+          permission: clean,
+          keepDrafts: !!curProj?.keepDrafts
+        })
+      });
+      projects.set(projectKey(wsPath), saved);
+    } else {
+      const nextPolicy = clean || 'auto';
+      const saved = await api('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ ...state.settings, permissionPolicy: nextPolicy })
+      });
+      state.settings = saved;
+    }
+    updatePermissionPills();
+    showToast('权限策略已更新，下一次调用起生效');
+  }
+
   function homeAgent() {
     const key = projectKey(state.heroWorkspace);
     if (key === activeProject) return '';
@@ -279,6 +325,6 @@ export function initWorkspace({ state, $, api, escapeHtml, showToast, showConfir
     finally { $('btnConfirmHandoff').disabled = false; }
   };
 
-  return { load, scope, project, homeAgent, configure, retry, handoff, persist, restore, saveDraft, path, draftRoomKey, projectKey,
+  return { load, scope, getPermissionState, setPermission, project, homeAgent, configure, retry, handoff, persist, restore, saveDraft, path, draftRoomKey, projectKey,
     relayStatus, relaySummary, updateRelay };
 }

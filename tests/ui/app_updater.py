@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.1.0"
+    assert corner.inner_text() == "v0.1.1"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
@@ -153,11 +153,50 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     assert page.locator("#settingUpdateCheckInterval").input_value() == "3600"
 
 
+def verify_permission_popover_only_controls_permissions(page: Page) -> None:
+    install_fixture(page)
+    captured = []
+
+    def handle_api(route):
+        req = route.request
+        if req.url.endswith("/api/settings") and req.method == "PUT":
+            body = req.post_data_json
+            captured.append(body)
+            route.fulfill(content_type="application/json", json=body)
+        else:
+            route.fallback()
+
+    page.route("http://chorus.fixture/api/**", handle_api)
+    page.evaluate("() => renderHeroState()")
+    pill = page.locator("#heroView [data-toggle-perm]")
+    assert pill.is_visible()
+    pill.click()
+
+    pop = page.locator("#permPopover")
+    assert pop.is_visible()
+    assert page.locator("#modalProject").is_hidden()
+    pop_text = pop.inner_text()
+    assert "安全审批" in pop_text and "完全访问" in pop_text, pop_text
+    assert "默认智能体" not in pop_text and "默认模型" not in pop_text and "草稿" not in pop_text, pop_text
+    assert pop.locator("select").count() == 0
+
+    pop.locator('[data-perm-pick="safe"]').click()
+    page.wait_for_function("() => document.getElementById('permPopover').hidden === true", timeout=2000)
+    assert len(captured) == 1 and captured[0]["permissionPolicy"] == "safe", captured
+    assert "安全审批" in pill.inner_text()
+
+    pill.click()
+    assert pop.is_visible()
+    page.keyboard.press("Escape")
+    assert pop.is_hidden()
+
+
 def main() -> None:
     tests = [
         verify_update_available_downloading_and_ready_states,
         verify_blocked_environment_shows_manual_download,
         verify_corner_version_badge_and_interval_setting,
+        verify_permission_popover_only_controls_permissions,
     ]
     failures = []
     with sync_playwright() as playwright:

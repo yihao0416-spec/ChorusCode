@@ -239,6 +239,8 @@ public static class ServerHost
 
         // ---- Teams (Built-in editable + Custom), Prompts, Rules, Files, Attachments, Stats ----
 
+        app.MapGet("/api/team-roles", () => Results.Ok(TeamRoleCatalog.All));
+
         app.MapGet("/api/presets", (AppDatabase db) => Results.Ok(GetMergedTeams(db)));
 
         app.MapPost("/api/presets", (CreatePresetRequest req, AppDatabase db) =>
@@ -251,7 +253,7 @@ public static class ServerHost
                 Description: req.Description?.Trim() ?? "",
                 GroupMode: GroupModes.IsValid(req.GroupMode) ? req.GroupMode : GroupModes.Mention,
                 UseWorktree: req.UseWorktree,
-                Roles: req.Roles ?? [],
+                Roles: NormalizePresetRoles(req.Roles),
                 IsCustom: true,
                 MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops)
             );
@@ -268,7 +270,7 @@ public static class ServerHost
                 Description: req.Description?.Trim() ?? "",
                 GroupMode: GroupModes.IsValid(req.GroupMode) ? req.GroupMode : GroupModes.Mention,
                 UseWorktree: req.UseWorktree,
-                Roles: req.Roles ?? [],
+                Roles: NormalizePresetRoles(req.Roles),
                 IsCustom: !IsBuiltInTeamId(id),
                 MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops)
             );
@@ -316,7 +318,7 @@ public static class ServerHost
                 if (agent is null)
                     return Results.Conflict(new { error = $"角色“{role.RoleTitle}”指定的智能体 {role.AgentId} 不可用或仅作模型提供方，请在团队设置中改选本地 CLI。" });
                 roles.Add(new CreateMemberInput(agent.Id, role.RolePrompt, role.IsModerator,
-                    role.ModelOverride, role.RoleTitle, role.Handle));
+                    role.ModelOverride, role.RoleTitle, role.Handle, RoleKey: role.RoleKey));
             }
             if (roles.Count == 0)
                 roles.Add(new CreateMemberInput(usableAgents[0].Id, IsModerator: true, DisplayName: usableAgents[0].Name));
@@ -890,6 +892,7 @@ public static class ServerHost
                 StringComparer.OrdinalIgnoreCase);
             var memberHandle = MakeUniqueMemberHandle(usedHandles, req.MemberHandle, agent.Handle);
             var latestMsgId = db.GetMessages(id, limit: 1, newestFirst: true).FirstOrDefault()?.Id ?? 0;
+            var resolvedRole = TeamRoleCatalog.Resolve(req.RoleKey, memberHandle, req.DisplayName);
             var member = db.UpsertMember(new ConversationMember
             {
                 Id = $"mem_{Guid.NewGuid():N}"[..16],
@@ -897,6 +900,7 @@ public static class ServerHost
                 AgentId = req.AgentId,
                 DisplayName = req.DisplayName?.Trim() ?? "",
                 MemberHandle = memberHandle,
+                RoleKey = resolvedRole?.Key ?? (req.RoleKey?.Trim() ?? ""),
                 RolePrompt = req.RolePrompt?.Trim() ?? "",
                 IsModerator = req.IsModerator,
                 ModelOverride = req.ModelOverride?.Trim() ?? "",
@@ -992,7 +996,8 @@ public static class ServerHost
                 displayName: nextDisplayName,
                 memberHandle: nextMemberHandle,
                 agentId: nextAgentId,
-                reasoningEffortOverride: nextEffortOverride
+                reasoningEffortOverride: nextEffortOverride,
+                roleKey: req.RoleKey is null ? null : (TeamRoleCatalog.FindByKey(req.RoleKey)?.Key ?? req.RoleKey.Trim())
             );
             if (req.IsModerator == true)
                 db.ClearOtherModerators(id, memberId);
@@ -1608,6 +1613,7 @@ public static class ServerHost
                 AgentId = agent.Id,
                 DisplayName = role.DisplayName?.Trim() ?? "",
                 MemberHandle = MakeUniqueMemberHandle(handles, role.MemberHandle, agent.Handle),
+                RoleKey = TeamRoleCatalog.Resolve(role.RoleKey, role.MemberHandle, role.DisplayName)?.Key ?? (role.RoleKey?.Trim() ?? ""),
                 RolePrompt = role.RolePrompt?.Trim() ?? "",
                 IsModerator = role.IsModerator,
                 ModelOverride = role.ModelOverride?.Trim() ?? "",
@@ -1684,6 +1690,50 @@ public static class ServerHost
         }
 
         return merged;
+    }
+
+    public static List<PresetRoleTemplate> NormalizePresetRoles(IReadOnlyList<PresetRoleTemplate>? roles)
+    {
+        if (roles is null || roles.Count == 0) return [];
+        var usedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var normalized = new List<PresetRoleTemplate>(roles.Count);
+        foreach (var role in roles)
+        {
+            if (role is null) continue;
+            var explicitBuiltIn = TeamRoleCatalog.FindByKey(role.RoleKey);
+            if (explicitBuiltIn is not null)
+            {
+                var handle = MakeUniqueMemberHandle(usedHandles, explicitBuiltIn.DefaultHandle, explicitBuiltIn.DefaultHandle);
+                var title = string.IsNullOrWhiteSpace(role.RoleTitle) ? explicitBuiltIn.Title : role.RoleTitle.Trim();
+                var prompt = string.IsNullOrWhiteSpace(role.RolePrompt) ? explicitBuiltIn.DefaultPrompt : role.RolePrompt.Trim();
+                normalized.Add(role with
+                {
+                    RoleKey = explicitBuiltIn.Key,
+                    RoleTitle = title,
+                    Handle = handle,
+                    RolePrompt = prompt
+                });
+                continue;
+            }
+
+            var inferred = TeamRoleCatalog.Resolve(null, role.Handle, role.RoleTitle);
+            var cleanHandle = MakeUniqueMemberHandle(usedHandles, role.Handle, inferred?.DefaultHandle ?? "member");
+            var legacyTitle = role.RoleTitle?.Trim() ?? "";
+            var legacyPrompt = role.RolePrompt?.Trim() ?? "";
+            if (inferred is not null)
+            {
+                if (string.IsNullOrWhiteSpace(legacyTitle)) legacyTitle = inferred.Title;
+                if (string.IsNullOrWhiteSpace(legacyPrompt)) legacyPrompt = inferred.DefaultPrompt;
+            }
+            normalized.Add(role with
+            {
+                RoleKey = inferred?.Key,
+                RoleTitle = legacyTitle,
+                Handle = cleanHandle,
+                RolePrompt = legacyPrompt
+            });
+        }
+        return normalized;
     }
 
     public static string MakeUniqueMemberHandle(HashSet<string> usedHandles, string? desired, string fallback)

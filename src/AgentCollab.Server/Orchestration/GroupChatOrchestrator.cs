@@ -113,19 +113,8 @@ public static partial class GroupChatRouter
         };
     }
 
-    public static int ResolveMemberStage(ConversationMember m)
-    {
-        if (m.IsModerator) return 0;
-        var sig = $"{m.EffectiveHandle} {m.DisplayName} {m.AgentHandle}".ToLowerInvariant();
-        if (sig.Contains("lead") || sig.Contains("coordinator") || sig.Contains("主持"))
-            return 0;
-        if (sig.Contains("architect") || sig.Contains("research") || sig.Contains("plan") || sig.Contains("架构") || sig.Contains("调研"))
-            return 1;
-        if (sig.Contains("review") || sig.Contains("audit") || sig.Contains("qa") || sig.Contains("test") ||
-            sig.Contains("审查") || sig.Contains("评审") || sig.Contains("测试") || sig.Contains("验收"))
-            return 3;
-        return 2;
-    }
+    public static int ResolveMemberStage(ConversationMember m) =>
+        TeamRoleCatalog.ResolveStage(m.RoleKey, m.EffectiveHandle, m.DisplayName, m.AgentHandle, m.IsModerator);
 
     private static ConversationMember? MatchMemberToken(string token, IReadOnlyList<ConversationMember> active, string speakerId, bool hasMemberIdMatch)
     {
@@ -1949,14 +1938,52 @@ public sealed partial class GroupChatOrchestrator
 
             if (conv.Kind == ConversationKinds.Group)
             {
-                var teammates = members
+                var teammateList = members
                     .Where(m => !m.Id.Equals(self.Id, StringComparison.OrdinalIgnoreCase))
-                    .Select(m => $"@{m.EffectiveHandle} ({m.EffectiveName}{(string.IsNullOrWhiteSpace(m.RolePrompt) ? "" : $": {m.RolePrompt}")})");
+                    .ToList();
+                var teammates = teammateList.Select(m =>
+                {
+                    var stageLabel = TeamRoleCatalog.StageLabelFor(GroupChatRouter.ResolveMemberStage(m));
+                    var desc = string.IsNullOrWhiteSpace(m.RolePrompt) ? "" : $": {m.RolePrompt}";
+                    return $"@{m.EffectiveHandle} ({m.EffectiveName} · {stageLabel}{desc})";
+                });
                 sb.AppendLine($"群聊成员：{string.Join("，", teammates)}");
                 sb.AppendLine($"当前协作模式：{conv.GroupMode}");
+
+                var earlyTarget = teammateList.FirstOrDefault(m => GroupChatRouter.ResolveMemberStage(m) == 2)
+                    ?? teammateList.FirstOrDefault(m => GroupChatRouter.ResolveMemberStage(m) == 1)
+                    ?? teammateList.FirstOrDefault();
+                var verifyTarget = teammateList.FirstOrDefault(m => GroupChatRouter.ResolveMemberStage(m) == 3 && !ReferenceEquals(m, earlyTarget))
+                    ?? teammateList.FirstOrDefault(m => !ReferenceEquals(m, earlyTarget));
+
+                var nextHandle = earlyTarget is not null ? $"@{earlyTarget.EffectiveHandle}" : "@handle";
+                var sameStagePeers = earlyTarget is null
+                    ? []
+                    : teammateList.Where(m => GroupChatRouter.ResolveMemberStage(m) == GroupChatRouter.ResolveMemberStage(earlyTarget)).Take(2).ToList();
+                var parallelExample = sameStagePeers.Count >= 2
+                    ? string.Join(", ", sameStagePeers.Select(m => $"@{m.EffectiveHandle}"))
+                    : (earlyTarget is not null && verifyTarget is not null
+                        ? $"@{earlyTarget.EffectiveHandle}, @{verifyTarget.EffectiveHandle}"
+                        : "@h1, @h2");
+                var pipelineExample = earlyTarget is not null && verifyTarget is not null
+                    ? $"@{earlyTarget.EffectiveHandle} -> @{verifyTarget.EffectiveHandle}"
+                    : "@h1 -> @h2";
+                var prematureReviewHint = earlyTarget is not null && verifyTarget is not null &&
+                    GroupChatRouter.ResolveMemberStage(earlyTarget) < 3 && GroupChatRouter.ResolveMemberStage(verifyTarget) == 3
+                    ? $"，不要在实现完成前同时点名 @{verifyTarget.EffectiveHandle}，避免未实现就被提前审查/验收"
+                    : "";
+
                 sb.AppendLine("调度协议（重要）：");
-                sb.AppendLine("- 若只需交由下一位成员执行，请在正文中用角色名/反引号提及他人，仅在回复末尾单独写 `<<<NEXT: @handle>>>`（例如先写 `<<<NEXT: @coder>>>`，不要同时直接 @coder 和 @reviewer，避免代码未实现就被提前评审）。");
-                sb.AppendLine("- 若确需多个同类角色并行，用 `<<<PARALLEL: @h1, @h2>>>`；若需严格按顺序接力（如先编码后评审），用 `<<<PIPELINE: @coder -> @reviewer>>>`。");
+                if (self.IsModerator && teammateList.Count > 0)
+                {
+                    var stageFlow = teammateList
+                        .GroupBy(GroupChatRouter.ResolveMemberStage)
+                        .OrderBy(g => g.Key)
+                        .Select(g => $"{TeamRoleCatalog.StageLabelFor(g.Key)}({string.Join(", ", g.Select(x => $"@{x.EffectiveHandle}"))})");
+                    sb.AppendLine($"- 当前可调度阶段：{string.Join(" → ", stageFlow)}");
+                }
+                sb.AppendLine($"- 若只需交由下一位成员执行，请在正文中用角色名/反引号提及他人，仅在回复末尾单独写 `<<<NEXT: @handle>>>`（例如先写 `<<<NEXT: {nextHandle}>>>`{prematureReviewHint}）。");
+                sb.AppendLine($"- 若确需多个同类角色并行，用 `<<<PARALLEL: {parallelExample}>>>`；若需严格按顺序接力（如先开发后验证），用 `<<<PIPELINE: {pipelineExample}>>>`。");
                 sb.AppendLine("- 若任务已最终收口无需继续接力，请在末尾写 `<<<DONE>>>` 或不要点名任何人。");
                 sb.AppendLine("- 若需派发独立后台子任务（可带独立 git worktree），可输出：`<<<DELEGATE agent=\"handle\" title=\"任务标题\" worktree=\"false\">>>任务详情<<<END_DELEGATE>>>`。");
             }

@@ -81,6 +81,7 @@ public sealed class ConversationMember
     public string ReasoningEffortOverride { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
     public string MemberHandle { get; set; } = string.Empty;
+    public string RoleKey { get; set; } = string.Empty;
 
     // Joined display fields from AgentConfig
     public string AgentName { get; set; } = string.Empty;
@@ -194,7 +195,8 @@ public sealed record PresetRoleTemplate(
     bool IsModerator,
     string? AgentId = null,
     string? ModelOverride = null,
-    string? Handle = null
+    string? Handle = null,
+    string? RoleKey = null
 );
 
 public sealed record TeamPreset(

@@ -91,6 +91,43 @@ public sealed class RoomAndLibraryHttpTests : IAsyncLifetime
         Assert.Equal(limit, (await created.Content.ReadFromJsonAsync<ConversationDetailDto>())!.Conversation.MaxAutoHops);
     }
 
+    [Fact]
+    public async Task TeamRolesCatalogAndDuplicateBuiltInRolesPersistAndLaunchWithUniqueHandles()
+    {
+        var catalog = await _client.GetFromJsonAsync<List<BuiltInTeamRole>>("/api/team-roles");
+        Assert.NotNull(catalog);
+        Assert.Equal(10, catalog!.Count);
+        Assert.Contains(catalog, r => r.Key == "designer" && r.Stage == 1 && r.DefaultHandle == "designer");
+
+        var createReq = new CreatePresetRequest("双编码交叉审查团队", "验证同岗位自动编号", GroupModes.Moderator, false,
+        [
+            new PresetRoleTemplate("", "", true, "available", RoleKey: "lead"),
+            new PresetRoleTemplate("", "", false, "available", RoleKey: "coder"),
+            new PresetRoleTemplate("", "", false, "available", RoleKey: "coder"),
+            new PresetRoleTemplate("", "只审并发与边界", false, "available", RoleKey: "reviewer")
+        ], 5);
+
+        using var postRes = await _client.PostAsJsonAsync("/api/presets", createReq);
+        postRes.EnsureSuccessStatusCode();
+        var saved = await postRes.Content.ReadFromJsonAsync<TeamPreset>();
+        Assert.NotNull(saved);
+        Assert.Equal(new[] { "lead", "coder", "coder-2", "reviewer" }, saved!.Roles.Select(r => r.Handle));
+        Assert.Equal(new[] { "lead", "coder", "coder", "reviewer" }, saved.Roles.Select(r => r.RoleKey));
+        Assert.Equal(new[] { "主持分工", "代码实现", "代码实现", "代码审查" }, saved.Roles.Select(r => r.RoleTitle));
+        Assert.False(string.IsNullOrWhiteSpace(saved.Roles[0].RolePrompt));
+        Assert.Equal("只审并发与边界", saved.Roles[3].RolePrompt);
+
+        using var launchRes = await _client.PostAsJsonAsync($"/api/teams/{saved.Id}/launch", new { workspacePath = _directory });
+        launchRes.EnsureSuccessStatusCode();
+        var detail = await launchRes.Content.ReadFromJsonAsync<ConversationDetailDto>();
+        Assert.NotNull(detail);
+        Assert.Equal(new[] { "lead", "coder", "coder-2", "reviewer" }, detail!.Members.Select(m => m.MemberHandle));
+        Assert.Equal(new[] { "lead", "coder", "coder", "reviewer" }, detail.Members.Select(m => m.RoleKey));
+
+        var reloadedMembers = new AppDatabase(_directory).GetMembers(detail.Conversation.Id);
+        Assert.Equal(new[] { "lead", "coder", "coder", "reviewer" }, reloadedMembers.Select(m => m.RoleKey));
+    }
+
     public async Task DisposeAsync()
     {
         _client.Dispose();

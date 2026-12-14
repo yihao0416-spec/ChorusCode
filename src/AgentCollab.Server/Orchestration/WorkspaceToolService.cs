@@ -959,9 +959,9 @@ public sealed partial class WorkspaceToolService
             IsBuiltIn: true,
             Roles:
             [
-                new("主持分工", "只负责理解需求、拆解步骤与汇总交付，不要直接大面积编写业务代码。先在回复末尾用 <<<NEXT: @coder>>> 仅调度 @coder 编码（或先 <<<NEXT: @reviewer>>> 之前绝对不要同时 @ 多个不同阶段角色，避免代码未实现就被提前评审）；待全部验证完成后在末尾写 <<<DONE>>>。", true, Handle: "lead"),
-                new("代码实现", "专注按方案高质量编码实现与缺陷修复；实现并自测完成后清晰列出改动文件，并在回复末尾写 <<<NEXT: @reviewer>>> 交由代码审查。", false, Handle: "coder"),
-                new("代码审查", "专注审查实际已落盘的代码改动、并发安全、架构合理性与构建测试；发现问题在末尾写 <<<NEXT: @coder>>> 打回修改，验证通过后在末尾写 <<<NEXT: @lead>>> 汇报交付。", false, Handle: "reviewer")
+                TeamRoleCatalog.CreatePresetRole("lead", isModerator: true),
+                TeamRoleCatalog.CreatePresetRole("coder"),
+                TeamRoleCatalog.CreatePresetRole("reviewer")
             ]
         ),
         FullStackTeam.Create()

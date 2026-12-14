@@ -195,4 +195,73 @@ public class GroupChatRoutingTests
         Assert.True(done.ExplicitlyDone);
         Assert.Empty(done.Stages);
     }
+
+    [Fact]
+    public void TeamRoleCatalog_HasTenBuiltInRolesAcrossFourExplicitStages()
+    {
+        var roles = TeamRoleCatalog.All;
+        Assert.Equal(10, roles.Count);
+        Assert.Equal(roles.Count, roles.Select(r => r.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(roles.Count, roles.Select(r => r.DefaultHandle).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.All(roles, r =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(r.Title));
+            Assert.False(string.IsNullOrWhiteSpace(r.DefaultPrompt));
+            Assert.InRange(r.Stage, 0, 3);
+        });
+        Assert.Equal(0, TeamRoleCatalog.FindByKey("lead")!.Stage);
+        Assert.Equal(1, TeamRoleCatalog.FindByKey("pm")!.Stage);
+        Assert.Equal(1, TeamRoleCatalog.FindByKey("architect")!.Stage);
+        Assert.Equal(1, TeamRoleCatalog.FindByKey("designer")!.Stage);
+        Assert.Equal(2, TeamRoleCatalog.FindByKey("coder")!.Stage);
+        Assert.Equal(2, TeamRoleCatalog.FindByKey("frontend")!.Stage);
+        Assert.Equal(2, TeamRoleCatalog.FindByKey("backend")!.Stage);
+        Assert.Equal(2, TeamRoleCatalog.FindByKey("devops")!.Stage);
+        Assert.Equal(3, TeamRoleCatalog.FindByKey("reviewer")!.Stage);
+        Assert.Equal(3, TeamRoleCatalog.FindByKey("qa")!.Stage);
+    }
+
+    [Fact]
+    public void ResolveMemberStage_UsesBuiltInRoleCatalogAndGatesDesignerBeforeImplementerAndQa()
+    {
+        var members = new List<ConversationMember>
+        {
+            new() { Id = "m_lead", AgentId = "agy", AgentHandle = "agy", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true, AgentEnabled = true },
+            new() { Id = "m_des", AgentId = "dsh", AgentHandle = "dsh", RoleKey = "designer", DisplayName = "UI / 交互设计", MemberHandle = "designer-2", AgentEnabled = true },
+            new() { Id = "m_pm", AgentId = "codex", AgentHandle = "codex", RoleKey = "pm", DisplayName = "产品需求", MemberHandle = "pm", AgentEnabled = true },
+            new() { Id = "m_fe", AgentId = "codex", AgentHandle = "codex", RoleKey = "frontend", DisplayName = "前端开发", MemberHandle = "frontend", AgentEnabled = true },
+            new() { Id = "m_qa", AgentId = "claude", AgentHandle = "claude", RoleKey = "qa", DisplayName = "测试验证", MemberHandle = "qa", AgentEnabled = true }
+        };
+
+        Assert.Equal(0, GroupChatRouter.ResolveMemberStage(members[0]));
+        Assert.Equal(1, GroupChatRouter.ResolveMemberStage(members[1]));
+        Assert.Equal(1, GroupChatRouter.ResolveMemberStage(members[2]));
+        Assert.Equal(2, GroupChatRouter.ResolveMemberStage(members[3]));
+        Assert.Equal(3, GroupChatRouter.ResolveMemberStage(members[4]));
+
+        var conv = new Conversation { Kind = ConversationKinds.Group, GroupMode = GroupModes.Moderator, MaxAutoHops = 5 };
+        var plan = GroupChatRouter.ResolveFollowUpPlan(conv, members, "m_lead", "先请 @designer-2 出交互稿，再由 @frontend 实现，最后 @qa 验收。", 1);
+        Assert.Single(plan.Stages);
+        Assert.Equal(["m_des"], plan.Stages[0].Select(m => m.Id).ToArray());
+    }
+
+    [Fact]
+    public void BuildMemberPrompt_UsesActualRoomHandlesInsteadOfHardcodedCoder()
+    {
+        var members = new List<ConversationMember>
+        {
+            new() { Id = "m_lead", AgentId = "agy", AgentName = "AGY", AgentHandle = "agy", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true, RolePrompt = "按阶段调度。" },
+            new() { Id = "m_fe", AgentId = "codex", AgentName = "Codex", AgentHandle = "codex", RoleKey = "frontend", DisplayName = "前端开发", MemberHandle = "frontend", RolePrompt = "实现页面。" },
+            new() { Id = "m_qa", AgentId = "claude", AgentName = "Claude", AgentHandle = "claude", RoleKey = "qa", DisplayName = "测试验证", MemberHandle = "qa", RolePrompt = "测试回归。" }
+        };
+        var conv = new Conversation { Id = "c1", Kind = ConversationKinds.Group, GroupMode = GroupModes.Moderator, MaxAutoHops = 4 };
+        var msg = new ChatMessage { Id = 1, SenderType = "user", Content = "优化首页" };
+
+        var prompt = GroupChatOrchestrator.BuildMemberPrompt(conv, members, members[0], [msg], freshSession: true);
+
+        Assert.DoesNotContain("@coder", prompt);
+        Assert.Contains("当前可调度阶段：开发与落地(@frontend) → 审查与验收(@qa)", prompt);
+        Assert.Contains("<<<NEXT: @frontend>>>", prompt);
+        Assert.Contains("<<<PIPELINE: @frontend -> @qa>>>", prompt);
+    }
 }

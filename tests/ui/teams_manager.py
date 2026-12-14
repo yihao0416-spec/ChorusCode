@@ -314,8 +314,69 @@ def verify_duplicate_team_ux(page: Page) -> None:
     assert post_count_after == post_count_before
 
 
+def verify_builtin_role_catalog_dropdown_and_prompts(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("openTeamsModal('team_moderator_core')")
+    expect(page.locator("#modalTeams")).to_be_visible()
+
+    # 1. Free-text roleTitle / handle inputs are gone; built-in role select + read-only handle badge are rendered
+    assert page.locator("#teamMembersEditor [data-slot-title]").count() == 0
+    assert page.locator("#teamMembersEditor [data-slot-handle]").count() == 0
+    slots = page.locator("#teamMembersEditor .team-role-slot")
+    assert slots.count() == 3
+    assert [slots.nth(i).locator("[data-slot-role]").input_value() for i in range(3)] == ["lead", "architect", "coder"]
+    assert [slots.nth(i).locator("[data-slot-handle-badge]").inner_text() for i in range(3)] == ["@lead", "@architect", "@coder"]
+
+    # 2. Clicking '+ 添加角色' adds an unused built-in role with default prompt and handle
+    page.locator("#btnAddTeamRoleSlot").click()
+    assert slots.count() == 4
+    fourth_role = slots.nth(3).locator("[data-slot-role]").input_value()
+    assert fourth_role == "reviewer"
+    assert slots.nth(3).locator("[data-slot-handle-badge]").inner_text() == "@reviewer"
+    reviewer_default = page.evaluate("state.roleCatalog.find(r => r.key === 'reviewer').defaultPrompt")
+    assert slots.nth(3).locator("[data-slot-prompt]").input_value() == reviewer_default
+    expect(slots.nth(3).locator("[data-slot-prompt-reset]")).to_be_hidden()
+
+    # 3. Switching an uncustomized role automatically updates its default prompt & handle badge; duplicate roles auto-number
+    fourth_trigger = slots.nth(3).locator(".cselect-wrap:has([data-slot-role]) .cselect-trigger")
+    fourth_trigger.click()
+    page.locator(".cselect-menu [role=option]").filter(has_text="代码实现").click()
+    assert slots.nth(3).locator("[data-slot-role]").input_value() == "coder"
+    assert slots.nth(3).locator("[data-slot-handle-badge]").inner_text() == "@coder-2"
+    coder_default = page.evaluate("state.roleCatalog.find(r => r.key === 'coder').defaultPrompt")
+    assert slots.nth(3).locator("[data-slot-prompt]").input_value() == coder_default
+    expect(slots.nth(3).locator("[data-slot-prompt-reset]")).to_be_hidden()
+
+    # 4. Customizing prompt reveals '恢复默认' and protects user text when switching role; clicking reset restores default
+    slots.nth(3).locator("[data-slot-prompt]").fill("我的自定义岗位要求")
+    expect(slots.nth(3).locator("[data-slot-prompt-reset]")).to_be_visible()
+
+    fourth_trigger.click()
+    page.locator(".cselect-menu [role=option]").filter(has_text="测试验证").click()
+    assert slots.nth(3).locator("[data-slot-role]").input_value() == "qa"
+    assert slots.nth(3).locator("[data-slot-handle-badge]").inner_text() == "@qa"
+    assert slots.nth(3).locator("[data-slot-prompt]").input_value() == "我的自定义岗位要求"
+    expect(slots.nth(3).locator("[data-slot-prompt-reset]")).to_be_visible()
+
+    slots.nth(3).locator("[data-slot-prompt-reset]").click()
+    qa_default = page.evaluate("state.roleCatalog.find(r => r.key === 'qa').defaultPrompt")
+    assert slots.nth(3).locator("[data-slot-prompt]").input_value() == qa_default
+    expect(slots.nth(3).locator("[data-slot-prompt-reset]")).to_be_hidden()
+
+    # 5. Saved payload includes roleKey, canonical roleTitle, and deduplicated handle
+    collected = page.evaluate("collectRoleSlotsFrom(document.getElementById('teamMembersEditor'), 'team')")
+    assert collected[3]["roleKey"] == "qa"
+    assert collected[3]["roleTitle"] == "测试验证"
+    assert collected[3]["handle"] == "qa"
+
+
 def main() -> None:
-    tests = [verify_teams_modal_layout_and_scroll, verify_full_stack_draft_mode, verify_duplicate_team_ux]
+    tests = [
+        verify_teams_modal_layout_and_scroll,
+        verify_full_stack_draft_mode,
+        verify_duplicate_team_ux,
+        verify_builtin_role_catalog_dropdown_and_prompts,
+    ]
     failures = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="msedge")

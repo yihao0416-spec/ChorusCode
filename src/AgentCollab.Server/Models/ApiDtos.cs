@@ -35,7 +35,8 @@ public sealed record CreateMemberInput(
     string? ModelOverride = null,
     string? DisplayName = null,
     string? MemberHandle = null,
-    string? ReasoningEffortOverride = null
+    string? ReasoningEffortOverride = null,
+    string? RoleKey = null
 );
 
 public sealed record UpdateConversationRequest(
@@ -52,7 +53,8 @@ public sealed record AddMemberRequest(
     string? ModelOverride = null,
     string? DisplayName = null,
     string? MemberHandle = null,
-    string? ReasoningEffortOverride = null
+    string? ReasoningEffortOverride = null,
+    string? RoleKey = null
 );
 
 public sealed record UpdateMemberRequest(
@@ -63,7 +65,8 @@ public sealed record UpdateMemberRequest(
     string? DisplayName = null,
     string? MemberHandle = null,
     string? AgentId = null,
-    string? ReasoningEffortOverride = null
+    string? ReasoningEffortOverride = null,
+    string? RoleKey = null
 );
 
 public sealed record SendMessageRequest(

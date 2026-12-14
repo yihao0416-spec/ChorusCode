@@ -2894,6 +2894,34 @@ body.compact-messages .msg-body {
 .team-slot-head .input-compact {
   min-width: 0;
 }
+.team-slot-head .cselect-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.team-slot-handle-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.team-slot-prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.team-slot-prompt-row .input-compact {
+  flex: 1;
+  min-width: 0;
+}
+.team-slot-prompt-reset {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .team-slot-del {
   padding: 2px 7px;
   flex-shrink: 0;
@@ -5881,6 +5909,131 @@ body.compact-messages .msg-body {
   height: 5px;
   border-radius: 50%;
   background: #22d3ee;
+}
+
+/* Lightweight Permission Strategy Popover */
+.perm-popover {
+  position: fixed;
+  z-index: 9400;
+  width: min(356px, calc(100vw - 24px));
+  padding: 10px;
+  border-radius: 14px;
+  background: rgba(15, 19, 31, 0.98);
+  backdrop-filter: blur(22px);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+.perm-popover[hidden] { display: none; }
+.perm-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 6px 8px;
+}
+.perm-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.perm-scope-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.perm-scope-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.perm-scope-tab:hover { color: var(--text-secondary); }
+.perm-scope-tab.active {
+  background: rgba(99, 102, 241, 0.22);
+  color: #e0e7ff;
+}
+.perm-opt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.perm-opt-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.perm-opt-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+.perm-opt-btn.selected {
+  background: rgba(99, 102, 241, 0.12);
+  border-color: rgba(129, 140, 248, 0.3);
+}
+.perm-opt-icon {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.perm-opt-btn.selected .perm-opt-icon {
+  color: #c7d2fe;
+}
+.perm-opt-main {
+  min-width: 0;
+  flex: 1;
+}
+.perm-opt-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.perm-opt-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.perm-opt-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.perm-opt-desc {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+.perm-opt-check {
+  font-size: 12.5px;
+  color: #a5b4fc;
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
 }
 
 /* Unified in-app confirmation modal layered above all secondary modals */
