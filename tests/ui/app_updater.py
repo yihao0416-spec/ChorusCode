@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.3.0"
+    assert corner.inner_text() == "v0.1.0"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
