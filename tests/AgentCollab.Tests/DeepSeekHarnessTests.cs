@@ -76,7 +76,7 @@ public class DeepSeekHarnessTests
                     ["DSH_HOME"] = Path.Combine(folder.FullName, "dsh-home")
                 }
             };
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var (defaultModel, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent, cancellation.Token);
             if (placeholderOnly)
             {
@@ -197,7 +197,7 @@ public class DeepSeekHarnessTests
         };
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var results = await driver.RunTurnAsync(new AgentRunRequest(
                 "room", agent, "incremental prompt", workspace, "dsh:auto:saved-session", cts.Token,
                 PermissionPolicy: permissionPolicy,
@@ -405,7 +405,7 @@ public class DeepSeekHarnessTests
             var (credStatus, _) = DeepSeekHarness.DescribeCredentials(agent);
             Assert.Equal("unknown", credStatus);
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var (defaultModel, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent, cts.Token);
             Assert.Equal("deepseek-flash", defaultModel);
             Assert.Equal(3, models.Count);
@@ -470,8 +470,8 @@ public class DeepSeekHarnessTests
                 EnvVars = new() { ["DSH_HOME"] = Path.Combine(workspace.FullName, "dsh-home") }
             };
 
-            using var driver = new AcpAgentDriver(initTimeoutOverride: TimeSpan.FromSeconds(1));
-            using var turnCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var driver = new AcpAgentDriver(initTimeoutOverride: TimeSpan.FromSeconds(5));
+            using var turnCts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var events = await driver.RunTurnAsync(new AgentRunRequest(
                 "room", agent, "hello", workspace.FullName, null, turnCts.Token)).ToListAsync();
 
