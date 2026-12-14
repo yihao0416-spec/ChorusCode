@@ -262,11 +262,11 @@
               </button>
               <button id="groupBannerWtBtn" class="wt-pill-btn" type="button" title="切换是否使用 Git Worktree 隔离分支">💻 本地目录</button>
               <span id="groupWsLockHint" class="ws-lock-hint" hidden>🔒 已锁定</span>
-              <button id="groupBannerMeta" class="group-banner-meta btn btn-ghost btn-xs" aria-expanded="false" aria-controls="groupBannerRoster" type="button" title="展开成员与模型"></button>
+              <span id="groupBannerMeta" class="group-banner-meta"></span>
               <span id="groupActiveNames" class="group-banner-meta"></span>
               <span id="groupDraftBadge" class="group-draft-badge" hidden>草稿 · 发送首条消息后创建房间</span>
             </div>
-            <div id="groupBannerRoster" class="group-banner-roster" hidden></div>
+            <div id="groupBannerRoster" class="group-banner-roster"></div>
           </div>
           <div class="timeline-stage-shell">
             <div id="floatingDispatchDock" class="floating-dispatch-dock" hidden>
@@ -805,7 +805,7 @@
           <button class="settings-nav-item active" data-settings-tab="general" type="button">通用与关闭</button>
           <button class="settings-nav-item" data-settings-tab="appearance" type="button">外观与交互</button>
           <button class="settings-nav-item" data-settings-tab="agents" type="button">本机智能体</button>
-          <button class="settings-nav-item" data-settings-tab="relays" type="button">AI 中转站</button>
+          <button class="settings-nav-item" data-settings-tab="relays" type="button">模型提供方</button>
           <button class="settings-nav-item" data-settings-tab="orchestration" type="button">协同默认规则</button>
           <button class="settings-nav-item" data-settings-tab="about" type="button">关于与存储</button>
         </nav>
@@ -992,25 +992,35 @@
           </div>
 
           <div id="settingsTabRelays" class="settings-pane">
-            <div class="settings-group-title">AI 中转站 · OpenAI 兼容 API</div>
-            <p class="rc-desc">每个中转站独立保存一组 API 端点和密钥，不需要安装本机 CLI。</p>
+            <div class="settings-group-title">模型提供方（供本地 CLI 借用外部模型）</div>
+            <p class="rc-desc">在此配置外部 API 提供方（名称、协议、端点与密钥）。在单聊或团队中选定本地 CLI 智能体后，可在其模型列表中直接借用对应兼容协议的模型，完整保留本地文件读写与终端工具能力。</p>
             <form id="relayForm" class="relay-form">
-              <label class="relay-field" for="relayEndpoint">API 端点地址
-                <input id="relayEndpoint" class="input-compact" type="url" required autocomplete="url" aria-describedby="relayEndpointHint" placeholder="https://relay.example.com/v1" />
-              </label>
-              <div id="relayEndpointHint" class="rc-desc">可填写 Base URL 或完整的 /chat/completions 地址。</div>
+              <div class="relay-grid">
+                <label class="relay-field" for="relayProtocol">接口协议
+                  <select id="relayProtocol" class="select-full">
+                    <option value="openai-responses">OpenAI Responses</option>
+                    <option value="openai-completions" selected>OpenAI Chat</option>
+                    <option value="anthropic-messages">Anthropic Messages</option>
+                    <option value="gemini">Gemini API</option>
+                  </select>
+                </label>
+                <label class="relay-field" for="relayEndpoint">API 端点地址
+                  <input id="relayEndpoint" class="input-compact" type="url" required autocomplete="url" aria-describedby="relayEndpointHint" placeholder="https://relay.example.com/v1" />
+                </label>
+              </div>
+              <div id="relayEndpointHint" class="rc-desc">可填写 Base URL 或完整接口路径（系统会按所选协议自动规范化）。</div>
               <label class="relay-field" for="relayApiKey">API Key
                 <div class="relay-key-row">
-                  <input id="relayApiKey" class="input-compact" type="password" autocomplete="off" placeholder="粘贴该端点对应的 API Key" />
+                  <input id="relayApiKey" class="input-compact" type="password" autocomplete="off" placeholder="粘贴该提供方对应的 API Key" />
                   <button id="btnToggleRelayKey" class="btn btn-ghost btn-xs input-eye-btn" title="显示 / 隐藏 API Key" type="button">👁</button>
                 </div>
               </label>
               <div class="rc-desc">密钥在本地加密保存；仅在服务不要求鉴权时留空。</div>
               <div class="relay-grid">
-                <label class="relay-field" for="relayName">显示名称（选填）
-                  <input id="relayName" class="input-compact" placeholder="默认使用端点域名" />
+                <label class="relay-field" for="relayName">提供方名称（选填）
+                  <input id="relayName" class="input-compact" placeholder="留空默认使用域名" />
                 </label>
-                <label class="relay-field" for="relayHandle">@Handle 别名（选填）
+                <label class="relay-field" for="relayHandle">标识别名（选填）
                   <input id="relayHandle" class="input-compact" placeholder="默认按名称或域名生成" />
                 </label>
               </div>
@@ -1022,18 +1032,18 @@
                   </select>
                 </label>
                 <label class="relay-field" for="relayModel">模型 ID（支持直接填写）
-                  <input id="relayModel" class="input-compact" placeholder="例如 gpt-4o / deepseek-chat，留空则自动选取" />
+                  <input id="relayModel" class="input-compact" placeholder="填写模型 ID，留空则自动选取" />
                 </label>
               </div>
               <div class="relay-form-actions">
                 <button id="btnProbeRelayModels" class="btn btn-secondary btn-xs" type="button">🔄 拉取模型</button>
                 <button id="btnTestRelayConn" class="btn btn-ghost btn-xs" type="button">⚡ 测试连接</button>
-                <button id="btnAddRelay" class="btn btn-primary btn-xs" type="submit">添加中转站</button>
+                <button id="btnAddRelay" class="btn btn-primary btn-xs" type="submit">添加模型提供方</button>
               </div>
               <div id="relayFormStatus" class="rc-desc relay-form-status" role="status"></div>
             </form>
-            <div class="settings-group-title">已保存的中转站</div>
-            <p id="relayEmpty" class="rc-desc">尚未添加中转站。填入上方端点和对应密钥即可开始。</p>
+            <div class="settings-group-title">已配置的模型提供方</div>
+            <p id="relayEmpty" class="rc-desc">尚未添加外部模型提供方。填入上方协议、端点和密钥即可让兼容的本地 CLI 借用。</p>
             <div id="relayManagerList" class="agent-manager-list"></div>
           </div>
 

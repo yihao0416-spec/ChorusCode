@@ -13,7 +13,8 @@ public sealed record UpsertAgentRequest(
     bool Enabled = true,
     string? CustomBaseUrl = null,
     string? CustomApiKey = null,
-    Dictionary<string, string>? EnvVars = null
+    Dictionary<string, string>? EnvVars = null,
+    string? Protocol = null
 );
 
 public sealed record CreateConversationRequest(
@@ -447,12 +448,14 @@ public sealed record SseEvent(
 public sealed record ProbeRelayModelsRequest(
     string CustomBaseUrl,
     string? CustomApiKey = null,
-    string? AgentId = null
+    string? AgentId = null,
+    string? Protocol = null
 );
 
 public sealed record TestRelayConnectionRequest(
     string CustomBaseUrl,
     string? CustomApiKey = null,
     string? Model = null,
-    string? AgentId = null
+    string? AgentId = null,
+    string? Protocol = null
 );

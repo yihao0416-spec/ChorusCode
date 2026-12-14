@@ -606,8 +606,18 @@ public static partial class CliModelDiscoveryService
     internal static async Task<(List<AgentModelOption> Models, string Status, string? SuggestedEndpoint)> ProbeRelayModelsAsync(AgentConfig agent, CancellationToken ct)
     {
         var models = new List<AgentModelOption>();
-        if (!OpenAiCompatibleDriver.TryGetEndpoints(agent.CustomBaseUrl, out _, out var urls))
+        var protocol = ModelProviderProtocols.Normalize(agent.Protocol);
+        List<Uri> urls;
+        if (protocol == ModelProviderProtocols.OpenAiCompletions)
+        {
+            if (!OpenAiCompatibleDriver.TryGetEndpoints(agent.CustomBaseUrl, out _, out urls))
+                return (models, "API 端点地址无效。", null);
+        }
+        else if (!ModelProviderRouting.TryNormalizeEndpoints(agent.CustomBaseUrl, protocol, out _, out urls, out _))
+        {
             return (models, "API 端点地址无效。", null);
+        }
+
         var failures = new List<string>();
         string? suggestedRedirect = null;
         foreach (var url in urls)
@@ -616,7 +626,26 @@ public static partial class CliModelDiscoveryService
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, url);
                 if (!string.IsNullOrWhiteSpace(agent.CustomApiKey))
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agent.CustomApiKey);
+                {
+                    if (protocol == ModelProviderProtocols.AnthropicMessages)
+                    {
+                        req.Headers.TryAddWithoutValidation("x-api-key", agent.CustomApiKey);
+                        req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                    }
+                    else if (protocol == ModelProviderProtocols.Gemini)
+                    {
+                        req.Headers.TryAddWithoutValidation("x-goog-api-key", agent.CustomApiKey);
+                    }
+                    else
+                    {
+                        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agent.CustomApiKey);
+                    }
+                }
+                else if (protocol == ModelProviderProtocols.AnthropicMessages)
+                {
+                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                }
+
                 using var response = await RelayHttp.SendAsync(req, ct);
                 if (!response.IsSuccessStatusCode)
                 {
@@ -646,8 +675,13 @@ public static partial class CliModelDiscoveryService
                         var value = item;
                         if (item.ValueKind == JsonValueKind.Object && !item.TryGetProperty("id", out value) &&
                             !item.TryGetProperty("name", out value)) continue;
-                        if (value.ValueKind == JsonValueKind.String && value.GetString()?.Trim() is { Length: > 0 } id)
-                            AddIfMissing(models, id, id, "custom-endpoint");
+                        if (value.ValueKind == JsonValueKind.String && value.GetString()?.Trim() is { Length: > 0 } rawId)
+                        {
+                            var id = protocol == ModelProviderProtocols.Gemini && rawId.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
+                                ? rawId["models/".Length..]
+                                : rawId;
+                            if (id.Length > 0) AddIfMissing(models, id, id, "custom-endpoint");
+                        }
                     }
                 }
                 if (models.Count > 0) return (models, $"API 返回 {models.Count} 个模型", null);

@@ -735,8 +735,10 @@ public sealed partial class GroupChatOrchestrator
         if (useAlternate)
         {
             var selected = _db.GetAgent(string.IsNullOrWhiteSpace(agentId) ? target.AgentId : agentId);
-            if (selected is not { Enabled: true, Installed: true } || !_drivers.ContainsKey(selected.Driver))
-                throw new InvalidOperationException("所选智能体不可用，请重新选择。");
+            if (selected is not { Enabled: true, Installed: true } ||
+                selected.Driver == AgentDriverType.OpenAiCompatible ||
+                !_drivers.ContainsKey(selected.Driver))
+                throw new InvalidOperationException("所选智能体不可用或仅作模型提供方，请选择本地 CLI 智能体。");
             // This member is a detached DB projection. Keep the role and isolate the temporary provider session.
             if (string.IsNullOrEmpty(target.DisplayName) && selected.Id != target.AgentId) target.DisplayName = target.AgentName;
             target.AgentId = selected.Id;
@@ -790,21 +792,43 @@ public sealed partial class GroupChatOrchestrator
             Func<string, long, string, RunProgress>? advance = null;
             if (pending != null && pending.ParentId == triggerId && pending.Hop == hopDepth &&
                 pending.Stages.FirstOrDefault()?.Contains(member.Id) == true)
-                advance = TrackStage(conv, members, pending, returnToModerator: false);
+            {
+                RefreshAutoHopLimit(conv);
+                advance = TrackStage(conv, members, pending, AutoHopLimits.Allows(conv.MaxAutoHops, pending.Hop + 1));
+            }
             var reply = await RunMemberTurnAsync(conv, members, member, hopDepth, triggerId, cts.Token, useAlternate, advance);
             completedNormally = reply?.Status == MessageStatuses.Completed && !cts.IsCancellationRequested;
+            if (completedNormally && reply is not null)
+                await TriggerDelegationsFromReplyAsync(conv, reply.SenderAgentId, reply.Content, cts.Token);
             if (advance != null && _db.GetRunProgress(conv.Id) is { } updated)
             {
-                var reason = cts.IsCancellationRequested ? "cancelled" : !completedNormally ? "failed"
-                    : updated.Stages.Count > 0 ? "paused" : updated.Reason == "done" ? "done" : "completed";
-                SaveProgress(conv.Id, updated with { Reason = reason });
-                completedNormally &= updated.Stages.Count == 0;
+                if (completedNormally && updated.Stages.Count > 0)
+                {
+                    var rootTrigger = _db.GetMessage(updated.TriggerId) ?? _db.GetMessage(triggerId);
+                    if (rootTrigger is not null)
+                    {
+                        completedNormally = await RunWavesAsync(conv, members, rootTrigger, cts.Token, resume: updated);
+                    }
+                    else
+                    {
+                        SaveProgress(conv.Id, updated with { Reason = "paused" });
+                        completedNormally = false;
+                    }
+                }
+                else
+                {
+                    var reason = cts.IsCancellationRequested ? "cancelled" : !completedNormally ? "failed"
+                        : updated.Reason == "done" ? "done" : "completed";
+                    SaveProgress(conv.Id, updated with { Reason = reason });
+                }
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { InsertAndPublishSystem(conv.Id, "重试中断", ex.Message); }
         finally
         {
+            if (!completedNormally && _db.GetRunProgress(conv.Id) is { Reason: "running" } runningProgress)
+                SaveProgress(conv.Id, runningProgress with { Reason = cts.IsCancellationRequested ? "cancelled" : "failed" });
             EndRun(conv.Id, cts);
             var kickedNext = TryKickoffNextQueued(conv.Id, completedNormally);
             if (completedNormally && !kickedNext && _notifyAsync is not null)
@@ -1174,11 +1198,16 @@ public sealed partial class GroupChatOrchestrator
         AgentConfig? agent = !string.IsNullOrWhiteSpace(req.AgentId)
             ? _db.GetAgent(req.AgentId)
             : members.Select(m => _db.GetAgent(m.AgentId))
-                .FirstOrDefault(a => a is { Enabled: true, Installed: true });
+                .FirstOrDefault(a => a is { Enabled: true, Installed: true } && a.Driver != AgentDriverType.OpenAiCompatible);
 
-        agent ??= _db.GetAgents().FirstOrDefault(a => a is { Enabled: true, Installed: true });
+        agent ??= _db.GetAgents().FirstOrDefault(a => a is { Enabled: true, Installed: true } && a.Driver != AgentDriverType.OpenAiCompatible);
+        if (agent is not null && agent.Driver == AgentDriverType.OpenAiCompatible)
+            throw new InvalidOperationException("模型提供方不能直接生成总结，请选择本地 CLI 智能体。");
         if (agent is null || !_drivers.TryGetValue(agent.Driver, out var driver))
             throw new InvalidOperationException("没有可用的本地智能体来生成总结。");
+
+        var resolvedAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, null, _db.GetAgent, out var sumProvErr, out _)
+            ?? throw new InvalidOperationException(sumProvErr ?? "模型提供方配置异常。");
 
         var msgs = _db.GetMessages(conversationId).Where(m => m.SenderType != "system").TakeLast(24).ToList();
         var workDir = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
@@ -1213,7 +1242,7 @@ public sealed partial class GroupChatOrchestrator
         var output = new StringBuilder();
         var runReq = new AgentRunRequest(
             ConversationId: $"{conversationId}:summary",
-            Agent: agent,
+            Agent: resolvedAgent,
             Prompt: sb.ToString(),
             WorkingDirectory: workDir,
             ProviderSessionId: null,
@@ -1221,7 +1250,7 @@ public sealed partial class GroupChatOrchestrator
             PermissionPolicy: PermissionPolicies.Safe
         );
 
-        var redaction = CredentialRedactor.For(agent);
+        var redaction = CredentialRedactor.For(resolvedAgent);
         var carry = new StringBuilder();
         await foreach (var rawEvent in driver.RunTurnAsync(runReq))
         {
@@ -1279,6 +1308,8 @@ public sealed partial class GroupChatOrchestrator
             ?? throw new InvalidOperationException("源会话不存在。");
         var targetAgent = _db.GetAgent(req.TargetAgentId)
             ?? throw new InvalidOperationException("目标智能体不存在。");
+        if (targetAgent.Driver == AgentDriverType.OpenAiCompatible)
+            throw new InvalidOperationException("模型提供方不能作为接力目标智能体，请选择本地 CLI 智能体。");
         if (!targetAgent.Installed || !targetAgent.Enabled || !_drivers.ContainsKey(targetAgent.Driver))
             throw new InvalidOperationException("目标智能体不可用，请重新选择。");
         var attachments = SelectHandoffAttachments(source, req.AttachmentIds);
@@ -1600,6 +1631,24 @@ public sealed partial class GroupChatOrchestrator
         CancellationToken ct, bool temporaryProvider = false, Func<string, long, string, RunProgress>? advance = null)
     {
         var agent = _db.GetAgent(member.AgentId);
+        if (agent is not null && agent.Driver == AgentDriverType.OpenAiCompatible)
+        {
+            var providerErrMsg = _db.InsertMessage(new ChatMessage
+            {
+                ConversationId = conv.Id,
+                SenderType = "agent",
+                SenderAgentId = member.AgentId,
+                SenderName = member.AgentName,
+                SenderColor = member.AgentColor,
+                Content = $"[不可用] 「{agent.Name}」是模型提供方，不能直接作为执行智能体；请将该角色切换为本地 CLI 智能体（如 Codex CLI、Claude Code、DeepSeek Harness 等），并在模型列表中选用此提供方的模型。",
+                Status = MessageStatuses.Error,
+                HopDepth = hopDepth,
+                ParentMessageId = parentMessageId,
+                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
+            });
+            _bus.Publish(conv.Id, "message_completed", providerErrMsg);
+            return null;
+        }
         if (agent is null || !agent.Enabled || !agent.Installed || !_drivers.TryGetValue(agent.Driver, out var driver))
         {
             var errMsg = _db.InsertMessage(new ChatMessage
@@ -1641,10 +1690,25 @@ public sealed partial class GroupChatOrchestrator
             freshPrompt = BuildMemberPrompt(conv, allMembers, member, history, _promptExtensions, rules, freshSession: true);
             if (string.IsNullOrEmpty(member.ProviderSessionId)) prompt = freshPrompt;
         }
-        var effectiveAgent = agent.WithModelOverride(member.ModelOverride);
-        var modelUsed = !string.IsNullOrWhiteSpace(effectiveAgent.DefaultModel)
-            ? effectiveAgent.DefaultModel
-            : (effectiveAgent.CliDefaultModel ?? string.Empty);
+        var effectiveAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, member.ModelOverride, _db.GetAgent, out var providerError, out var modelUsed);
+        if (effectiveAgent is null || !string.IsNullOrEmpty(providerError))
+        {
+            var errMsg = _db.InsertMessage(new ChatMessage
+            {
+                ConversationId = conv.Id,
+                SenderType = "agent",
+                SenderAgentId = agent.Id,
+                SenderName = string.IsNullOrWhiteSpace(member.DisplayName) ? agent.Name : $"{member.DisplayName} ({agent.Name})",
+                SenderColor = agent.Color,
+                Content = $"[模型提供方配置异常] {providerError}",
+                Status = MessageStatuses.Error,
+                HopDepth = hopDepth,
+                ParentMessageId = parentMessageId,
+                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
+            });
+            _bus.Publish(conv.Id, "message_completed", errMsg);
+            return null;
+        }
 
         var senderName = string.IsNullOrWhiteSpace(member.DisplayName)
             ? agent.Name

@@ -281,7 +281,9 @@ public static class ServerHost
             var team = GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
             if (team is null) return Results.NotFound(new { error = "未找到指定的团队。" });
 
-            var usableAgents = db.GetAgents().Where(a => a.Installed && a.Enabled).ToList();
+            var usableAgents = db.GetAgents()
+                .Where(a => a.Installed && a.Enabled && a.Driver != AgentDriverType.OpenAiCompatible)
+                .ToList();
             if (usableAgents.Count == 0)
                 return Results.BadRequest(new { error = "当前没有已安装并启用的本地智能体，请先在设置中安装或启用 CLI。" });
 
@@ -302,7 +304,7 @@ public static class ServerHost
                     ? usableAgents[roles.Count % usableAgents.Count]
                     : usableAgents.FirstOrDefault(a => a.Id.Equals(role.AgentId, StringComparison.OrdinalIgnoreCase));
                 if (agent is null)
-                    return Results.Conflict(new { error = $"角色“{role.RoleTitle}”指定的智能体 {role.AgentId} 不可用，请在团队设置中重新选择。" });
+                    return Results.Conflict(new { error = $"角色“{role.RoleTitle}”指定的智能体 {role.AgentId} 不可用或仅作模型提供方，请在团队设置中改选本地 CLI。" });
                 roles.Add(new CreateMemberInput(agent.Id, role.RolePrompt, role.IsModerator,
                     role.ModelOverride, role.RoleTitle, role.Handle));
             }
@@ -555,10 +557,16 @@ public static class ServerHost
             var id = string.IsNullOrWhiteSpace(req.Id) ? $"custom_{Guid.NewGuid():N}" : req.Id.Trim();
             if (db.GetAgent(id) is not null) return Results.Conflict(new { error = "智能体标识已存在。" });
             var handle = req.Handle?.Trim().TrimStart('@').ToLowerInvariant();
+            var protocol = req.Driver == AgentDriverType.OpenAiCompatible
+                ? ModelProviderProtocols.Normalize(req.Protocol)
+                : string.Empty;
             if (req.Driver == AgentDriverType.OpenAiCompatible)
             {
-                if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
-                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+                var validEndpoint = protocol == ModelProviderProtocols.OpenAiCompletions
+                    ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
+                    : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
+                if (!validEndpoint)
+                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
                 if (string.IsNullOrWhiteSpace(handle))
                     handle = MakeFriendlyRelayHandle(req.Name, req.CustomBaseUrl, db.GetAgents());
             }
@@ -584,6 +592,7 @@ public static class ServerHost
                 IsCustom = true,
                 CustomBaseUrl = req.CustomBaseUrl?.Trim() ?? "",
                 CustomApiKey = req.CustomApiKey?.Trim() ?? "",
+                Protocol = protocol,
                 EnvVars = req.EnvVars ?? []
             };
             db.UpsertAgent(agent);
@@ -598,21 +607,26 @@ public static class ServerHost
             if (existing is null) return Results.NotFound();
 
             if (existing.Driver == AgentDriverType.OpenAiCompatible && req.Driver != existing.Driver)
-                return Results.BadRequest(new { error = "不可修改已保存中转站的协议类型。" });
+                return Results.BadRequest(new { error = "不可修改已保存模型提供方的驱动类型。" });
+            var nextProtocol = existing.Driver == AgentDriverType.OpenAiCompatible || req.Driver == AgentDriverType.OpenAiCompatible
+                ? ModelProviderProtocols.Normalize(req.Protocol ?? existing.Protocol)
+                : string.Empty;
             if (req.Driver == AgentDriverType.OpenAiCompatible)
             {
                 var nextEndpoint = req.CustomBaseUrl?.Trim() ?? existing.CustomBaseUrl;
-                if (!OpenAiCompatibleDriver.TryGetEndpoints(nextEndpoint, out var nextChat, out _))
-                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+                var validNext = ModelProviderRouting.TryNormalizeEndpoints(nextEndpoint, nextProtocol, out var nextBase, out _, out _);
+                if (!validNext)
+                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
                 if (req.CustomApiKey is null && existing.CustomApiKey.Length > 0 &&
-                    (!OpenAiCompatibleDriver.TryGetEndpoints(existing.CustomBaseUrl, out var oldChat, out _) ||
-                     !nextChat.AbsoluteUri.Equals(oldChat.AbsoluteUri, StringComparison.Ordinal)))
+                    (!ModelProviderRouting.TryNormalizeEndpoints(existing.CustomBaseUrl, ModelProviderProtocols.Normalize(existing.Protocol), out var oldBase, out _, out _) ||
+                     !nextBase.Equals(oldBase, StringComparison.Ordinal)))
                     return Results.BadRequest(new { error = "更改端点时，请更新或清除已保存的 API Key。" });
             }
 
             existing.Name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim();
             existing.Handle = string.IsNullOrWhiteSpace(req.Handle) ? existing.Handle : req.Handle.Trim().TrimStart('@').ToLowerInvariant();
             existing.Driver = req.Driver;
+            existing.Protocol = nextProtocol;
             existing.CommandPath = string.IsNullOrWhiteSpace(req.CommandPath) ? existing.CommandPath : req.CommandPath.Trim();
             if (req.CommandArgs is not null) existing.CommandArgs = req.CommandArgs;
             existing.DefaultModel = req.DefaultModel?.Trim() ?? existing.DefaultModel;
@@ -685,8 +699,13 @@ public static class ServerHost
 
         app.MapPost("/api/relays/probe-models", async (ProbeRelayModelsRequest req, AppDatabase db, CancellationToken ct) =>
         {
-            if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
-                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
+            var protocol = ModelProviderProtocols.Normalize(req.Protocol ?? savedAgent?.Protocol);
+            var valid = protocol == ModelProviderProtocols.OpenAiCompletions
+                ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
+                : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
+            if (!valid)
+                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
 
             var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
             if (!keyOk)
@@ -697,6 +716,7 @@ public static class ServerHost
                 Id = string.IsNullOrWhiteSpace(req.AgentId) ? "relay-preview" : req.AgentId.Trim(),
                 Name = "Relay Preview",
                 Driver = AgentDriverType.OpenAiCompatible,
+                Protocol = protocol,
                 CustomBaseUrl = req.CustomBaseUrl.Trim(),
                 CustomApiKey = resolvedKey
             };
@@ -715,19 +735,24 @@ public static class ServerHost
 
         app.MapPost("/api/relays/test-connection", async (TestRelayConnectionRequest req, AppDatabase db, CancellationToken ct) =>
         {
-            if (!OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _))
-                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 中转站端点，密钥请单独填写。" });
+            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
+            var protocol = ModelProviderProtocols.Normalize(req.Protocol ?? savedAgent?.Protocol);
+            var valid = protocol == ModelProviderProtocols.OpenAiCompletions
+                ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
+                : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
+            if (!valid)
+                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
 
             var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
             if (!keyOk)
                 return Results.BadRequest(new { error = keyErr });
 
-            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
             var tempAgent = new AgentConfig
             {
                 Id = savedAgent?.Id ?? "relay-test",
                 Name = savedAgent?.Name ?? "Relay Test",
                 Driver = AgentDriverType.OpenAiCompatible,
+                Protocol = protocol,
                 CustomBaseUrl = req.CustomBaseUrl.Trim(),
                 CustomApiKey = resolvedKey,
                 DefaultModel = savedAgent?.DefaultModel ?? "",
@@ -846,6 +871,8 @@ public static class ServerHost
             if (conv is null) return Results.NotFound();
             var agent = db.GetAgent(req.AgentId);
             if (agent is null) return Results.BadRequest(new { error = "智能体不存在。" });
+            if (agent.Driver == AgentDriverType.OpenAiCompatible)
+                return Results.BadRequest(new { error = $"「{agent.Name}」是模型提供方，不能直接添加为执行成员；请选择本地 CLI 智能体，并在模型下拉框中选用此提供方的模型。" });
 
             var current = db.GetMembers(id);
             var usedHandles = new HashSet<string>(
@@ -884,7 +911,7 @@ public static class ServerHost
             if (conv is null || m is null || m.ConversationId != id) return Results.NotFound();
 
             var oldAgent = db.GetAgent(m.AgentId);
-            var oldModelLabel = MemberModelLabel(m.ModelOverride, oldAgent);
+            var oldModelLabel = MemberModelLabel(m.ModelOverride, oldAgent, db);
 
             string? nextAgentId = null;
             var nextModelOverride = req.ModelOverride;
@@ -903,6 +930,8 @@ public static class ServerHost
                 var newAgent = db.GetAgent(req.AgentId.Trim());
                 if (newAgent is null)
                     return Results.BadRequest(new { error = "目标智能体不存在。" });
+                if (newAgent.Driver == AgentDriverType.OpenAiCompatible)
+                    return Results.BadRequest(new { error = $"「{newAgent.Name}」是模型提供方，不能直接作为执行智能体；请选择本地 CLI 智能体并在模型中选用此提供方。" });
 
                 nextAgentId = newAgent.Id;
                 targetAgentHandle = newAgent.Handle;
@@ -968,7 +997,7 @@ public static class ServerHost
             {
                 var effectiveAgent = db.GetAgent(nextAgentId ?? m.AgentId);
                 var updatedMember = db.GetMember(memberId) ?? m;
-                var newModelLabel = MemberModelLabel(updatedMember.ModelOverride, effectiveAgent);
+                var newModelLabel = MemberModelLabel(updatedMember.ModelOverride, effectiveAgent, db);
                 var effLabel = string.IsNullOrWhiteSpace(updatedMember.ReasoningEffortOverride)
                     ? ""
                     : $"（默认思考强度：{updatedMember.ReasoningEffortOverride}）";
@@ -1560,6 +1589,8 @@ public static class ServerHost
         {
             if (role is null || string.IsNullOrWhiteSpace(role.AgentId) || db.GetAgent(role.AgentId) is not { } agent)
                 return Results.BadRequest(new { error = "所选智能体已不存在，请重新选择成员后再创建会话。" });
+            if (agent.Driver == AgentDriverType.OpenAiCompatible)
+                return Results.BadRequest(new { error = $"「{agent.Name}」是模型提供方，不能直接作为执行成员；请选择本地 CLI 智能体并在模型列表中选用此提供方。" });
             members.Add(new ConversationMember
             {
                 Id = $"mem_{Guid.NewGuid():N}"[..16],
@@ -1662,12 +1693,14 @@ public static class ServerHost
         return candidate;
     }
 
-    private static string MemberModelLabel(string modelOverride, AgentConfig? agent)
+    private static string MemberModelLabel(string modelOverride, AgentConfig? agent, AppDatabase db)
     {
         var id = modelOverride.Trim();
         if (id.Length == 0) id = agent?.DefaultModel.Trim() ?? "";
         if (id.Length == 0) id = agent?.CliDefaultModel.Trim() ?? "";
         if (id.Length == 0) return "默认模型";
+        if (ModelProviderRouting.FormatDisplayModel(id, db.GetAgent) is { } borrowedDisplay)
+            return borrowedDisplay;
         return agent is not null && DeepSeekHarness.IsAgent(agent.Id)
             ? DeepSeekHarness.DisplayModel(id, agent.AvailableModels)
             : id;

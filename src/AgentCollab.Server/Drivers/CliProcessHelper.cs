@@ -223,12 +223,111 @@ public static class CliProcessHelper
     }
 
     /// <summary>
-    /// Builds native direct environment variable overrides (Zero-Proxy) from agent configuration.
+    /// Builds native direct environment variable overrides (Zero-Proxy) from agent configuration
+    /// or a borrowed Model Provider.
     /// </summary>
     public static Dictionary<string, string> BuildAgentEnvironment(Models.AgentConfig agent)
     {
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
         var entry = CliCatalog.Find(agent.Id);
+
+        if (agent.BorrowedProvider is { } bp)
+        {
+            if (!string.IsNullOrWhiteSpace(bp.ApiKey))
+                env["CHORUS_PROVIDER_API_KEY"] = bp.ApiKey;
+
+            var idLower = (agent.Id ?? string.Empty).Trim().ToLowerInvariant();
+            if (DeepSeekHarness.IsAgent(agent.Id))
+            {
+                // DeepSeek Harness reads CHORUS_PROVIDER_API_KEY via its temporary --patch provider block;
+                // avoid setting DEEPSEEK_* env vars so ConfigureEnvironment keeps the user's native DSH_HOME.
+            }
+            else if (agent.Driver == Models.AgentDriverType.Codex || idLower == "codex")
+            {
+                env["OPENAI_BASE_URL"] = bp.BaseUrl;
+                if (!string.IsNullOrWhiteSpace(bp.ApiKey))
+                    env["OPENAI_API_KEY"] = bp.ApiKey;
+            }
+            else if (agent.Driver == Models.AgentDriverType.Claude || idLower == "claude")
+            {
+                env["ANTHROPIC_BASE_URL"] = bp.BaseUrl;
+                if (!string.IsNullOrWhiteSpace(bp.ApiKey))
+                    env["ANTHROPIC_AUTH_TOKEN"] = bp.ApiKey;
+                if (!string.IsNullOrWhiteSpace(bp.ModelId))
+                    env["ANTHROPIC_MODEL"] = bp.ModelId;
+            }
+            else if (agent.Driver == Models.AgentDriverType.OpenCode || idLower == "opencode")
+            {
+                var isAnthropic = bp.Protocol == ModelProviderProtocols.AnthropicMessages;
+                var ocBaseUrl = isAnthropic ? ModelProviderRouting.EnsureV1Suffix(bp.BaseUrl) : bp.BaseUrl;
+                var ocConfig = new
+                {
+                    schema = "https://opencode.ai/config.json",
+                    provider = new Dictionary<string, object>
+                    {
+                        ["chorus_provider"] = new
+                        {
+                            npm = isAnthropic ? "@ai-sdk/anthropic" : "@ai-sdk/openai-compatible",
+                            name = string.IsNullOrWhiteSpace(bp.ProviderName) ? "Chorus Provider" : bp.ProviderName,
+                            options = new
+                            {
+                                baseURL = ocBaseUrl,
+                                apiKey = bp.ApiKey
+                            },
+                            models = new Dictionary<string, object>
+                            {
+                                [bp.ModelId] = new { name = bp.ModelId }
+                            }
+                        }
+                    }
+                };
+                var json = System.Text.Json.JsonSerializer.Serialize(ocConfig).Replace("\"schema\":", "\"$schema\":", StringComparison.Ordinal);
+                env["OPENCODE_CONFIG_CONTENT"] = json;
+                if (isAnthropic)
+                {
+                    env["ANTHROPIC_BASE_URL"] = ocBaseUrl;
+                    if (!string.IsNullOrWhiteSpace(bp.ApiKey)) env["ANTHROPIC_API_KEY"] = bp.ApiKey;
+                }
+                else
+                {
+                    env["OPENAI_BASE_URL"] = bp.BaseUrl;
+                    if (!string.IsNullOrWhiteSpace(bp.ApiKey)) env["OPENAI_API_KEY"] = bp.ApiKey;
+                }
+            }
+            else
+            {
+                if (entry is not null && !string.IsNullOrWhiteSpace(entry.BaseUrlEnvVar))
+                    env[entry.BaseUrlEnvVar] = bp.BaseUrl;
+                if (entry is not null && !string.IsNullOrWhiteSpace(entry.ApiKeyEnvVar) && !string.IsNullOrWhiteSpace(bp.ApiKey))
+                    env[entry.ApiKeyEnvVar] = bp.ApiKey;
+
+                if (bp.Protocol == ModelProviderProtocols.AnthropicMessages)
+                {
+                    env.TryAdd("ANTHROPIC_BASE_URL", bp.BaseUrl);
+                    if (!string.IsNullOrWhiteSpace(bp.ApiKey)) env.TryAdd("ANTHROPIC_AUTH_TOKEN", bp.ApiKey);
+                }
+                else if (bp.Protocol == ModelProviderProtocols.Gemini)
+                {
+                    env.TryAdd("GOOGLE_GEMINI_BASE_URL", bp.BaseUrl);
+                    if (!string.IsNullOrWhiteSpace(bp.ApiKey)) env.TryAdd("GEMINI_API_KEY", bp.ApiKey);
+                }
+                else
+                {
+                    env.TryAdd("OPENAI_BASE_URL", bp.BaseUrl);
+                    if (!string.IsNullOrWhiteSpace(bp.ApiKey)) env.TryAdd("OPENAI_API_KEY", bp.ApiKey);
+                }
+            }
+
+            if (agent.EnvVars is { Count: > 0 })
+            {
+                foreach (var (k, v) in agent.EnvVars)
+                {
+                    if (!string.IsNullOrWhiteSpace(k) && v is not null)
+                        env[k.Trim()] = v;
+                }
+            }
+            return env;
+        }
 
         var hasBaseUrl = !string.IsNullOrWhiteSpace(agent.CustomBaseUrl);
         var hasApiKey = !string.IsNullOrWhiteSpace(agent.CustomApiKey);

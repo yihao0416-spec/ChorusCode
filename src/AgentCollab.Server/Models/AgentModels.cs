@@ -21,6 +21,15 @@ public sealed record AgentModelOption(
     List<string>? SupportedEfforts = null
 );
 
+public sealed record BorrowedModelProvider(
+    string ProviderId,
+    string ProviderName,
+    string Protocol,
+    string BaseUrl,
+    string ApiKey,
+    string ModelId
+);
+
 public sealed class AgentConfig
 {
     public string Id { get; set; } = string.Empty;
@@ -42,12 +51,15 @@ public sealed class AgentConfig
     public string AuthStatus { get; set; } = "unknown"; // logged_in | custom_api | logged_out | unknown
     public string AuthSummary { get; set; } = string.Empty;
     public string CustomBaseUrl { get; set; } = string.Empty;
+    public string Protocol { get; set; } = string.Empty;
     public bool HasCustomApiKey => !string.IsNullOrEmpty(CustomApiKey);
     public IEnumerable<string> EnvVarNames => EnvVars.Keys;
     [JsonIgnore]
     public string CustomApiKey { get; set; } = string.Empty;
     [JsonIgnore]
     public Dictionary<string, string> EnvVars { get; set; } = [];
+    [JsonIgnore]
+    public BorrowedModelProvider? BorrowedProvider { get; set; }
     public string CliDefaultModel { get; set; } = string.Empty;
     public List<AgentModelOption> AvailableModels { get; set; } = [];
     public string ModelDiscoveryStatus { get; set; } = string.Empty;
@@ -60,40 +72,46 @@ public sealed class AgentConfig
     public string ApiKeyEnvVar { get; set; } = string.Empty;
     public string LoginHint { get; set; } = string.Empty;
 
+    public AgentConfig Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        Handle = Handle,
+        Driver = Driver,
+        CommandPath = CommandPath,
+        CommandArgs = [.. CommandArgs],
+        DefaultModel = DefaultModel,
+        PermissionMode = PermissionMode,
+        Color = Color,
+        Enabled = Enabled,
+        Installed = Installed,
+        Version = Version,
+        StatusMessage = StatusMessage,
+        IsCustom = IsCustom,
+        AuthStatus = AuthStatus,
+        AuthSummary = AuthSummary,
+        CustomBaseUrl = CustomBaseUrl,
+        Protocol = Protocol,
+        CustomApiKey = CustomApiKey,
+        EnvVars = new Dictionary<string, string>(EnvVars),
+        BorrowedProvider = BorrowedProvider,
+        CliDefaultModel = CliDefaultModel,
+        AvailableModels = [.. AvailableModels],
+        ModelDiscoveryStatus = ModelDiscoveryStatus,
+        InstallCommand = InstallCommand,
+        DocsUrl = DocsUrl,
+        SupportsNativeLogin = SupportsNativeLogin,
+        BaseUrlEnvVar = BaseUrlEnvVar,
+        ApiKeyEnvVar = ApiKeyEnvVar,
+        LoginHint = LoginHint
+    };
+
     public AgentConfig WithModelOverride(string? modelOverride)
     {
         if (string.IsNullOrWhiteSpace(modelOverride)) return this;
-        return new AgentConfig
-        {
-            Id = Id,
-            Name = Name,
-            Handle = Handle,
-            Driver = Driver,
-            CommandPath = CommandPath,
-            CommandArgs = [.. CommandArgs],
-            DefaultModel = modelOverride.Trim(),
-            PermissionMode = PermissionMode,
-            Color = Color,
-            Enabled = Enabled,
-            Installed = Installed,
-            Version = Version,
-            StatusMessage = StatusMessage,
-            IsCustom = IsCustom,
-            AuthStatus = AuthStatus,
-            AuthSummary = AuthSummary,
-            CustomBaseUrl = CustomBaseUrl,
-            CustomApiKey = CustomApiKey,
-            EnvVars = new Dictionary<string, string>(EnvVars),
-            CliDefaultModel = CliDefaultModel,
-            AvailableModels = [.. AvailableModels],
-            ModelDiscoveryStatus = ModelDiscoveryStatus,
-            InstallCommand = InstallCommand,
-            DocsUrl = DocsUrl,
-            SupportsNativeLogin = SupportsNativeLogin,
-            BaseUrlEnvVar = BaseUrlEnvVar,
-            ApiKeyEnvVar = ApiKeyEnvVar,
-            LoginHint = LoginHint
-        };
+        var copy = Clone();
+        copy.DefaultModel = modelOverride.Trim();
+        return copy;
     }
 }
 

@@ -412,6 +412,7 @@ body.no-glow .brand-nebula {
 }
 
 .conv-item {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -444,23 +445,57 @@ body.no-glow .brand-nebula {
   align-items: center;
   gap: 6px;
   margin-top: 2px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.conv-item-sub > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .conv-dots { display: inline-flex; gap: 3px; }
 .mini-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 
-.conv-del {
+.conv-item-actions {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 7px;
+  background: rgba(15, 20, 34, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: -10px 0 14px rgba(9, 12, 21, 0.85), 0 2px 8px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
   opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+  z-index: 2;
+}
+.conv-item:hover .conv-item-actions,
+.conv-item:focus-within .conv-item-actions,
+.conv-item-actions:has(.conv-del.confirming) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.conv-del {
+  opacity: 1;
   background: none;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
-  padding: 2px 5px;
-  border-radius: 4px;
+  padding: 3px 5px;
+  line-height: 1;
+  border-radius: 5px;
   font-size: 11px;
 }
-.conv-item:hover .conv-del,
-.conv-item:focus-within .conv-del { opacity: 1; }
 .conv-del:hover { color: var(--danger); background: rgba(239, 68, 68, 0.14); }
 
 .sidebar-dock {
@@ -5679,6 +5714,33 @@ body.compact-messages .msg-body {
 .relay-form-status.is-err, .relay-card-status.is-err { color: #fca5a5; }
 .relay-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
 .relay-card-status { overflow-wrap: anywhere; margin-bottom: 8px; }
+.provider-compat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.provider-compat-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  color: #c7d2fe;
+}
+.cselect-group-label {
+  padding: 5px 9px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  margin-top: 3px;
+}
+.cselect-group-label:first-child {
+  border-top: none;
+  margin-top: 0;
+}
 
 /* Unified in-app confirmation modal layered above all secondary modals */
 .modal-confirm-backdrop { z-index: 120; background: rgba(2, 3, 5, 0.78); }

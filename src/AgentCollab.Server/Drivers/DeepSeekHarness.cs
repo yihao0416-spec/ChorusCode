@@ -343,6 +343,48 @@ public static class DeepSeekHarness
         return string.Equals(args[0], "acp", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static string? TryCreateBorrowedProviderOverlayPatch(BorrowedModelProvider bp)
+    {
+        var api = ModelProviderProtocols.Normalize(bp.Protocol) switch
+        {
+            ModelProviderProtocols.OpenAiResponses => "openai-responses",
+            ModelProviderProtocols.AnthropicMessages => "anthropic-messages",
+            _ => "openai-completions"
+        };
+        var display = JsonSerializer.Serialize(string.IsNullOrWhiteSpace(bp.ProviderName) ? "Chorus Provider" : bp.ProviderName);
+        var baseUrl = JsonSerializer.Serialize(bp.BaseUrl);
+        var modelId = JsonSerializer.Serialize(bp.ModelId);
+        var apiKeyBlock = string.IsNullOrWhiteSpace(bp.ApiKey)
+            ? string.Empty
+            : "        apiKeyEnv: \"CHORUS_PROVIDER_API_KEY\"\n";
+
+        var yaml =
+            $"- id: llm-pi-ai\n" +
+            $"  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n" +
+            $"  config:\n" +
+            $"    providers:\n" +
+            $"      chorus-provider:\n" +
+            $"        displayName: {display}\n" +
+            apiKeyBlock +
+            $"        api: \"{api}\"\n" +
+            $"        baseURL: {baseUrl}\n" +
+            $"        models:\n" +
+            $"          - id: {modelId}\n" +
+            $"            name: {modelId}\n" +
+            $"            input: [text, image]\n";
+
+        var patchPath = Path.Combine(Path.GetTempPath(), $"chorus-dsh-provider-{Guid.NewGuid():N}.yml");
+        try
+        {
+            File.WriteAllText(patchPath, yaml);
+            return patchPath;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     internal static string? TryCreateDesktopLlmOverlayPatch(AgentConfig agent, Dictionary<string, string> env)
     {
         if (!IsAgent(agent.Id) || !IsAcpProfileArgs(agent.CommandArgs) ||

@@ -129,6 +129,25 @@ public sealed class CodexCliDriver : IAgentDriver
             }
         }
 
+        if (request.Agent.BorrowedProvider is { } bp)
+        {
+            var wireApi = bp.Protocol == ModelProviderProtocols.OpenAiCompletions ? "chat" : "responses";
+            var provName = string.IsNullOrWhiteSpace(bp.ProviderName) ? "Chorus Provider" : bp.ProviderName;
+            args.Add("-c");
+            args.Add("model_provider=\"chorus_provider\"");
+            args.Add("-c");
+            args.Add($"model_providers.chorus_provider.name={JsonSerializer.Serialize(provName)}");
+            args.Add("-c");
+            args.Add($"model_providers.chorus_provider.base_url={JsonSerializer.Serialize(bp.BaseUrl)}");
+            if (!string.IsNullOrWhiteSpace(bp.ApiKey))
+            {
+                args.Add("-c");
+                args.Add("model_providers.chorus_provider.env_key=\"CHORUS_PROVIDER_API_KEY\"");
+            }
+            args.Add("-c");
+            args.Add($"model_providers.chorus_provider.wire_api=\"{wireApi}\"");
+        }
+
         if (!string.IsNullOrWhiteSpace(request.Agent.DefaultModel))
         {
             args.Add("-m");

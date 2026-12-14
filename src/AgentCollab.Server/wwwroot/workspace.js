@@ -1,6 +1,6 @@
 export function agentCapabilities(agent) {
   if (!agent) return '';
-  if (agent.driver === 'OpenAiCompatible') return 'API 对话 · 图片依模型支持 · 仅可读取附带内容 · 历史回填';
+  if (agent.driver === 'OpenAiCompatible') return '⚠ 模型提供方（无本地工具，请改选本地 CLI 并在其模型中借用）';
   if (agent.driver === 'Acp') return 'ACP 审批 · 文件与图片能力由客户端提供 · 会话可用时恢复';
   return 'CLI 权限与文件工具 · 图片以路径引用 · 会话恢复取决于 CLI';
 }
@@ -150,7 +150,7 @@ export function initWorkspace({ state, $, api, escapeHtml, showToast, showConfir
 
   function fillAgents(prefix, selected, model) {
     const field = $(prefix + 'Agent');
-    const available = state.agents.filter(a => a.installed && a.enabled || a.id === selected);
+    const available = state.agents.filter(a => a.driver !== 'OpenAiCompatible' && ((a.installed && a.enabled) || a.id === selected));
     field.replaceChildren(...available.map(a => new Option(a.name, a.id)));
     if (prefix === 'project') field.prepend(new Option('跟随首页选择', ''));
     if ([...field.options].some(option => option.value === selected)) field.value = selected;

@@ -104,7 +104,12 @@ public sealed class OpenCodeCliDriver : IAgentDriver
             args.Add(request.ProviderSessionId.Trim());
         }
 
-        if (!string.IsNullOrWhiteSpace(request.Agent.DefaultModel))
+        if (request.Agent.BorrowedProvider is { } bp && !string.IsNullOrWhiteSpace(bp.ModelId))
+        {
+            args.Add("--model");
+            args.Add($"chorus_provider/{bp.ModelId.Trim()}");
+        }
+        else if (!string.IsNullOrWhiteSpace(request.Agent.DefaultModel))
         {
             args.Add("--model");
             args.Add(request.Agent.DefaultModel.Trim());

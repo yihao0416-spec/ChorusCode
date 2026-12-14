@@ -1,3 +1,4 @@
+using AgentCollab.Server.Drivers;
 using AgentCollab.Server.Models;
 using AgentCollab.Server.Storage;
 
@@ -39,6 +40,8 @@ public sealed class ArenaService
 
         if (convId is not null && conv is null) throw new InvalidOperationException("源会话不存在。");
         workspace = WorkspacePath.Require(workspace);
+        if (agentA.Driver == AgentDriverType.OpenAiCompatible || agentB.Driver == AgentDriverType.OpenAiCompatible)
+            throw new InvalidOperationException("模型提供方不能直接参与 Arena 对比，请选择本地 CLI 智能体并在模型列表中选用提供方模型。");
         if (!agentA.Enabled || !agentA.Installed || !agentB.Enabled || !agentB.Installed)
             throw new InvalidOperationException("请选择两个已启用、已安装的智能体。");
         var a = await _git.CreateWorktreeAsync(workspace, $"arena-A-{agentA.Handle}");
@@ -50,8 +53,10 @@ public sealed class ArenaService
             throw new InvalidOperationException($"{b.Error} {cleanup}");
         }
 
-        var labelA = string.IsNullOrWhiteSpace(req.ModelA) ? agentA.Name : $"{agentA.Name} ({req.ModelA.Trim()})";
-        var labelB = string.IsNullOrWhiteSpace(req.ModelB) ? agentB.Name : $"{agentB.Name} ({req.ModelB.Trim()})";
+        var dispA = ModelProviderRouting.FormatDisplayModel(req.ModelA, _db.GetAgent) ?? req.ModelA?.Trim() ?? "";
+        var dispB = ModelProviderRouting.FormatDisplayModel(req.ModelB, _db.GetAgent) ?? req.ModelB?.Trim() ?? "";
+        var labelA = string.IsNullOrWhiteSpace(dispA) ? agentA.Name : $"{agentA.Name} ({dispA})";
+        var labelB = string.IsNullOrWhiteSpace(dispB) ? agentB.Name : $"{agentB.Name} ({dispB})";
 
         // Ensure an anchor conversation exists so DelegationService can store child threads & results cleanly
         if (conv is null)

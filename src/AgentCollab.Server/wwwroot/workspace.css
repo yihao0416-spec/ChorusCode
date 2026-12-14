@@ -4,10 +4,9 @@
 #inboxTools .cselect-trigger { min-width:0; padding:4px 7px; font-size:11px; }
 .inbox-row { padding:12px 4px; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
 .inbox-badge { font-size:11px; white-space:nowrap; color:var(--accent); }
-.room-flags { display:none; align-items:center; gap:1px; }
-.conv-item:is(:hover,:focus-within) .room-flags { display:flex; }
-.room-flag { border:none; background:none; color:var(--text-secondary); padding:3px; cursor:pointer; font-size:14px; }
-.room-flag:hover { color:var(--text-primary); }
+.room-flags { display:inline-flex; align-items:center; gap:1px; }
+.room-flag { border:none; background:none; color:var(--text-secondary); padding:3px 5px; border-radius:5px; line-height:1; cursor:pointer; font-size:12.5px; }
+.room-flag:hover { color:var(--text-primary); background:rgba(255,255,255,0.08); }
 #searchRole { max-width:150px; }
 .review-tools { display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:12px; margin-block:6px; overflow-wrap:anywhere; }
 .review-row { background:transparent; border:0; text-align:left; font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; display:block; width:100%; cursor:pointer; color:inherit; }

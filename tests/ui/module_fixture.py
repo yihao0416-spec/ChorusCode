@@ -25,7 +25,9 @@ def install_module(page):
                 renderAttachmentStrips, selectConversation, loadStartup, renderTimeline,
                 renderActiveConversation, openTeamsModal, loadPresets, getTerminalSession,
                 runTerminalCommand, renderTerminalSession, renderMessageCard, openSummaryModal,
-                showConfirmDialog, renderConversationLists, loadMessagePage, runCliInstallStream});
+                showConfirmDialog, renderConversationLists, loadMessagePage, runCliInstallStream,
+                renderAgentSelects, getExecutableAgents, buildAgentModelOptionsHtml, renderAgentManagerList,
+                switchSettingsTab, renderMembersPaneFromList});
               Object.defineProperty(window, 'api', {get: () => api, set: fn => { api = fn; }});
               window.moduleReady = true;
             '''

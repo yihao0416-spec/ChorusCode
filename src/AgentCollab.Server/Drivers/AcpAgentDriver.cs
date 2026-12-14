@@ -220,13 +220,17 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         await sessionLock.WaitAsync(request.CancellationToken);
         try
         {
-            var desiredModel = (request.Agent.DefaultModel ?? string.Empty).Trim();
+            var desiredModel = request.Agent.BorrowedProvider is { } bp && DeepSeekHarness.IsAgent(request.Agent.Id)
+                ? JsonSerializer.Serialize(new[] { "chorus-provider", bp.ModelId })
+                : (request.Agent.DefaultModel ?? string.Empty).Trim();
+            var desiredProviderKey = BuildProviderKey(request.Agent.BorrowedProvider);
             var policy = PermissionPolicies.Normalize(request.PermissionPolicy);
             if (_sessions.TryGetValue(key, out var existing))
             {
                 if (existing.IsAlive &&
                     string.Equals(existing.WorkingDirectory, request.WorkingDirectory, StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(existing.Model, desiredModel, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existing.ProviderKey, desiredProviderKey, StringComparison.Ordinal) &&
                     (!existing.IsDeepSeekHarness || existing.StartupPermissionPolicy == policy))
                     return existing;
 
@@ -319,6 +323,9 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         return null;
     }
 
+    private static string BuildProviderKey(BorrowedModelProvider? bp) =>
+        bp is null ? string.Empty : $"{bp.ProviderId}|{bp.Protocol}|{bp.BaseUrl}|{bp.ModelId}";
+
     private sealed class AcpSession : IDisposable
     {
         private readonly string _conversationId;
@@ -336,6 +343,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
 
         public string WorkingDirectory { get; }
         public string Model { get; }
+        public string ProviderKey { get; }
         public JsonElement ModelOption { get; private set; }
         public string SessionId { get; private set; } = string.Empty;
         private string? _reasoningConfigId;
@@ -363,7 +371,10 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             _approvals = approvals;
             _catalogProbe = catalogPatch is not null;
             WorkingDirectory = request.WorkingDirectory;
-            Model = (agent.DefaultModel ?? string.Empty).Trim();
+            ProviderKey = BuildProviderKey(agent.BorrowedProvider);
+            Model = IsDeepSeekHarness && agent.BorrowedProvider is { } bp
+                ? JsonSerializer.Serialize(new[] { "chorus-provider", bp.ModelId })
+                : (agent.DefaultModel ?? string.Empty).Trim();
             StartupPermissionPolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
 
             var env = CliProcessHelper.BuildAgentEnvironment(agent);
@@ -374,13 +385,15 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                     env["DSH_PERMISSION_MODE"] = "read-only";
                 else
                     env.TryAdd("DSH_PERMISSION_MODE", "workspace-write");
-                if (dataDirectory is not null)
+                if (dataDirectory is not null && agent.BorrowedProvider is null)
                     DeepSeekHarness.ConfigureEnvironment(env, dataDirectory);
                 if (_catalogProbe)
                     env["DSH_TELEMETRY_MODE"] = "DISABLED";
             }
             _desktopOverlayPatchPath = IsDeepSeekHarness
-                ? DeepSeekHarness.TryCreateDesktopLlmOverlayPatch(agent, env)
+                ? (agent.BorrowedProvider is { } borrowed
+                    ? DeepSeekHarness.TryCreateBorrowedProviderOverlayPatch(borrowed)
+                    : DeepSeekHarness.TryCreateDesktopLlmOverlayPatch(agent, env))
                 : null;
             List<string> args = [.. agent.CommandArgs];
             if (_desktopOverlayPatchPath is not null)

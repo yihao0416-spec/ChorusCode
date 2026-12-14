@@ -211,6 +211,7 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "agents", "cli_default_model", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "available_models_json", "TEXT NOT NULL DEFAULT '[]'");
             EnsureColumnExists(conn, "agents", "model_discovery_status", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "agents", "protocol", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "model_override", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "reasoning_effort_override", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "display_name", "TEXT NOT NULL DEFAULT ''");
@@ -339,7 +340,7 @@ public sealed partial class AppDatabase
             SELECT id, name, handle, driver, command_path, command_args_json, default_model,
                    permission_mode, color, enabled, installed, version, status_message, is_custom,
                    auth_status, auth_summary, custom_base_url, custom_api_key, env_vars_json,
-                   cli_default_model, available_models_json, model_discovery_status
+                   cli_default_model, available_models_json, model_discovery_status, protocol
             FROM agents
             ORDER BY is_custom ASC, name ASC;
             """;
@@ -360,7 +361,7 @@ public sealed partial class AppDatabase
             SELECT id, name, handle, driver, command_path, command_args_json, default_model,
                    permission_mode, color, enabled, installed, version, status_message, is_custom,
                    auth_status, auth_summary, custom_base_url, custom_api_key, env_vars_json,
-                   cli_default_model, available_models_json, model_discovery_status
+                   cli_default_model, available_models_json, model_discovery_status, protocol
             FROM agents WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", id);
@@ -379,12 +380,12 @@ public sealed partial class AppDatabase
                     id, name, handle, driver, command_path, command_args_json, default_model,
                     permission_mode, color, enabled, installed, version, status_message, is_custom,
                     auth_status, auth_summary, custom_base_url, custom_api_key, env_vars_json,
-                    cli_default_model, available_models_json, model_discovery_status
+                    cli_default_model, available_models_json, model_discovery_status, protocol
                 ) VALUES (
                     $id, $name, $handle, $driver, $commandPath, $commandArgsJson, $defaultModel,
                     $permissionMode, $color, $enabled, $installed, $version, $statusMessage, $isCustom,
                     $authStatus, $authSummary, $customBaseUrl, $customApiKey, $envVarsJson,
-                    $cliDefaultModel, $availableModelsJson, $modelDiscoveryStatus
+                    $cliDefaultModel, $availableModelsJson, $modelDiscoveryStatus, $protocol
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -407,7 +408,8 @@ public sealed partial class AppDatabase
                     env_vars_json = excluded.env_vars_json,
                     cli_default_model = excluded.cli_default_model,
                     available_models_json = excluded.available_models_json,
-                    model_discovery_status = excluded.model_discovery_status;
+                    model_discovery_status = excluded.model_discovery_status,
+                    protocol = excluded.protocol;
                 """;
             cmd.Parameters.AddWithValue("$id", agent.Id);
             cmd.Parameters.AddWithValue("$name", agent.Name);
@@ -431,6 +433,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$cliDefaultModel", agent.CliDefaultModel ?? string.Empty);
             cmd.Parameters.AddWithValue("$availableModelsJson", JsonSerializer.Serialize(agent.AvailableModels ?? []));
             cmd.Parameters.AddWithValue("$modelDiscoveryStatus", agent.ModelDiscoveryStatus ?? string.Empty);
+            cmd.Parameters.AddWithValue("$protocol", agent.Protocol ?? string.Empty);
             cmd.ExecuteNonQuery();
         }
     }
@@ -444,7 +447,8 @@ public sealed partial class AppDatabase
             if (current is not null && original is not null &&
                 (current.Driver != original.Driver || current.CommandPath != original.CommandPath ||
                  !current.CommandArgs.SequenceEqual(original.CommandArgs) || current.CustomApiKey != original.CustomApiKey ||
-                 current.CustomBaseUrl != original.CustomBaseUrl || current.DefaultModel != original.DefaultModel ||
+                 current.CustomBaseUrl != original.CustomBaseUrl || current.Protocol != original.Protocol ||
+                 current.DefaultModel != original.DefaultModel ||
                  !current.EnvVars.OrderBy(k => k.Key).SequenceEqual(original.EnvVars.OrderBy(k => k.Key))))
                 return false;
             if (current is not null)
@@ -454,6 +458,7 @@ public sealed partial class AppDatabase
                 result.Handle = current.Handle;
                 result.PermissionMode = current.PermissionMode;
                 result.Color = current.Color;
+                result.Protocol = current.Protocol;
             }
             UpsertAgent(result);
             return true;
@@ -544,7 +549,8 @@ public sealed partial class AppDatabase
             EnvVars = envVars,
             CliDefaultModel = r.GetString(19),
             AvailableModels = availableModels,
-            ModelDiscoveryStatus = r.GetString(21)
+            ModelDiscoveryStatus = r.GetString(21),
+            Protocol = r.GetString(22)
         };
         AgentCollab.Server.Drivers.CliCatalog.Enrich(agent);
         return agent;

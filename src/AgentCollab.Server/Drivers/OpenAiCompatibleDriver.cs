@@ -181,8 +181,17 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
         CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        if (!TryGetEndpoints(config.CustomBaseUrl, out var chatUri, out _))
+        var protocol = ModelProviderProtocols.Normalize(config.Protocol);
+        Uri chatUri;
+        if (protocol == ModelProviderProtocols.OpenAiCompletions)
+        {
+            if (!TryGetEndpoints(config.CustomBaseUrl, out chatUri, out _))
+                return (false, 0, sw.ElapsedMilliseconds, string.Empty, "API 端点地址无效，请检查 Base URL。");
+        }
+        else if (!ModelProviderRouting.TryNormalizeEndpoints(config.CustomBaseUrl, protocol, out _, out _, out chatUri))
+        {
             return (false, 0, sw.ElapsedMilliseconds, string.Empty, "API 端点地址无效，请检查 Base URL。");
+        }
 
         var model = !string.IsNullOrWhiteSpace(explicitModel)
             ? explicitModel.Trim()
@@ -190,46 +199,102 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
 
         if (string.IsNullOrEmpty(model))
         {
-            var (discovered, status, suggested) = await CliModelDiscoveryService.ProbeRelayModelsAsync(config, ct);
+            var (discovered, status, _) = await CliModelDiscoveryService.ProbeRelayModelsAsync(config, ct);
             if (discovered.Count > 0)
             {
                 model = discovered[0].Id;
             }
             else
             {
-                var hint = suggested is not null ? $"（{status}）" : $"（{status}）";
-                return (false, 0, sw.ElapsedMilliseconds, string.Empty, $"未能自动拉取模型，请先手动填写一个模型 ID 再测试连接 {hint}");
+                return (false, 0, sw.ElapsedMilliseconds, string.Empty, $"未能自动拉取模型，请先手动填写一个模型 ID 再测试连接 （{status}）");
             }
         }
 
-        var payload = new
-        {
-            model,
-            stream = true,
-            max_tokens = 8,
-            messages = new[] { new { role = "user", content = "ping" } }
-        };
-
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, chatUri);
+            Uri targetUri = chatUri;
+            object payload;
+            if (protocol == ModelProviderProtocols.AnthropicMessages)
+            {
+                payload = new
+                {
+                    model,
+                    max_tokens = 8,
+                    messages = new[] { new { role = "user", content = "ping" } }
+                };
+            }
+            else if (protocol == ModelProviderProtocols.OpenAiResponses)
+            {
+                payload = new
+                {
+                    model,
+                    input = "ping",
+                    max_output_tokens = 16
+                };
+            }
+            else if (protocol == ModelProviderProtocols.Gemini)
+            {
+                var baseUriStr = chatUri.AbsoluteUri.TrimEnd('/');
+                targetUri = new Uri($"{baseUriStr}/{Uri.EscapeDataString(model)}:generateContent");
+                payload = new
+                {
+                    contents = new[] { new { parts = new[] { new { text = "ping" } } } }
+                };
+            }
+            else
+            {
+                payload = new
+                {
+                    model,
+                    stream = true,
+                    max_tokens = 8,
+                    messages = new[] { new { role = "user", content = "ping" } }
+                };
+            }
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, targetUri);
             if (!string.IsNullOrWhiteSpace(config.CustomApiKey))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.CustomApiKey);
+            {
+                if (protocol == ModelProviderProtocols.AnthropicMessages)
+                {
+                    req.Headers.TryAddWithoutValidation("x-api-key", config.CustomApiKey);
+                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+                }
+                else if (protocol == ModelProviderProtocols.Gemini)
+                {
+                    req.Headers.TryAddWithoutValidation("x-goog-api-key", config.CustomApiKey);
+                }
+                else
+                {
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.CustomApiKey);
+                }
+            }
+            else if (protocol == ModelProviderProtocols.AnthropicMessages)
+            {
+                req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+            }
             req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
             using var resp = await ProbeHttp.SendAsync(req, ct);
             var code = (int)resp.StatusCode;
             if (resp.IsSuccessStatusCode)
             {
-                await foreach (var evt in ReadReplyAsync(resp.Content, config.WithModelOverride(model), ct))
-                    if (evt.Kind == AgentEventKind.Error)
-                        return (false, code, sw.ElapsedMilliseconds, model, $"HTTP {code} 可达，{evt.Text}");
-                var mode = resp.Content.Headers.ContentType?.MediaType == "text/event-stream" ? "支持流式输出" : "可对话，返回普通 JSON";
-                return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {mode} · {sw.ElapsedMilliseconds}ms）");
+                if (protocol == ModelProviderProtocols.OpenAiCompletions)
+                {
+                    await foreach (var evt in ReadReplyAsync(resp.Content, config.WithModelOverride(model), ct))
+                        if (evt.Kind == AgentEventKind.Error)
+                            return (false, code, sw.ElapsedMilliseconds, model, $"HTTP {code} 可达，{evt.Text}");
+                    var mode = resp.Content.Headers.ContentType?.MediaType == "text/event-stream" ? "支持流式输出" : "可对话，返回普通 JSON";
+                    return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {mode} · {sw.ElapsedMilliseconds}ms）");
+                }
+                var raw = await resp.Content.ReadAsStringAsync(ct);
+                if (string.IsNullOrWhiteSpace(raw))
+                    return (false, code, sw.ElapsedMilliseconds, model, $"HTTP {code} 可达，但返回空响应");
+                return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {ModelProviderProtocols.DisplayName(protocol)} · {sw.ElapsedMilliseconds}ms）");
             }
             if (code is 301 or 302 or 307 or 308 && resp.Headers.Location is { } loc)
             {
-                var resolvedLoc = loc.IsAbsoluteUri ? loc : new Uri(chatUri, loc);
+                var resolvedLoc = loc.IsAbsoluteUri ? loc : new Uri(targetUri, loc);
                 var safeLoc = CredentialRedactor.Redact(resolvedLoc.GetLeftPart(UriPartial.Path), config);
                 return (false, code, sw.ElapsedMilliseconds, model, $"端点发生重定向 (HTTP {code})，请改用 {safeLoc}");
             }
@@ -247,7 +312,7 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
         }
         catch (OperationCanceledException)
         {
-            return (false, 0, sw.ElapsedMilliseconds, model, "连接超时（15s），请检查网络或中转站地址。");
+            return (false, 0, sw.ElapsedMilliseconds, model, "连接超时（15s），请检查网络或提供方地址。");
         }
         catch (Exception ex)
         {

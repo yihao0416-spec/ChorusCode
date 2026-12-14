@@ -123,10 +123,13 @@ public sealed partial class DelegationService
 
         var allAgents = _db.GetAgents();
         var targetAgent = allAgents.FirstOrDefault(a =>
-                a.Id.Equals(targetAgentIdOrHandle, StringComparison.OrdinalIgnoreCase) ||
+                a.Driver != AgentDriverType.OpenAiCompatible &&
+                (a.Id.Equals(targetAgentIdOrHandle, StringComparison.OrdinalIgnoreCase) ||
                 a.Handle.Equals(targetAgentIdOrHandle, StringComparison.OrdinalIgnoreCase) ||
-                a.Name.Equals(targetAgentIdOrHandle, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidOperationException($"找不到目标智能体: {targetAgentIdOrHandle}");
+                a.Name.Equals(targetAgentIdOrHandle, StringComparison.OrdinalIgnoreCase)))
+            ?? throw new InvalidOperationException($"找不到可执行的目标智能体: {targetAgentIdOrHandle}");
+        var resolvedTarget = ModelProviderRouting.ResolveEffectiveAgent(targetAgent, modelOverride, _db.GetAgent, out var provErr, out _)
+            ?? throw new InvalidOperationException(provErr ?? "模型提供方配置异常。");
 
         var workDir = !string.IsNullOrWhiteSpace(parentConv.WorktreePath)
             ? parentConv.WorktreePath
@@ -197,7 +200,7 @@ public sealed partial class DelegationService
             StartAvailable(parentConversationId);
             return _db.GetTask(task.Id)!;
         }
-        Launch(task, childConv, childMember, targetAgent.WithModelOverride(modelOverride), parentCt);
+        Launch(task, childConv, childMember, resolvedTarget, parentCt);
         return task;
     }
 
@@ -231,11 +234,15 @@ public sealed partial class DelegationService
         var member = _db.GetMembers(child.Id).FirstOrDefault(m => m.AgentId == task.TargetAgentId)
             ?? throw new InvalidOperationException("原负责人已移除。");
         var agent = _db.GetAgent(task.TargetAgentId) ?? throw new InvalidOperationException("智能体不可用。");
+        if (agent.Driver == AgentDriverType.OpenAiCompatible)
+            throw new InvalidOperationException("模型提供方不能直接执行委派任务。");
+        var resolvedAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, member.ModelOverride, _db.GetAgent, out var provErr, out _)
+            ?? throw new InvalidOperationException(provErr ?? "模型提供方配置异常。");
         WorkspacePath.Require(task.WorkingDirectory);
         if (_activeTasks.ContainsKey(task.Id) || !_db.TransitionTask(task.Id, task.Status, false))
             throw new InvalidOperationException("该步骤的状态已变化。");
         PublishTaskUpdate(task.Id);
-        Launch(_db.GetTask(task.Id)!, child, member, agent.WithModelOverride(member.ModelOverride), CancellationToken.None);
+        Launch(_db.GetTask(task.Id)!, child, member, resolvedAgent, CancellationToken.None);
     }
 
     public void ChangeStep(string id, bool accept)

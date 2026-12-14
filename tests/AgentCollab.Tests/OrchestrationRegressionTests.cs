@@ -823,6 +823,84 @@ public class OrchestrationRegressionTests
         finally { TryDelete(root); }
     }
 
+    [Fact]
+    public async Task RetryOnModeratorAutoContinuesScheduledHopsWithoutManualResume()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-retry-autohop-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 3;
+            db.UpdateConversation(room);
+
+            db.UpsertAgent(new AgentConfig
+            {
+                Id = "coder", Name = "Coder", Handle = "coder", Driver = AgentDriverType.Claude,
+                Enabled = true, Installed = true
+            });
+            db.UpsertMember(new ConversationMember
+            {
+                Id = "member", ConversationId = room.Id, AgentId = "agent",
+                DisplayName = "主持", MemberHandle = "lead", IsModerator = true, SortOrder = 0
+            });
+            db.UpsertMember(new ConversationMember
+            {
+                Id = "coder-member", ConversationId = room.Id, AgentId = "coder",
+                DisplayName = "代码实现", MemberHandle = "coder", IsModerator = false, SortOrder = 1
+            });
+
+            var trigger = db.InsertMessage(new ChatMessage
+            {
+                ConversationId = room.Id, SenderType = "user", Content = "implement feature"
+            });
+            var failed = db.InsertMessage(new ChatMessage
+            {
+                ConversationId = room.Id, SenderType = "agent", SenderAgentId = "agent",
+                SenderName = "主持", Status = MessageStatuses.Error, ParentMessageId = trigger.Id
+            });
+            db.SaveRunProgress(room.Id, new RunProgress(trigger.Id, trigger.Id, 0, "failed", [], [["member"]]));
+
+            var calls = new List<string>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                calls.Add(request.MemberId ?? request.Agent.Id);
+                await Task.Yield();
+                if (request.MemberId == "member")
+                {
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "安排给 @coder 落地\n<<<NEXT: @coder>>>");
+                }
+                else
+                {
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "已完成实现");
+                }
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            await orch.RetryAgentMessageAsync(room.Id, failed.Id);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+
+            Assert.Equal(["member", "coder-member"], calls);
+            var msgs = db.GetMessages(room.Id);
+            Assert.Contains(msgs, m => m.Status == MessageStatuses.Completed && m.Content.Contains("<<<NEXT: @coder>>>"));
+            Assert.Contains(msgs, m => m.Status == MessageStatuses.Completed && m.SenderAgentId == "coder" && m.Content.Contains("已完成实现"));
+
+            var progress = db.GetRunProgress(room.Id);
+            Assert.NotNull(progress);
+            Assert.Equal("completed", progress.Reason);
+            Assert.Empty(progress.Stages);
+        }
+        finally { TryDelete(root); }
+    }
+
     private sealed class CallbackDriver(Func<AgentRunRequest, IAsyncEnumerable<AgentStreamEvent>> handler) : IAgentDriver
     {
         public AgentDriverType DriverType => AgentDriverType.Claude;

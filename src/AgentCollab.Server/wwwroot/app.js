@@ -96,6 +96,107 @@ const MODE_LABELS = {
 };
 const MODE_ORDER = ['mention', 'broadcast', 'round-robin', 'moderator'];
 const UNLIMITED_HOPS = -1;
+const PROVIDER_ROUTE_PREFIX = 'relay::';
+const PROVIDER_PROTOCOLS = [
+  { id: 'openai-responses', label: 'OpenAI Responses' },
+  { id: 'openai-completions', label: 'OpenAI Chat Completions' },
+  { id: 'anthropic-messages', label: 'Anthropic Messages' },
+  { id: 'gemini', label: 'Gemini API' }
+];
+
+function isModelProvider(agent) {
+  return agent?.driver === 'OpenAiCompatible';
+}
+
+function getExecutableAgents() {
+  return state.agents.filter((a) => a.installed && a.enabled && !isModelProvider(a));
+}
+
+function getEnabledModelProviders() {
+  return state.agents.filter((a) => isModelProvider(a) && a.enabled);
+}
+
+function normalizeProviderProtocol(protocol) {
+  const raw = String(protocol || '').trim().toLowerCase();
+  if (raw === 'openai-responses' || raw === 'responses') return 'openai-responses';
+  if (raw === 'anthropic-messages' || raw === 'anthropic' || raw === 'claude' || raw === 'messages') return 'anthropic-messages';
+  if (raw === 'gemini' || raw === 'google' || raw === 'google-gemini') return 'gemini';
+  return 'openai-completions';
+}
+
+function providerProtocolLabel(protocol) {
+  const norm = normalizeProviderProtocol(protocol);
+  if (norm === 'openai-responses') return 'OpenAI Responses';
+  if (norm === 'anthropic-messages') return 'Anthropic Messages';
+  if (norm === 'gemini') return 'Gemini API';
+  return 'OpenAI Chat';
+}
+
+function parseProviderModelRoute(value) {
+  const raw = String(value || '').trim();
+  if (!raw.startsWith(PROVIDER_ROUTE_PREFIX)) return null;
+  const rest = raw.slice(PROVIDER_ROUTE_PREFIX.length);
+  const sep = rest.indexOf('::');
+  if (sep <= 0) return null;
+  const providerId = rest.slice(0, sep).trim();
+  const modelId = rest.slice(sep + 2).trim();
+  if (!providerId || !modelId) return null;
+  return { providerId, modelId };
+}
+
+function encodeProviderModelRoute(providerId, modelId) {
+  return `${PROVIDER_ROUTE_PREFIX}${String(providerId || '').trim()}::${String(modelId || '').trim()}`;
+}
+
+function getSupportedProviderProtocolsForAgent(agent) {
+  if (!agent || isModelProvider(agent)) return [];
+  const id = String(agent.id || '').trim().toLowerCase();
+  const driver = String(agent.driver || '');
+  if (id === 'claude' || driver === 'Claude') return ['anthropic-messages'];
+  if (id === 'codex' || driver === 'Codex') return ['openai-responses', 'openai-completions'];
+  if (id === 'deepseek-harness') return ['openai-responses', 'openai-completions', 'anthropic-messages'];
+  if (id === 'opencode' || driver === 'OpenCode') return ['openai-responses', 'openai-completions', 'anthropic-messages'];
+  if (id === 'kimi') return ['openai-completions', 'openai-responses', 'anthropic-messages'];
+  if (id === 'codebuddy') return ['anthropic-messages', 'openai-completions'];
+  if (id === 'codely' || id === 'grok' || id === 'qoder' || id === 'qoder_cn' || id === 'qwen') return ['openai-completions', 'openai-responses'];
+  if (id === 'gemini' || id === 'antigravity') return ['gemini'];
+  if (id === 'copilot' || id === 'cursor') return [];
+  return ['openai-completions', 'openai-responses', 'anthropic-messages'];
+}
+
+function getCompatibleProvidersForAgent(agent) {
+  const supported = getSupportedProviderProtocolsForAgent(agent);
+  if (!supported.length) return [];
+  return getEnabledModelProviders().filter((p) => supported.includes(normalizeProviderProtocol(p.protocol)));
+}
+
+function getProviderModelIds(provider) {
+  const list = [];
+  const seen = new Set();
+  const push = (id, label) => {
+    const clean = String(id || '').trim();
+    if (!clean || seen.has(clean.toLowerCase())) return;
+    seen.add(clean.toLowerCase());
+    list.push({ id: clean, label: String(label || clean).trim() || clean });
+  };
+  if (Array.isArray(provider?.availableModels)) {
+    for (const m of provider.availableModels) {
+      if (typeof m === 'string') push(m, m);
+      else if (m && (m.id || m.name)) push(m.id || m.name, m.label || m.displayName || m.name || m.id);
+    }
+  }
+  if (provider?.defaultModel) push(provider.defaultModel, provider.defaultModel);
+  if (provider?.cliDefaultModel) push(provider.cliDefaultModel, provider.cliDefaultModel);
+  return list;
+}
+
+function getCompatibleCliNamesForProtocol(protocol) {
+  const norm = normalizeProviderProtocol(protocol);
+  const matching = state.agents
+    .filter((a) => !isModelProvider(a) && getSupportedProviderProtocolsForAgent(a).includes(norm));
+  matching.sort((a, b) => Number(!!(b.installed && b.enabled)) - Number(!!(a.installed && a.enabled)));
+  return matching.map((a) => a.name);
+}
 
 function describeHopLimit(hops = 3) {
   return hops === UNLIMITED_HOPS ? '接力无限制' : `最多 ${hops} 轮接力`;
@@ -565,6 +666,7 @@ function openCselectMenu(selectEl, rec) {
   menu.className = 'cselect-menu';
   const opts = [...selectEl.options];
   const optBtns = [];
+  const groupHeaders = [];
   const list = document.createElement('div');
   list.id = 'activeSelectOptions';
   list.setAttribute('role', 'listbox');
@@ -584,12 +686,31 @@ function openCselectMenu(selectEl, rec) {
         const matches = !q || item.searchText.includes(q);
         item.btn.hidden = !matches;
       }
+      for (const grp of groupHeaders) {
+        grp.el.hidden = !grp.btns.some((b) => !b.hidden);
+      }
     });
     searchInp.setAttribute('aria-label', '筛选选项');
     menu.appendChild(searchInp);
   }
 
+  let lastGroup = null;
+  let currentGroupEntry = null;
   opts.forEach((opt, idx) => {
+    const parentGroup = opt.parentElement?.tagName === 'OPTGROUP' ? opt.parentElement : null;
+    if (parentGroup !== lastGroup) {
+      lastGroup = parentGroup;
+      if (parentGroup) {
+        const hdr = document.createElement('div');
+        hdr.className = 'cselect-group-label';
+        hdr.textContent = parentGroup.label || '';
+        list.appendChild(hdr);
+        currentGroupEntry = { el: hdr, btns: [] };
+        groupHeaders.push(currentGroupEntry);
+      } else {
+        currentGroupEntry = null;
+      }
+    }
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'cselect-option' + (idx === selectEl.selectedIndex ? ' selected' : '');
@@ -607,7 +728,8 @@ function openCselectMenu(selectEl, rec) {
       syncCustomSelect(selectEl);
     };
     list.appendChild(btn);
-    optBtns.push({ btn, searchText: `${opt.textContent || ''} ${opt.value || ''}`.toLowerCase() });
+    if (currentGroupEntry) currentGroupEntry.btns.push(btn);
+    optBtns.push({ btn, searchText: `${opt.textContent || ''} ${opt.value || ''} ${parentGroup?.label || ''}`.toLowerCase() });
   });
 
   menu.appendChild(list);
@@ -878,7 +1000,7 @@ function renderAuthWarningStrip(stripEl, agent) {
   }
   const isRelay = agent.driver === 'OpenAiCompatible';
   const missingModel = isRelay && !String(agent.defaultModel || agent.cliDefaultModel || '').trim() && !(agent.availableModels?.length);
-  if (agent.authStatus !== 'logged_out' && !missingModel) {
+  if (!isRelay && agent.authStatus !== 'logged_out' && !missingModel) {
     stripEl.hidden = true;
     stripEl.innerHTML = '';
     return;
@@ -886,11 +1008,7 @@ function renderAuthWarningStrip(stripEl, agent) {
   stripEl.hidden = false;
   const supportsLogin = !isRelay && agent.supportsNativeLogin !== false;
   const msg = isRelay
-    ? (missingModel && agent.authStatus === 'logged_out'
-      ? `<strong>${escapeHtml(agent.name)}</strong> 尚未配置 API Key，也未选择或拉取到可用模型。`
-      : (missingModel
-        ? `<strong>${escapeHtml(agent.name)}</strong> 尚未配置默认模型，请先在「AI 中转站」中拉取或手动填写模型 ID。`
-        : `<strong>${escapeHtml(agent.name)}</strong> 尚未配置 API Key（如该中转站需要鉴权，请前往设置填写）。`))
+    ? `<strong>${escapeHtml(agent.name)}</strong> 是「模型提供方」，不再作为独立无工具智能体运行；请在上方改选本地 CLI（如 Codex / Claude Code / DeepSeek Harness 等），并在模型列表中选用该提供方的模型。`
     : (supportsLogin
       ? `<strong>${escapeHtml(agent.name)}</strong> 当前尚未登录原生 CLI，也未配置 API Key，直接发送可能会失败。`
       : `<strong>${escapeHtml(agent.name)}</strong> 请先配置 API Key。`);
@@ -898,7 +1016,7 @@ function renderAuthWarningStrip(stripEl, agent) {
     `<span>⚠️ ${msg}</span>` +
     `<span class="auth-warn-actions">` +
       (supportsLogin ? `<button class="btn btn-secondary btn-xs" data-quick-login="${escapeHtml(agent.id)}" type="button">🔑 立即原生登录</button>` : '') +
-      `<button class="btn btn-ghost btn-xs" data-quick-config-agent="${escapeHtml(agent.id)}" type="button">⚙ ${isRelay ? '前往中转站配置' : '配置 API Key'}</button>` +
+      `<button class="btn btn-ghost btn-xs" data-quick-config-agent="${escapeHtml(agent.id)}" type="button">⚙ ${isRelay ? '前往模型提供方配置' : '配置 API Key'}</button>` +
     `</span>`;
 }
 
@@ -1207,7 +1325,9 @@ function splitModelEffortSuffix(modelId) {
 
 function getAgentSupportedEfforts(agent, explicitModelId) {
   if (!agent) return { mode: 'none', levels: [] };
-  const modelId = String(explicitModelId || agent.defaultModel || agent.cliDefaultModel || '').trim();
+  const rawModelId = String(explicitModelId || agent.defaultModel || agent.cliDefaultModel || '').trim();
+  const parsedRoute = parseProviderModelRoute(rawModelId);
+  const modelId = parsedRoute ? parsedRoute.modelId : rawModelId;
   const avail = Array.isArray(agent.availableModels) ? agent.availableModels : [];
   const driver = String(agent.driver || '');
   const idLower = String(agent.id || '').toLowerCase();
@@ -1221,7 +1341,7 @@ function getAgentSupportedEfforts(agent, explicitModelId) {
     return { mode: 'fixed', levels };
   }
   if (idLower === 'antigravity' || cmdName === 'agy' || cmdName === 'antigravity') {
-    const { base, tag } = splitModelEffortSuffix(modelId);
+    const { base, tag } = parsedRoute ? { base: modelId, tag: null } : splitModelEffortSuffix(modelId);
     if (tag && base) {
       const set = new Set([tag]);
       for (const m of avail) {
@@ -1815,7 +1935,7 @@ function updateHeroOrchestratorLabel() {
 
 async function loadAgents() {
   state.agents = await api('/api/agents');
-  const ready = state.agents.filter((a) => a.installed && a.enabled);
+  const ready = getExecutableAgents();
   $('onlineAgentsDot').textContent = String(ready.length);
   renderAgentSelects();
   if (!$('heroView').hidden) renderHeroState();
@@ -1832,7 +1952,7 @@ async function loadConversations() {
 }
 
 function renderAgentSelects() {
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const opts = usable.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name)} (@${escapeHtml(a.handle)})</option>`).join('');
   $('addMemberSelect').innerHTML = opts;
   $('delegateAgentSelect').innerHTML = opts;
@@ -1848,7 +1968,7 @@ function renderAgentSelects() {
 function syncHeroDirectSelectors() {
   const selA = $('heroDirectAgent');
   if (!selA) return;
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const prev = workspace.homeAgent() || selA.value;
   const ordered = [...usable].sort((a, b) => {
     const rank = (x) => (x.authStatus === 'logged_in' || x.authStatus === 'custom_api' ? 0 : 1);
@@ -1879,7 +1999,7 @@ function syncHeroDirectModelSelect() {
 function syncDirectChatSelectors(member) {
   const selA = $('directChatAgentSelect');
   const selM = $('directChatModelSelect');
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const currentAgentId = member?.agentId || usable[0]?.id || '';
   if (selA) {
     const ordered = [...usable].sort((a, b) => {
@@ -1892,7 +2012,11 @@ function syncDirectChatSelectors(member) {
       : null;
     const opts = currentFallback ? [currentFallback, ...ordered] : ordered;
     selA.innerHTML = opts.length
-      ? opts.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(formatAgentOptionLabel(a))}</option>`).join('')
+      ? opts.map((a) => {
+          const suffix = isModelProvider(a) ? ' (仅作模型提供方，请改选本地 CLI)' : '';
+          const dis = currentFallback && a.id === currentFallback.id ? ' disabled' : '';
+          return `<option value="${escapeHtml(a.id)}"${dis}>${escapeHtml(formatAgentOptionLabel(a) + suffix)}</option>`;
+        }).join('')
       : '<option value="">无可用智能体</option>';
     if (currentAgentId && opts.some((a) => a.id === currentAgentId)) selA.value = currentAgentId;
     syncCustomSelect(selA);
@@ -1961,7 +2085,7 @@ function renderConversationLists() {
         `<div class="conv-item-title-row"><div class="conv-item-title">${escapeHtml(c.title)}</div>${runningBadge}</div>` +
         `<div class="conv-item-sub">${isGroup ? '<span class="conv-kind-badge">[群]</span>' : ''}<span>${escapeHtml(subText)}</span></div>` +
       `</div>` +
-      inbox.actions(c.id) + `<button class="conv-del" data-del-conv="${escapeHtml(c.id)}" title="删除会话" type="button">✕</button>` +
+      `<div class="conv-item-actions">` + inbox.actions(c.id) + `<button class="conv-del" data-del-conv="${escapeHtml(c.id)}" title="删除会话" type="button">✕</button></div>` +
     `</div>`;
   };
 
@@ -2226,6 +2350,11 @@ function harnessModelRoute(raw) {
 
 function modelDisplayName(modelId, agent) {
   const raw = String(modelId || '').trim();
+  const pr = parseProviderModelRoute(raw);
+  if (pr) {
+    const prov = state.agents.find((a) => a.id === pr.providerId);
+    return prov ? `${pr.modelId} · ${prov.name}` : pr.modelId;
+  }
   const entry = agent?.availableModels?.find((m) => m.id === raw);
   if (entry?.label) return entry.label;
   const route = harnessModelRoute(raw);
@@ -2235,7 +2364,8 @@ function modelDisplayName(modelId, agent) {
 function shortModelLabel(modelId) {
   const raw = String(modelId || '').trim();
   if (!raw) return '';
-  const model = harnessModelRoute(raw)?.[1] ?? raw;
+  const pr = parseProviderModelRoute(raw);
+  const model = pr ? pr.modelId : (harnessModelRoute(raw)?.[1] ?? raw);
   const clean = model.includes('/') ? model.split('/').pop() : model;
   return clean.length > 22 ? `${clean.slice(0, 21)}…` : clean;
 }
@@ -2254,7 +2384,7 @@ function getQuickChatAgents(readyAgents) {
 }
 
 async function toggleQuickChatAgent(agentId) {
-  const readyAgents = state.agents.filter((a) => a.installed && a.enabled);
+  const readyAgents = getExecutableAgents();
   const currentIds = getQuickChatAgents(readyAgents).map((a) => a.id);
   let nextIds;
   if (currentIds.includes(agentId)) {
@@ -2323,8 +2453,7 @@ function updateContextControls(uiMode) {
     }
   } else if (enteringGroup) {
     shell.classList.add('drawer-collapsed');
-    $('groupBannerRoster').hidden = true;
-    $('groupBannerMeta').setAttribute('aria-expanded', 'false');
+    $('groupBannerRoster').hidden = false;
     syncDrawerButtons(null);
     renderWorkbenchTabs();
   } else {
@@ -2348,7 +2477,7 @@ function renderHeroState() {
   }
   dispatchHub?.hide();
 
-  const readyAgents = state.agents.filter((a) => a.installed && a.enabled);
+  const readyAgents = getExecutableAgents();
   $('heroView').hidden = false;
   $('timelineWrap').hidden = true;
   if ($('btnScrollBottom')) $('btnScrollBottom').hidden = true;
@@ -2393,12 +2522,12 @@ function renderHeroState() {
       `<button class="team-select-pill" data-open-teams-from-hero="1" type="button">+ 管理团队</button>`;
   }
 
-  const relayAgents = readyAgents.filter(a => a.driver === 'OpenAiCompatible');
+  const relayAgents = getEnabledModelProviders();
   const relayCount = relayAgents.length;
   const pendingCount = readyAgents.filter(a => a.authStatus === 'logged_out').length;
   $('heroReadyStatus').title = heroWs;
-  $('heroReadyStatus').textContent = state.discoveryPending?.length ? '正在探测 ' + state.discoveryPending.join('、') : readyAgents.length > 0
-    ? `${basename(heroWs)} · 本地 CLI ${readyAgents.length - relayCount} · 中转站 ${relayCount}` + (pendingCount ? ` · 待配置 ${pendingCount}` : '') + workspace.relaySummary(relayAgents)
+  $('heroReadyStatus').textContent = state.discoveryPending?.length ? '正在探测 ' + state.discoveryPending.join('、') : (readyAgents.length > 0 || relayCount > 0)
+    ? `${basename(heroWs)} · 本地 CLI ${readyAgents.length} · 模型提供方 ${relayCount}` + (pendingCount ? ` · 待配置 ${pendingCount}` : '') + workspace.relaySummary(relayAgents)
     : '暂无可用智能体，请在设置中添加';
   workspace.restore('home');
 
@@ -2408,7 +2537,7 @@ function renderHeroState() {
 }
 
 function openDirectDraftRoom(preferredAgentId = null, preferredWorkspace = null) {
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   if (usable.length === 0) {
     showToast('当前没有已安装并启用的本地智能体，请先在设置中安装或启用 CLI', 'error');
     openSettingsModal('agents');
@@ -2488,19 +2617,40 @@ function closeRosterModelPopover() {
 
 function buildCascadingModelGroups(agent, currentModelId) {
   const rawList = [];
-  const pushOpt = (id, label, efforts) => {
+  const pushOpt = (id, label, efforts, providerName = '') => {
     const clean = String(id || '').trim();
     if (!clean) return;
-    rawList.push({ id: clean, label: label || clean, efforts: Array.isArray(efforts) ? efforts : null });
+    rawList.push({
+      id: clean,
+      label: label || clean,
+      efforts: Array.isArray(efforts) ? efforts : null,
+      providerName: providerName || ''
+    });
   };
   const defHint = agent?.defaultModel || agent?.cliDefaultModel || '';
-  if (currentModelId) pushOpt(currentModelId, modelDisplayName(currentModelId, agent), null);
-  if (agent?.defaultModel) pushOpt(agent.defaultModel, modelDisplayName(agent.defaultModel, agent), null);
+  if (currentModelId) {
+    const pr = parseProviderModelRoute(currentModelId);
+    const prov = pr ? state.agents.find((a) => a.id === pr.providerId) : null;
+    pushOpt(currentModelId, modelDisplayName(currentModelId, agent), null, prov?.name || '');
+  }
+  if (agent?.defaultModel) {
+    const pr = parseProviderModelRoute(agent.defaultModel);
+    const prov = pr ? state.agents.find((a) => a.id === pr.providerId) : null;
+    pushOpt(agent.defaultModel, modelDisplayName(agent.defaultModel, agent), null, prov?.name || '');
+  }
   if (agent?.cliDefaultModel) pushOpt(agent.cliDefaultModel, modelDisplayName(agent.cliDefaultModel, agent), null);
   if (Array.isArray(agent?.availableModels)) {
     for (const m of agent.availableModels) {
       if (typeof m === 'string') pushOpt(m, m, null);
       else if (m && (m.id || m.name)) pushOpt(m.id || m.name, m.label || m.displayName || m.name || m.id, m.supportedEfforts || m.SupportedEfforts || null);
+    }
+  }
+  if (agent && !isModelProvider(agent)) {
+    for (const p of getCompatibleProvidersForAgent(agent)) {
+      for (const m of getProviderModelIds(p)) {
+        const route = encodeProviderModelRoute(p.id, m.id);
+        pushOpt(route, `${m.label || m.id} · ${p.name}`, null, p.name);
+      }
     }
   }
 
@@ -2512,7 +2662,8 @@ function buildCascadingModelGroups(agent, currentModelId) {
   );
 
   for (const item of rawList) {
-    const { base, tag } = isAgy ? splitModelEffortSuffix(item.id) : { base: item.id, tag: null };
+    const isBorrowed = !!parseProviderModelRoute(item.id);
+    const { base, tag } = (isAgy && !isBorrowed) ? splitModelEffortSuffix(item.id) : { base: item.id, tag: null };
     const key = base.toLowerCase();
     let grp = byBase.get(key);
     if (!grp) {
@@ -2524,6 +2675,8 @@ function buildCascadingModelGroups(agent, currentModelId) {
         key,
         id: base,
         label: tag ? base : (item.label || base),
+        providerName: item.providerName || '',
+        isBorrowed,
         efforts: tag ? [] : REASONING_ORDER.filter((x) => baseEfforts.includes(x)),
         variants: {},
         defaultTargetId: item.id,
@@ -2612,9 +2765,17 @@ function openCascadingModelPicker(cfg) {
   closeEffortPopover();
 
   const { defHint, groups } = buildCascadingModelGroups(agent, currentModel);
-  const activeBase = currentModel
-    ? splitModelEffortSuffix(currentModel).base.toLowerCase()
-    : (defHint ? splitModelEffortSuffix(defHint).base.toLowerCase() : '');
+  const groupKeyOf = (mid) => {
+    const clean = String(mid || '').trim();
+    if (!clean) return '';
+    if (parseProviderModelRoute(clean)) return clean.toLowerCase();
+    const isAgy = agent && (
+      String(agent.id || '').toLowerCase() === 'antigravity' ||
+      basename(agent.commandPath || '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase() === 'agy'
+    );
+    return (isAgy ? splitModelEffortSuffix(clean).base : clean).toLowerCase();
+  };
+  const activeBase = groupKeyOf(currentModel || defHint);
   const hoveredKeyInit = (currentModel && groups.find((g) => g.key === activeBase)?.key)
     || groups[0]?.key
     || '';
@@ -2653,7 +2814,7 @@ function openCascadingModelPicker(cfg) {
   const resolvedEffForGroup = (grp) => {
     const remembered = getRememberedModelEffort(agent, grp.variants[grp.defaultVariantTag] || grp.id);
     if (grp.key === activeBase && currentEffort) return currentEffort;
-    if (grp.key === activeBase && currentModel && splitModelEffortSuffix(currentModel).tag) {
+    if (grp.key === activeBase && currentModel && !parseProviderModelRoute(currentModel) && splitModelEffortSuffix(currentModel).tag) {
       return splitModelEffortSuffix(currentModel).tag;
     }
     return remembered || grp.defaultVariantTag || '';
@@ -2704,8 +2865,8 @@ function openCascadingModelPicker(cfg) {
         grp.efforts.map((lv) => {
           const targetId = grp.variants[lv] || grp.defaultTargetId;
           const isModelMatch = st.currentModel
-            ? splitModelEffortSuffix(st.currentModel).base.toLowerCase() === grp.key
-            : (st.defHint && splitModelEffortSuffix(st.defHint).base.toLowerCase() === grp.key);
+            ? groupKeyOf(st.currentModel) === grp.key
+            : (st.defHint && groupKeyOf(st.defHint) === grp.key);
           const isSel = isModelMatch && curTag === lv;
           return `<button type="button" class="model-effort-opt ${isSel ? 'selected' : ''}" data-pick-model="${escapeHtml(targetId)}" data-pick-effort="${escapeHtml(lv)}">` +
             `<span>${escapeHtml(EFFORT_ZH_NAMES[lv] || lv)}</span>` +
@@ -2742,12 +2903,15 @@ function openCascadingModelPicker(cfg) {
             `<span class="model-opt-right">${isDefaultSel ? '<span class="model-opt-check">✓</span>' : ''}<span class="model-opt-chev">›</span></span>` +
           `</button>` +
           st.groups.map((grp) => {
-            const isSel = !!st.currentModel && splitModelEffortSuffix(st.currentModel).base.toLowerCase() === grp.key;
+            const isSel = !!st.currentModel && groupKeyOf(st.currentModel) === grp.key;
             const isHov = st.hoveredKey === grp.key;
             const effBadge = resolvedEffForGroup(grp);
-            const metaText = grp.efforts.length
+            const effText = grp.efforts.length
               ? `默认 ${shortEffortLabel(effBadge) || 'CLI 默认'}`
               : '默认运行';
+            const metaText = grp.providerName
+              ? `来自 ${grp.providerName}` + (grp.efforts.length ? ` · ${effText}` : '')
+              : effText;
             return `<button class="model-opt-btn ${isSel ? 'selected' : ''} ${isHov ? 'hovered' : ''}" data-cascade-model="${escapeHtml(grp.key)}" type="button">` +
               `<div class="model-opt-main">` +
                 `<div class="model-opt-name-row"><span class="model-opt-name">${escapeHtml(grp.label)}</span></div>` +
@@ -2811,7 +2975,7 @@ function renderGroupRoomChrome({ title, groupMode, maxAutoHops, workspacePath, u
   }
   $('groupModeSelect').value = groupMode || 'mention';
   syncCustomSelect($('groupModeSelect'));
-  $('groupBannerMeta').textContent = `${describeHopLimit(maxAutoHops)} · ${members.length} 位角色 ▾`;
+  $('groupBannerMeta').textContent = `${describeHopLimit(maxAutoHops)} · ${members.length} 位角色`;
   $('groupDraftBadge').hidden = !isDraft;
   $('groupBannerRoster').innerHTML = members.map((m, idx) => {
     const effHandle = m.effectiveHandle || m.memberHandle || m.agentHandle;
@@ -4319,6 +4483,7 @@ function syncDrawerButtons(activeTab) {
 
 function buildAgentModelOptionsHtml(a, currentModel, includeCustomOpt = true, emptyPrefix = null) {
   const avail = Array.isArray(a?.availableModels) ? a.availableModels : [];
+  const compatProviders = (a && !isModelProvider(a)) ? getCompatibleProvidersForAgent(a) : [];
   let defaultLabel;
   if (emptyPrefix) {
     const fallback = modelDisplayName(a?.defaultModel || a?.cliDefaultModel, a);
@@ -4331,14 +4496,41 @@ function buildAgentModelOptionsHtml(a, currentModel, includeCustomOpt = true, em
       : '跟随 CLI 默认';
   }
   const cur = (currentModel || '').trim();
-  const inList = !cur || avail.some((m) => m.id.toLowerCase() === cur.toLowerCase());
+  const providerGroups = [];
+  const allRoutes = new Set(avail.map((m) => String(m.id || '').toLowerCase()));
+  for (const p of compatProviders) {
+    const pModels = getProviderModelIds(p);
+    if (!pModels.length) continue;
+    const opts = pModels.map((m) => {
+      const route = encodeProviderModelRoute(p.id, m.id);
+      allRoutes.add(route.toLowerCase());
+      return { value: route, label: m.label || m.id };
+    });
+    providerGroups.push({
+      label: `提供方 · ${p.name} (${providerProtocolLabel(p.protocol)})`,
+      options: opts
+    });
+  }
+  const inList = !cur || allRoutes.has(cur.toLowerCase());
 
   let html = `<option value="" ${!cur ? 'selected' : ''}>${defaultLabel}</option>`;
-  for (const m of avail) {
+  const nativeOptionsHtml = avail.map((m) => {
     const isSel = cur && m.id.toLowerCase() === cur.toLowerCase();
     const disp = m.label && m.label !== m.id ? `${m.label}` : m.id;
     const tag = m.isCliDefault ? ' ★ 默认' : '';
-    html += `<option value="${escapeHtml(m.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(disp + tag)}</option>`;
+    return `<option value="${escapeHtml(m.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(disp + tag)}</option>`;
+  }).join('');
+  if (providerGroups.length > 0 && avail.length > 0) {
+    html += `<optgroup label="本地 CLI 原生模型">${nativeOptionsHtml}</optgroup>`;
+  } else {
+    html += nativeOptionsHtml;
+  }
+  for (const pg of providerGroups) {
+    const pgOpts = pg.options.map((o) => {
+      const isSel = cur && o.value.toLowerCase() === cur.toLowerCase();
+      return `<option value="${escapeHtml(o.value)}" ${isSel ? 'selected' : ''}>${escapeHtml(o.label)}</option>`;
+    }).join('');
+    html += `<optgroup label="${escapeHtml(pg.label)}">${pgOpts}</optgroup>`;
   }
   if (cur && !inList && !includeCustomOpt) {
     html += `<option value="${escapeHtml(cur)}" selected>${escapeHtml(modelDisplayName(cur, a))} (自定义)</option>`;
@@ -4361,7 +4553,7 @@ function renderMembersPaneFromList(members, isDraft = false) {
     end: focused.selectionEnd, direction: focused.selectionDirection } : null;
   const addBox = document.querySelector('#tabMembers .drawer-add-box');
   if (addBox) addBox.hidden = isDraft && state.draftRoom?.kind !== 'group';
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const canRemoveMember = (members || []).length > 1;
   const removeTitle = canRemoveMember ? '移除此角色' : '至少保留 1 位角色';
 
@@ -4377,8 +4569,9 @@ function renderMembersPaneFromList(members, isDraft = false) {
       ? `<span class="auth-badge logged-out" style="margin-left:4px;">未登录</span>`
       : '';
     const agentIsUsable = usable.some((a) => a.id === m.agentId);
+    const unavailableReason = (agent && isModelProvider(agent)) ? '仅作模型提供方，请改选本地 CLI' : '不可用，请改选';
     const unavailableOpt = m.agentId && !agentIsUsable
-      ? `<option value="${escapeHtml(m.agentId)}" selected disabled>${escapeHtml(formatAgentOptionLabel(agent || { name: m.agentName || m.agentId }))} (不可用，请改选)</option>`
+      ? `<option value="${escapeHtml(m.agentId)}" selected disabled>${escapeHtml(formatAgentOptionLabel(agent || { name: m.agentName || m.agentId }))} (${unavailableReason})</option>`
       : '';
     const agentOpts = unavailableOpt +
       usable.map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === m.agentId ? 'selected' : ''}>${escapeHtml(formatAgentOptionLabel(a))}</option>`).join('');
@@ -4599,8 +4792,8 @@ async function updateComposerPopup(textarea, popup, mState) {
     const mq = modelMatch[1].toLowerCase();
     const targetMembers = state.detail?.members || state.draftRoom?.members || null;
     const targetAgents = targetMembers
-      ? targetMembers.map((m) => state.agents.find((a) => a.id === m.agentId)).filter(Boolean)
-      : state.agents.filter((a) => a.installed && a.enabled);
+      ? targetMembers.map((m) => state.agents.find((a) => a.id === m.agentId)).filter((a) => a && !isModelProvider(a))
+      : getExecutableAgents();
     const seenM = new Set();
     const modelItems = [];
     for (const ag of targetAgents) {
@@ -4614,6 +4807,23 @@ async function updateComposerPopup(textarea, popup, mState) {
           desc: `${ag.name}${m.isCliDefault ? ' ★ CLI默认' : ''}`,
           cmdKind: 'server'
         });
+        if (modelItems.length >= 25) break;
+      }
+      if (modelItems.length >= 25) break;
+      for (const p of getCompatibleProvidersForAgent(ag)) {
+        for (const pm of getProviderModelIds(p)) {
+          const route = encodeProviderModelRoute(p.id, pm.id);
+          if (seenM.has(route)) continue;
+          if (mq && !pm.id.toLowerCase().includes(mq) && !p.name.toLowerCase().includes(mq)) continue;
+          seenM.add(route);
+          modelItems.push({
+            kind: 'slash',
+            cmd: `/model ${route}`,
+            desc: `${ag.name} · 提供方 ${p.name}`,
+            cmdKind: 'server'
+          });
+          if (modelItems.length >= 25) break;
+        }
         if (modelItems.length >= 25) break;
       }
       if (modelItems.length >= 25) break;
@@ -4671,7 +4881,7 @@ async function updateComposerPopup(textarea, popup, mState) {
         ...(activeIsGroup ? [{ kind: 'agent', handle: 'all', label: '全体成员', color: '#6366F1' }] : [])
       ]
     : [
-        ...state.agents.filter((a) => a.installed && a.enabled).map((a) => ({ kind: 'agent', handle: a.handle, label: a.name, color: a.color })),
+        ...getExecutableAgents().map((a) => ({ kind: 'agent', handle: a.handle, label: a.name, color: a.color })),
         { kind: 'agent', handle: 'all', label: '全体成员', color: '#6366F1' }
       ])
     .filter((c) => c.handle.toLowerCase().includes(query) || c.label.toLowerCase().includes(query));
@@ -4859,7 +5069,7 @@ async function uploadAttachments(files, destination = composerDraft()) {
 // ---- Shared Multi-Role Slot Builder (Team Manager & Group Create) ----
 
 function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false } = {}) {
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const safeRoles = Array.isArray(roles) && roles.length > 0
     ? roles
     : (usable.length > 0
@@ -4877,8 +5087,9 @@ function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false 
   container.innerHTML = safeRoles.map((r, idx) => {
     const resolvedAgentId = r.agentId || (allowAutoAgent ? '' : (usable[idx % Math.max(1, usable.length)]?.id || ''));
     const selectedAgent = state.agents.find((a) => a.id === resolvedAgentId) || null;
+    const unavailReason = (selectedAgent && isModelProvider(selectedAgent)) ? '仅作模型提供方，请改选本地 CLI' : '不可用，请改选';
     const unavailableOpt = resolvedAgentId && !usable.some((a) => a.id === resolvedAgentId)
-      ? `<option value="${escapeHtml(resolvedAgentId)}" selected disabled>${escapeHtml(formatAgentOptionLabel(selectedAgent || { name: resolvedAgentId }))} (不可用，请改选)</option>`
+      ? `<option value="${escapeHtml(resolvedAgentId)}" selected disabled>${escapeHtml(formatAgentOptionLabel(selectedAgent || { name: resolvedAgentId }))} (${unavailReason})</option>`
       : '';
     const agentOpts = (allowAutoAgent ? `<option value="" ${!resolvedAgentId ? 'selected' : ''}>自动分配（按可用智能体）</option>` : '') +
       unavailableOpt +
@@ -4906,7 +5117,7 @@ function renderRoleSlotsInto(container, prefix, roles, { allowAutoAgent = false 
 }
 
 function collectRoleSlotsFrom(container, prefix) {
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const rows = [...container.querySelectorAll(`.team-role-slot[data-slot-prefix="${prefix}"]`)];
   const checkedMod = container.querySelector(`input[name="${prefix}SlotMod"]:checked`)?.value;
   return rows.map((row, idx) => {
@@ -4923,7 +5134,7 @@ function collectRoleSlotsFrom(container, prefix) {
 
 function appendRoleSlotTo(container, prefix, options = {}) {
   const current = collectRoleSlotsFrom(container, prefix);
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   const nextAgent = usable[current.length % Math.max(1, usable.length)];
   current.push({
     roleTitle: '',
@@ -5018,7 +5229,7 @@ function openCreateModal(kind, preferredWorkspace = null) {
   if (kind === 'group') {
     renderRoleSlotsInto($('createMembersPicker'), 'create', [], { allowAutoAgent: false });
   } else {
-    const usable = state.agents.filter((a) => a.installed && a.enabled);
+    const usable = getExecutableAgents();
     $('createMembersPicker').innerHTML = usable.map((a, idx) =>
       `<div class="picker-row">` +
         `<input type="radio" name="pickAgent" value="${escapeHtml(a.id)}" ${idx === 0 ? 'checked' : ''} />` +
@@ -5341,6 +5552,8 @@ function renderAgentCards(host, agents, relay = false) {
 
 function relayManagerCardHtml(a) {
   const id = escapeHtml(a.id);
+  const proto = normalizeProviderProtocol(a.protocol);
+  const protoLabel = providerProtocolLabel(proto);
   const availCount = Array.isArray(a.availableModels) ? a.availableModels.length : 0;
   const effModel = (a.defaultModel || a.cliDefaultModel || '').trim();
   const { html, isCustomSelected } = buildAgentModelOptionsHtml(a, a.defaultModel, true, '使用目录默认模型');
@@ -5349,12 +5562,20 @@ function relayManagerCardHtml(a) {
   const statusBase = needsModelWarn
     ? `${a.modelDiscoveryStatus || '尚未获取模型目录'} · ⚠ 请先拉取或手动填写模型 ID`
     : `${a.modelDiscoveryStatus || '尚未获取模型目录'}${availCount > 0 ? ` (${availCount} 个模型)` : ''} · ${a.hasCustomApiKey ? '密钥已保存' : '未配置密钥'}`;
+  const protoOpts = PROVIDER_PROTOCOLS.map((p) =>
+    `<option value="${escapeHtml(p.id)}" ${p.id === proto ? 'selected' : ''}>${escapeHtml(p.label)}</option>`
+  ).join('');
+  const compatNames = getCompatibleCliNamesForProtocol(proto);
+  const compatHtml = compatNames.length
+    ? compatNames.map((n) => `<span class="provider-compat-pill">${escapeHtml(n)}</span>`).join('')
+    : '<span class="rc-desc">暂无兼容 CLI</span>';
 
   return `<div class="agent-mgr-card" data-mgr-agent="${id}">
     <div class="relay-card-head">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <strong>${escapeHtml(a.name)}</strong>
         <span class="rc-desc">@${escapeHtml(a.handle)}</span>
+        <span class="model-count-pill" data-mgr-proto-pill>${escapeHtml(protoLabel)}</span>
         ${availCount > 0 ? `<span class="model-count-pill">${availCount} 个模型</span>` : ''}
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
@@ -5363,12 +5584,16 @@ function relayManagerCardHtml(a) {
       </div>
     </div>
     <div class="rc-desc relay-card-status${statusTone}" data-relay-card-status="${id}" role="status">${escapeHtml(statusBase)} · ${escapeHtml(workspace.relayStatus(a.id))}</div>
+    <div class="provider-compat-row" data-mgr-compat="${id}"><span class="rc-desc" style="font-size:11px;">可借用 CLI:</span>${compatHtml}</div>
     <div class="relay-grid" style="margin-bottom:8px;">
-      <label class="relay-field">显示名称
-        <input class="input-compact" type="text" data-mgr-name value="${escapeHtml(a.name)}" placeholder="中转站名称" />
+      <label class="relay-field">提供方名称
+        <input class="input-compact" type="text" data-mgr-name value="${escapeHtml(a.name)}" placeholder="模型提供方名称" />
+      </label>
+      <label class="relay-field">协议格式
+        <select class="select-full" data-mgr-protocol="${id}">${protoOpts}</select>
       </label>
       <label class="relay-field">@Handle 别名
-        <input class="input-compact" type="text" data-mgr-handle value="${escapeHtml(a.handle)}" placeholder="英文/数字/连字符，如 openrouter" />
+        <input class="input-compact" type="text" data-mgr-handle value="${escapeHtml(a.handle)}" placeholder="英文、数字或连字符" />
       </label>
     </div>
     <div class="relay-grid">
@@ -5385,7 +5610,7 @@ function relayManagerCardHtml(a) {
         <select class="select-full" data-mgr-model-select="${id}">${html}</select>
       </label>
     </div>
-    <input class="input-compact" style="margin-top:6px;" aria-label="手动输入模型 ID" data-mgr-model="${id}" value="${escapeHtml(a.defaultModel || '')}" placeholder="填写模型 ID（如 gpt-4o / deepseek-chat）" ${isCustomSelected ? '' : 'hidden'} />
+    <input class="input-compact" style="margin-top:6px;" aria-label="手动输入模型 ID" data-mgr-model="${id}" value="${escapeHtml(a.defaultModel || '')}" placeholder="填写模型 ID" ${isCustomSelected ? '' : 'hidden'} />
     <div class="agent-actions-bar">
       <button class="btn btn-secondary btn-xs ${state.dirtyAgentIds.has(id) ? 'agent-save-dirty' : ''}" data-mgr-save="${id}" type="button">${state.dirtyAgentIds.has(id) ? '保存配置 *' : '保存配置'}</button>
       <button class="btn btn-ghost btn-xs" data-mgr-refresh-models="${id}" type="button">🔄 拉取模型</button>
@@ -5503,6 +5728,7 @@ async function saveAgentCardConfig(id, { reloadAfter = true } = {}) {
       name: isRelay ? (card.querySelector('[data-mgr-name]')?.value.trim() || existing.name) : existing.name,
       handle: isRelay ? (card.querySelector('[data-mgr-handle]')?.value.trim().replace(/^@/, '') || existing.handle) : existing.handle,
       driver: existing.driver,
+      protocol: isRelay ? (card.querySelector('[data-mgr-protocol]')?.value || existing.protocol || 'openai-completions') : null,
       commandPath: cmdEl?.value.trim() || '',
       defaultModel: card.querySelector('[data-mgr-model]').value.trim(),
       enabled: card.querySelector('[data-mgr-enabled]').checked,
@@ -6176,7 +6402,7 @@ function resolveUniqueHandle(usedHandles, desired, fallback) {
 function openTeamDraftRoom(teamId, { fromHero = false, preferredWorkspace = null } = {}) {
   const team = state.presets.find((t) => t.id === teamId);
   if (!team) { showToast('未找到指定团队', 'error'); return; }
-  const usable = state.agents.filter((a) => a.installed && a.enabled);
+  const usable = getExecutableAgents();
   if (usable.length === 0) {
     showToast('当前没有已安装并启用的本地智能体，请先在设置中安装或启用 CLI', 'error');
     openSettingsModal('agents');
@@ -7267,7 +7493,7 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
       }
       await attachCreated(dto);
     } else if (!recipient) {
-      const usable = state.agents.filter((a) => a.installed && a.enabled);
+      const usable = getExecutableAgents();
       if (usable.length === 0) {
         openSettingsModal('agents');
         throw new Error('未检测到可用的本地智能体，请先在设置中探测 CLI');
@@ -7543,11 +7769,6 @@ function bindEvents() {
   document.querySelectorAll('[data-toggle-perm]').forEach((btn) => {
     btn.onclick = workspace.configure;
   });
-  $('groupBannerMeta').onclick = () => {
-    const roster = $('groupBannerRoster');
-    roster.hidden = !roster.hidden;
-    $('groupBannerMeta').setAttribute('aria-expanded', String(!roster.hidden));
-  };
 
   // Folder pickers
   const pickFolder = async (onPicked) => {
@@ -7908,7 +8129,7 @@ function bindEvents() {
     showToast('正在探测本机智能体 CLI…');
     state.agents = await api('/api/agents/discover', { method: 'POST' });
     await loadAgents();
-    showToast(`已探测 ${state.agents.filter((a) => a.installed).length} 个本机 CLI`);
+    showToast(`已探测 ${state.agents.filter((a) => a.installed && !isModelProvider(a)).length} 个本机 CLI`);
   };
 
   // Image attachments
@@ -8466,7 +8687,7 @@ function bindEvents() {
     const ws = $('createWorkspace').value.trim() || state.settings.defaultWorkspace;
     const rawTitle = $('createTitle').value.trim();
     const useWt = $('createUseWorktree').checked;
-    const usable = state.agents.filter((a) => a.installed && a.enabled);
+    const usable = getExecutableAgents();
 
     if (state.createKind === 'group') {
       const slots = collectRoleSlotsFrom($('createMembersPicker'), 'create').filter((r) => r.agentId);
@@ -9438,7 +9659,7 @@ function bindEvents() {
     const bId = $('arenaAgentB').value;
     const modelA = $('arenaModelA')?.value || '';
     const modelB = $('arenaModelB')?.value || '';
-    if (aId === bId && modelA === modelB && state.agents.filter((a) => a.installed && a.enabled).length > 1) {
+    if (aId === bId && modelA === modelB && getExecutableAgents().length > 1) {
       showToast('请选择不同智能体，或为同一智能体选择不同模型进行对比', 'error');
       return;
     }
@@ -9633,18 +9854,20 @@ function bindEvents() {
         if (statusEl) { statusEl.className = 'rc-desc relay-card-status'; statusEl.textContent = '正在按当前输入预览拉取模型目录…'; }
         try {
           const suppliedKey = card.querySelector('[data-mgr-clear-key]')?.checked ? '' : (keyEl?.value?.trim() || null);
+          const protocolVal = card.querySelector('[data-mgr-protocol]')?.value || 'openai-completions';
           const res = await api('/api/relays/probe-models', {
             method: 'POST',
             body: JSON.stringify({
               customBaseUrl: endpointEl?.value.trim() || '',
               customApiKey: suppliedKey,
-              agentId: id
+              agentId: id,
+              protocol: protocolVal
             })
           });
           const models = res?.models || [];
           if (selEl) {
             const curVal = mdlInp?.value.trim() || '';
-            const fakeAgent = { id, availableModels: models, defaultModel: curVal, cliDefaultModel: models[0]?.id || '' };
+            const fakeAgent = { id, driver: 'OpenAiCompatible', availableModels: models, defaultModel: curVal, cliDefaultModel: models[0]?.id || '' };
             const { html, isCustomSelected } = buildAgentModelOptionsHtml(fakeAgent, curVal, true, '使用目录默认模型');
             selEl.innerHTML = html;
             if (!curVal && models.length > 0 && mdlInp) {
@@ -9708,13 +9931,15 @@ function bindEvents() {
       if (statusEl) { statusEl.className = 'rc-desc relay-card-status'; statusEl.textContent = '正在测试连接…'; }
       try {
         const suppliedKey = card.querySelector('[data-mgr-clear-key]')?.checked ? '' : (keyEl?.value?.trim() || null);
+        const protocolVal = card.querySelector('[data-mgr-protocol]')?.value || 'openai-completions';
         const res = await api('/api/relays/test-connection', {
           method: 'POST',
           body: JSON.stringify({
             customBaseUrl: endpointEl?.value.trim() || '',
             customApiKey: suppliedKey,
             model: mdlInp?.value.trim() || '',
-            agentId: id
+            agentId: id,
+            protocol: protocolVal
           })
         });
         workspace.updateRelay(id, res);
@@ -9755,9 +9980,9 @@ function bindEvents() {
       if (e.currentTarget.id === 'relayManagerList') {
         const relayName = state.agents.find(a => a.id === id)?.name || id;
         const confirmed = await showConfirmDialog({
-          title: '删除中转站配置',
-          message: `确定删除中转站「${relayName}」及其已保存的密钥吗？`,
-          detail: '删除后无法恢复，引用该中转站的角色需重新选择模型或智能体。',
+          title: '删除模型提供方',
+          message: `确定删除模型提供方「${relayName}」及其已保存的密钥吗？`,
+          detail: '删除后无法恢复，引用该提供方的 CLI 角色需重新选择模型。',
           confirmText: '确认删除',
           danger: true
         });
@@ -9787,6 +10012,24 @@ function bindEvents() {
   };
   const handleAgentModelChange = (e) => {
     markAgentCardDirty(e);
+    const protoSel = e.target.closest('[data-mgr-protocol]');
+    if (protoSel) {
+      const id = protoSel.dataset.mgrProtocol;
+      const card = protoSel.closest('[data-mgr-agent]');
+      if (card) {
+        const pill = card.querySelector('[data-mgr-proto-pill]');
+        if (pill) pill.textContent = providerProtocolLabel(protoSel.value);
+        const compatEl = card.querySelector(`[data-mgr-compat="${CSS.escape(id)}"]`);
+        if (compatEl) {
+          const compatNames = getCompatibleCliNamesForProtocol(protoSel.value);
+          compatEl.innerHTML = `<span class="rc-desc" style="font-size:11px;">可借用 CLI:</span>` +
+            (compatNames.length
+              ? compatNames.map((n) => `<span class="provider-compat-pill">${escapeHtml(n)}</span>`).join('')
+              : '<span class="rc-desc">暂无兼容 CLI</span>');
+        }
+      }
+      return;
+    }
     const sel = e.target.closest('[data-mgr-model-select]');
     if (!sel) return;
     const id = sel.dataset.mgrModelSelect;
@@ -9862,14 +10105,15 @@ function bindEvents() {
           method: 'POST',
           body: JSON.stringify({
             customBaseUrl: url.href,
-            customApiKey: $('relayApiKey').value.trim() || null
+            customApiKey: $('relayApiKey').value.trim() || null,
+            protocol: $('relayProtocol')?.value || 'openai-completions'
           })
         });
         const models = res?.models || [];
         const sel = $('relayModelSelect');
         if (sel) {
           const typed = $('relayModel').value.trim();
-          const fakeAgent = { id: 'relay-preview', availableModels: models, defaultModel: typed, cliDefaultModel: models[0]?.id || '' };
+          const fakeAgent = { id: 'relay-preview', driver: 'OpenAiCompatible', availableModels: models, defaultModel: typed, cliDefaultModel: models[0]?.id || '' };
           sel.innerHTML = buildAgentModelOptionsHtml(fakeAgent, typed, true, '自动使用目录首个模型').html;
           if (!typed && models.length > 0) {
             sel.value = models[0].id;
@@ -9898,14 +10142,15 @@ function bindEvents() {
       const status = $('relayFormStatus');
       btn.disabled = true;
       status.className = 'rc-desc relay-form-status';
-      status.textContent = '正在向中转站发送测试请求…';
+      status.textContent = '正在向模型提供方发送测试请求…';
       try {
         const res = await api('/api/relays/test-connection', {
           method: 'POST',
           body: JSON.stringify({
             customBaseUrl: url.href,
             customApiKey: $('relayApiKey').value.trim() || null,
-            model: $('relayModel').value.trim() || ''
+            model: $('relayModel').value.trim() || '',
+            protocol: $('relayProtocol')?.value || 'openai-completions'
           })
         });
         status.className = `rc-desc relay-form-status ${res?.ok ? 'is-ok' : 'is-err'}`;
@@ -9939,6 +10184,7 @@ function bindEvents() {
           name,
           handle,
           driver: 'OpenAiCompatible',
+          protocol: $('relayProtocol')?.value || 'openai-completions',
           customBaseUrl: url.href,
           customApiKey: $('relayApiKey').value.trim(),
           defaultModel: modelVal,
@@ -9946,6 +10192,7 @@ function bindEvents() {
         })
       });
       e.target.reset();
+      if ($('relayProtocol')) syncCustomSelect($('relayProtocol'));
       if ($('relayApiKey')) $('relayApiKey').type = 'password';
       if ($('btnToggleRelayKey')) $('btnToggleRelayKey').textContent = '👁';
       if ($('relayModelSelect')) {
