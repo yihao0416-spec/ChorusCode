@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentCollab.Server.Drivers;
 using AgentCollab.Server.Models;
 
@@ -69,7 +70,11 @@ public class DeepSeekHarnessTests
                 CommandPath = launcher,
                 CommandArgs = ["--profile", "acp"],
                 DefaultModel = "previous-model",
-                EnvVars = new() { ["CHORUS_TEST_DSH_PLACEHOLDER"] = placeholderOnly ? "1" : "0" }
+                EnvVars = new()
+                {
+                    ["CHORUS_TEST_DSH_PLACEHOLDER"] = placeholderOnly ? "1" : "0",
+                    ["DSH_HOME"] = Path.Combine(folder.FullName, "dsh-home")
+                }
             };
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var (defaultModel, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent, cancellation.Token);
@@ -206,6 +211,225 @@ public class DeepSeekHarnessTests
         {
             driver.Dispose();
             try { Directory.Delete(workspace, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BuildDesktopLlmOverlayYaml_InheritsMissingLlmEntriesAndSkipsUiOrOverriddenEntries()
+    {
+        const string desktopYaml = """
+            # comment header
+            - id: agent-default-model
+              config:
+                provider: custom-gw
+                model: "custom-model"
+            - id: ui-chat
+              name: "@deepseek-ai/dsh-client-ui-chat"
+              config:
+                transcriptView: detailed
+            - insert:
+                - id: mcp-demo
+                  config:
+                    url: https://example.com/mcp
+            - id: llm-pi-ai # gateway
+              name: "@deepseek-ai/dsh-llm-pi-ai"
+              config:
+                providers:
+                  custom-gw:
+                    displayName: Custom Gateway
+            - id: llm-retry
+              config:
+                maxRetries: 3
+            """;
+
+        var mergedWhenAcpEmpty = DeepSeekHarness.BuildDesktopLlmOverlayYaml(desktopYaml, "{}");
+        Assert.NotNull(mergedWhenAcpEmpty);
+        Assert.Contains("id: agent-default-model", mergedWhenAcpEmpty);
+        Assert.Contains("id: llm-pi-ai", mergedWhenAcpEmpty);
+        Assert.DoesNotContain("ui-chat", mergedWhenAcpEmpty);
+        Assert.DoesNotContain("mcp-demo", mergedWhenAcpEmpty);
+        Assert.DoesNotContain("llm-retry", mergedWhenAcpEmpty);
+
+        const string acpWithPiAi = """
+            - id: llm-pi-ai
+              config:
+                providers:
+                  acp-gw:
+                    displayName: ACP Gateway
+            """;
+        Assert.Null(DeepSeekHarness.BuildDesktopLlmOverlayYaml(desktopYaml, acpWithPiAi));
+
+        const string acpWithOtherLlm = """
+            - id: llm-deepseek
+              config:
+                baseURL: https://example.com
+            """;
+        var partialOverlay = DeepSeekHarness.BuildDesktopLlmOverlayYaml(desktopYaml, acpWithOtherLlm);
+        Assert.NotNull(partialOverlay);
+        Assert.Contains("id: llm-pi-ai", partialOverlay);
+        Assert.Contains("id: agent-default-model", partialOverlay);
+        Assert.DoesNotContain("id: llm-deepseek", partialOverlay);
+    }
+
+    [Fact]
+    public void ReadModels_DeduplicatesOfficialFlashAliasAndNormalizesEfforts()
+    {
+        using var doc = JsonDocument.Parse("""
+            {
+              "category": "model",
+              "id": "model",
+              "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+              "options": [
+                {
+                  "group": "deepseek-official",
+                  "options": [
+                    { "value": "[\"deepseek-official\",\"deepseek-flash\"]", "name": "DeepSeek V4.1 Flash" },
+                    { "value": "[\"deepseek-official\",\"deepseek-v4-pro\"]", "name": "DeepSeek V4 Pro" }
+                  ]
+                }
+              ]
+            }
+            """);
+
+        var (defaultModel, models) = DeepSeekHarness.ReadModels(doc.RootElement, ["off", "low", "high", "max"]);
+        Assert.Equal("deepseek-flash", defaultModel);
+        Assert.Equal(2, models.Count);
+        var def = Assert.Single(models, m => m.IsCliDefault);
+        Assert.Equal("deepseek-flash", def.Id);
+        Assert.Equal(["minimal", "low", "high", "max"], def.SupportedEfforts);
+        Assert.DoesNotContain(models, m => m.Id == "deepseek-v4-flash");
+    }
+
+    [Fact]
+    public async Task Acp_OverlaysDesktopProvidersIntoProbeAndTurnAndCleansTempPatch()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var workspace = Directory.CreateTempSubdirectory("chorus-dsh-desktop-merge-");
+        try
+        {
+            var dshHome = Path.Combine(workspace.FullName, "dsh-home");
+            Directory.CreateDirectory(Path.Combine(dshHome, "profiles", "acp"));
+            Directory.CreateDirectory(Path.Combine(dshHome, "profiles", "desktop"));
+            await File.WriteAllTextAsync(Path.Combine(dshHome, "profiles", "acp", "cordis.patch.yml"), "{}\n");
+            await File.WriteAllTextAsync(Path.Combine(dshHome, "profiles", "desktop", "cordis.patch.yml"), """
+                - id: ui-settings
+                  config:
+                    enabled: true
+                - id: llm-pi-ai
+                  name: "@deepseek-ai/dsh-llm-pi-ai"
+                  config:
+                    providers:
+                      desktop-gw:
+                        displayName: Desktop Gateway
+                """);
+
+            var script = Path.Combine(workspace.FullName, "agent.ps1");
+            var launcher = Path.Combine(workspace.FullName, "dsh-fixture.cmd");
+            var patchRecordFile = Path.Combine(workspace.FullName, "patches.log");
+            await File.WriteAllTextAsync(script, """
+                $patches = @()
+                for ($i = 0; $i -lt $args.Count; $i++) {
+                    if ($args[$i] -eq '--patch' -and $i + 1 -lt $args.Count) {
+                        $patches += $args[$i + 1]
+                    }
+                }
+                if ($patches.Count -lt 1) { exit 30 }
+                $desktopOverlay = $patches[0]
+                if (!(Test-Path -LiteralPath $desktopOverlay)) { exit 31 }
+                $overlayText = Get-Content -LiteralPath $desktopOverlay -Raw
+                if ($overlayText -notmatch 'desktop-gw' -or $overlayText -match 'ui-settings') { exit 32 }
+                Add-Content -LiteralPath $env:CHORUS_PATCH_LOG -Value $desktopOverlay
+
+                $model = @{
+                    category = 'model'
+                    id = 'model'
+                    currentValue = '["deepseek-official","deepseek-v4-flash"]'
+                    options = @(
+                        @{group = 'deepseek-official'; options = @(
+                            @{value = '["deepseek-official","deepseek-flash"]'; name = 'DeepSeek V4.1 Flash'},
+                            @{value = '["deepseek-official","deepseek-v4-pro"]'; name = 'DeepSeek V4 Pro'}
+                        )},
+                        @{group = 'desktop-gw'; name = 'Desktop Gateway'; options = @(
+                            @{value = '["desktop-gw","gw-model"]'; name = 'Gateway Model'}
+                        )}
+                    )
+                }
+                $effort = @{
+                    category = 'thought_level'
+                    id = 'reasoning_effort'
+                    currentValue = 'high'
+                    options = @(@{value = 'off'}, @{value = 'low'}, @{value = 'high'}, @{value = 'max'})
+                }
+                while ($null -ne ($line = [Console]::In.ReadLine())) {
+                    $req = $line | ConvertFrom-Json
+                    $reply = @{ jsonrpc = '2.0'; id = $req.id }
+                    switch ($req.method) {
+                        'initialize' { $reply.result = @{ protocolVersion = 1 } }
+                        'session/new' { $reply.result = @{ sessionId = 's1'; configOptions = @($model, $effort) } }
+                        'session/close' { $reply.result = @{} }
+                        'session/set_config_option' {
+                            if ($req.params.configId -eq 'model') { $model.currentValue = $req.params.value }
+                            if ($req.params.configId -eq 'reasoning_effort') { $effort.currentValue = $req.params.value }
+                            $reply.result = @{ configOptions = @($model, $effort) }
+                        }
+                        'session/prompt' {
+                            if ($model.currentValue -ne '["desktop-gw","gw-model"]') { exit 33 }
+                            $update = @{ sessionId = 's1'; update = @{ sessionUpdate = 'agent_message_chunk'; content = @{ type = 'text'; text = 'desktop ok' } } }
+                            [Console]::Out.WriteLine((@{ jsonrpc = '2.0'; method = 'session/update'; params = $update } | ConvertTo-Json -Depth 8 -Compress))
+                            $reply.result = @{ stopReason = 'end_turn' }
+                        }
+                        default { exit 34 }
+                    }
+                    [Console]::Out.WriteLine(($reply | ConvertTo-Json -Depth 12 -Compress))
+                }
+                """);
+            await File.WriteAllTextAsync(launcher,
+                $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{script}\" %*\r\n");
+
+            var agent = new AgentConfig
+            {
+                Id = "deepseek-harness",
+                Name = "DeepSeek Harness",
+                Driver = AgentDriverType.Acp,
+                Installed = true,
+                CommandPath = launcher,
+                CommandArgs = ["--profile", "acp"],
+                EnvVars = new()
+                {
+                    ["DSH_HOME"] = dshHome,
+                    ["CHORUS_PATCH_LOG"] = patchRecordFile
+                }
+            };
+
+            var (credStatus, _) = DeepSeekHarness.DescribeCredentials(agent);
+            Assert.Equal("unknown", credStatus);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var (defaultModel, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent, cts.Token);
+            Assert.Equal("deepseek-flash", defaultModel);
+            Assert.Equal(3, models.Count);
+            Assert.Contains("Desktop", agent.ModelDiscoveryStatus);
+            var gwModel = Assert.Single(models, m => m.Id == "[\"desktop-gw\",\"gw-model\"]");
+            Assert.Equal(["minimal", "low", "high", "max"], gwModel.SupportedEfforts);
+
+            using (var driver = new AcpAgentDriver())
+            {
+                var events = await driver.RunTurnAsync(new AgentRunRequest(
+                    "room", agent.WithModelOverride(gwModel.Id), "hello", workspace.FullName, null, cts.Token)).ToListAsync();
+                Assert.Contains(events, e => e.Kind == AgentEventKind.TextDelta && e.Text == "desktop ok");
+                Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.Error);
+            }
+
+            var recordedPatches = (await File.ReadAllLinesAsync(patchRecordFile, cts.Token))
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .ToList();
+            Assert.Equal(2, recordedPatches.Count);
+            Assert.All(recordedPatches, p => Assert.False(File.Exists(p)));
+        }
+        finally
+        {
+            try { workspace.Delete(recursive: true); } catch { }
         }
     }
 }

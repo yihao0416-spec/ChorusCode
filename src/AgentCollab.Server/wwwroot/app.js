@@ -1252,6 +1252,10 @@ function getAgentSupportedEfforts(agent, explicitModelId) {
     return { mode: 'fixed', levels: highRange ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh'] };
   }
   if (driver === 'Acp') {
+    const opt = avail.find((m) => String(m.id || '').toLowerCase() === modelId.toLowerCase());
+    if (Array.isArray(opt?.supportedEfforts) && opt.supportedEfforts.length) {
+      return { mode: 'fixed', levels: opt.supportedEfforts };
+    }
     return { mode: 'dynamic', levels: REASONING_ORDER };
   }
   return { mode: 'none', levels: [] };

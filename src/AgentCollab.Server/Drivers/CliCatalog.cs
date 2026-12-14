@@ -121,7 +121,7 @@ public static class CliCatalog
             UpgradeCommand: "npm install -g @deepseek-ai/dsh@latest",
             DocsUrl: "https://github.com/deepseek-ai/deepseek-harness",
             LoginArgs: [],
-            LoginHint: "留空 API Key 和 Base URL 可使用 Harness ACP 已配置的供应商、模型和凭据。填写其中任一项将使用 ChorusCode 专用的 Harness 配置目录。自定义 Base URL 需兼容 DeepSeek Messages 接口。",
+            LoginHint: "留空 API Key 和 Base URL 可使用 Harness ACP 已配置的供应商与凭据；若仅在 Desktop profile 配了第三方供应商，会自动继承合并。填写其中任一项将使用 ChorusCode 专用的 Harness 配置目录。自定义 Base URL 需兼容 DeepSeek Messages 接口。",
             LogoutArgs: [],
             BaseUrlEnvVar: DeepSeekHarness.BaseUrlEnvVar,
             ApiKeyEnvVar: DeepSeekHarness.ApiKeyEnvVar,

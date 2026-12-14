@@ -33,7 +33,7 @@ cd E:\workspace\Agent\AgentCollaboration\ChorusCode
 
 ChorusCode 会探测 PATH 中的 `dsh` 与 Windows 桌面版自带的 CLI。也可以在智能体管理器用 Node.js 24.9 或以上版本安装官方 `@deepseek-ai/dsh`。使用兼容 `dsh --profile acp` 的版本。
 
-在 **设置 → 智能体管理 → DeepSeek Harness** 点 **刷新模型**，可同步本机 Harness 的 ACP 模型列表。选择模型时会保留供应商，同名模型可分别用于单聊或团队角色。只配置在 Harness 桌面 profile 的供应商，还需在 ACP profile 中启用。
+在 **设置 → 智能体管理 → DeepSeek Harness** 点 **刷新模型**，可同步本机 Harness 的 ACP 模型列表。选择模型时会保留供应商，同名模型可分别用于单聊或团队角色。若仅在 Harness 桌面版（`desktop` profile）配置了第三方供应商而 `acp` profile 未覆盖，ChorusCode 会自动通过 `--patch` 继承这些供应商配置。
 
 已在 Harness ACP 配好供应商和凭据时，ChorusCode 的 API Key 和 Base URL 留空即可。也可以在 ChorusCode 填写并保存 DeepSeek API Key。自定义 Base URL 需兼容 DeepSeek Messages 接口。
 

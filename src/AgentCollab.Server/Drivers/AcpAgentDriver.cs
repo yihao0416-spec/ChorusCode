@@ -34,7 +34,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
             scratch = Directory.CreateTempSubdirectory("chorus-dsh-models-");
             var patch = Path.Combine(scratch.FullName, "catalog.json");
             // Load the same ACP configuration and credentials as a turn, with temporary session storage.
@@ -52,11 +52,13 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             ct.ThrowIfCancellationRequested();
             if (session.StartupError is null)
             {
-                var catalog = DeepSeekHarness.ReadModels(session.ModelOption);
+                var catalog = DeepSeekHarness.ReadModels(session.ModelOption, session.SupportedReasoningValues);
                 await session.CloseProbeAsync(timeout.Token);
                 if (catalog.Models.Count > 0)
                 {
-                    agent.ModelDiscoveryStatus = $"ACP 返回 {catalog.Models.Count} 个模型";
+                    agent.ModelDiscoveryStatus = session.UsedDesktopProfileOverlay
+                        ? $"ACP 返回 {catalog.Models.Count} 个模型（已合并 Desktop 供应商）"
+                        : $"ACP 返回 {catalog.Models.Count} 个模型";
                     return catalog;
                 }
                 agent.ModelDiscoveryStatus = "ACP 已连接，但未返回可选模型目录；当前显示内置预设";
@@ -323,6 +325,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private readonly AgentConfig _agent;
         private readonly ApprovalService? _approvals;
         private readonly bool _catalogProbe;
+        private readonly string? _desktopOverlayPatchPath;
         private readonly Process? _proc;
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
@@ -338,6 +341,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private string? _reasoningConfigId;
         private string? _currentReasoningValue;
         private List<string> _supportedReasoningValues = [];
+        public IReadOnlyList<string> SupportedReasoningValues => _supportedReasoningValues;
+        public bool UsedDesktopProfileOverlay => _desktopOverlayPatchPath is not null;
         public string? StartupError { get; private set; }
         public bool HasPrompted { get; set; }
         public SemaphoreSlim TurnLock { get; } = new(1, 1);
@@ -361,8 +366,6 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             Model = (agent.DefaultModel ?? string.Empty).Trim();
             StartupPermissionPolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
 
-            var args = catalogPatch is null ? agent.CommandArgs : [.. agent.CommandArgs, "--patch", catalogPatch];
-            var exe = CliProcessHelper.ResolveWindowsLaunch(agent.CommandPath, args);
             var env = CliProcessHelper.BuildAgentEnvironment(agent);
             if (IsDeepSeekHarness)
             {
@@ -376,6 +379,21 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 if (_catalogProbe)
                     env["DSH_TELEMETRY_MODE"] = "DISABLED";
             }
+            _desktopOverlayPatchPath = IsDeepSeekHarness
+                ? DeepSeekHarness.TryCreateDesktopLlmOverlayPatch(agent, env)
+                : null;
+            List<string> args = [.. agent.CommandArgs];
+            if (_desktopOverlayPatchPath is not null)
+            {
+                args.Add("--patch");
+                args.Add(_desktopOverlayPatchPath);
+            }
+            if (catalogPatch is not null)
+            {
+                args.Add("--patch");
+                args.Add(catalogPatch);
+            }
+            var exe = CliProcessHelper.ResolveWindowsLaunch(agent.CommandPath, args);
             var psi = CliProcessHelper.CreateStartInfo(exe, [], WorkingDirectory, redirectStdin: true, extraEnv: env);
             _proc = Process.Start(psi);
             if (_proc is null)
@@ -442,8 +460,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 }
                 if (string.IsNullOrEmpty(SessionId)) throw new InvalidOperationException("驱动未返回会话标识。");
                 ModelOption = DeepSeekHarness.FindModelOption(session);
-                if (_catalogProbe) return;
                 ReadReasoningOptions(session);
+                if (_catalogProbe) return;
                 if (!string.IsNullOrWhiteSpace(Model))
                 {
                     if (ModelOption is { ValueKind: JsonValueKind.Object } option)
@@ -849,6 +867,10 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             {
                 CliProcessHelper.TryKillTree(_proc);
                 _proc.Dispose();
+            }
+            if (_desktopOverlayPatchPath is not null)
+            {
+                try { File.Delete(_desktopOverlayPatchPath); } catch { }
             }
             // Active writers and turns release these managed semaphores in their finally blocks.
         }
