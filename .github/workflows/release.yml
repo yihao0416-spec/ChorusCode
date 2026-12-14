@@ -1,0 +1,115 @@
+name: Release ChorusCode Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.3.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version and tag
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}".Trim()
+          } else {
+            "${{ github.ref_name }}".Trim()
+          }
+          if (-not $rawTag.StartsWith('v')) { $rawTag = "v$rawTag" }
+          $ver = $rawTag.TrimStart('v')
+          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Tag: $rawTag, Version: $ver"
+
+      - name: Run unit tests
+        run: dotnet test tests/AgentCollab.Tests/AgentCollab.Tests.csproj -c Release --verbosity normal
+
+      - name: Publish win-x64 self-contained desktop build
+        run: >
+          dotnet publish src/ChorusCode.Desktop/ChorusCode.Desktop.csproj
+          -c Release -r win-x64 --self-contained true
+          -p:Version=$env:RELEASE_VERSION
+          -p:InformationalVersion=$env:RELEASE_VERSION
+          -o release-out/ChorusCode-win-x64
+
+      - name: Package zip, SHA256SUMS, and latest.json
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $assetName = "ChorusCode-win-x64.zip"
+          $zipPath = "release-artifacts/$assetName"
+          Compress-Archive -Path "release-out/ChorusCode-win-x64/*" -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $assetName" | Out-File -FilePath "release-artifacts/SHA256SUMS.txt" -Encoding ascii
+
+          $size = (Get-Item $zipPath).Length
+          $repo = "${{ github.repository }}"
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
+
+          $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          $notes = if ($prevTag) {
+            (git log "$prevTag..HEAD" --pretty=format:"- %s" | Out-String).Trim()
+          } else {
+            (git log -n 15 --pretty=format:"- %s" | Out-String).Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "ChorusCode $tag"
+          }
+
+          $manifest = [ordered]@{
+            version = $ver
+            tag = $tag
+            publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes = $notes
+            releaseUrl = "https://github.com/$repo/releases/tag/$tag"
+            assetName = $assetName
+            downloadUrl = "https://github.com/$repo/releases/download/$tag/$assetName"
+            sha256 = $hash
+            size = $size
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "release-artifacts/latest.json" -Encoding utf8
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag `
+              release-artifacts/ChorusCode-win-x64.zip `
+              release-artifacts/latest.json `
+              release-artifacts/SHA256SUMS.txt `
+              --clobber
+          } else {
+            gh release create $tag `
+              release-artifacts/ChorusCode-win-x64.zip `
+              release-artifacts/latest.json `
+              release-artifacts/SHA256SUMS.txt `
+              --title "ChorusCode $tag" `
+              --generate-notes
+          }

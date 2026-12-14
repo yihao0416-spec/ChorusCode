@@ -63,6 +63,10 @@ public static class ServerHost
         builder.Services.AddSingleton<DelegationService>();
         builder.Services.AddSingleton<GroupChatOrchestrator>();
         builder.Services.AddSingleton<ArenaService>();
+        builder.Services.AddSingleton(new UpdateService(
+            dataDir: dataDir,
+            isDesktop: desktopBridge is not null,
+            requestQuit: desktopBridge is not null ? () => desktopBridge.QuitApplication() : null));
 
         var app = builder.Build();
         if (desktopBridge is not null) ArgumentException.ThrowIfNullOrEmpty(desktopSession);
@@ -183,8 +187,14 @@ public static class ServerHost
             dbPath = db.DbPath,
             lastViewed = db.GetLastViewed(),
             userProfileDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            version = "0.3.0"
+            version = AppVersion.Current
         }));
+
+        app.MapGet("/api/update/status", (UpdateService updater) => Results.Ok(updater.GetStatus()));
+        app.MapPost("/api/update/check", async (UpdateService updater, CancellationToken ct) =>
+            Results.Ok(await updater.CheckForUpdatesAsync(ct)));
+        app.MapPost("/api/update/download", (UpdateService updater) => Results.Ok(updater.StartDownload()));
+        app.MapPost("/api/update/apply", (UpdateService updater) => Results.Ok(updater.ApplyUpdate()));
 
         app.MapPost("/api/system/pick-folder", async () =>
         {

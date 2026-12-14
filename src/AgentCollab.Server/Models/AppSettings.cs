@@ -131,6 +131,7 @@ public sealed class AppSettings
     public Dictionary<string, string> ModelDefaultEfforts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool NotifyOnTurnComplete { get; set; } = true;
     public bool AutoInjectProjectRules { get; set; } = true;
+    public int UpdateCheckIntervalSeconds { get; set; } = 3600;
     public List<string> QuickChatAgentIds { get; set; } = [];
 
     public AppSettings Normalized() => new()
@@ -156,6 +157,7 @@ public sealed class AppSettings
         ModelDefaultEfforts = NormalizeModelDefaultEfforts(ModelDefaultEfforts),
         NotifyOnTurnComplete = NotifyOnTurnComplete,
         AutoInjectProjectRules = AutoInjectProjectRules,
+        UpdateCheckIntervalSeconds = UpdateCheckIntervalSeconds <= 0 ? 0 : Math.Clamp(UpdateCheckIntervalSeconds, 5, 604800),
         QuickChatAgentIds = (QuickChatAgentIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
     };
 

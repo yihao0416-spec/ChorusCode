@@ -27,7 +27,7 @@ def install_module(page):
                 runTerminalCommand, renderTerminalSession, renderMessageCard, openSummaryModal,
                 showConfirmDialog, renderConversationLists, loadMessagePage, runCliInstallStream,
                 renderAgentSelects, getExecutableAgents, buildAgentModelOptionsHtml, renderAgentManagerList,
-                switchSettingsTab, renderMembersPaneFromList});
+                switchSettingsTab, renderMembersPaneFromList, renderUpdateState, checkAppUpdates});
               Object.defineProperty(window, 'api', {get: () => api, set: fn => { api = fn; }});
               window.moduleReady = true;
             '''

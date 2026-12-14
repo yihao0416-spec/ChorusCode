@@ -82,6 +82,7 @@ const state = {
   agentFilter: 'all',
   installAbortCtrl: null,
   systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.3.0' },
+  updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
 };
@@ -877,6 +878,7 @@ async function init() {
   $('btnRetryStartup').onclick = () => loadStartup(false);
   await loadStartup(true);
   inbox.start();
+  scheduleAutoUpdateCheck({ immediateInitial: true });
 }
 
 async function loadStartup(firstVisit) {
@@ -937,6 +939,173 @@ async function loadSystemInfo() {
   $('aboutVersion').textContent = `v${state.systemInfo.version} · 多智能体协同与群聊桌面工作台`;
   $('aboutDataDir').textContent = state.systemInfo.dataDir || '-';
   $('aboutDbPath').textContent = state.systemInfo.dbPath || '-';
+  if ($('cornerVersionTag')) $('cornerVersionTag').textContent = `v${state.systemInfo.version}`;
+}
+
+function formatUpdateBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+let updatePollTimer = null;
+
+function renderUpdateState(snap) {
+  if (!snap) return;
+  state.updateState = snap;
+  const st = String(snap.status || 'idle');
+  const pill = $('btnUpdatePill');
+  const dot = $('settingsAboutDot');
+  const titleEl = $('updateStatusTitle');
+  const subEl = $('updateStatusSub');
+  const checkBtn = $('btnCheckUpdate');
+  const progWrap = $('updateProgressWrap');
+  const progFill = $('updateProgressFill');
+  const progText = $('updateProgressText');
+  const notesBox = $('updateNotesBox');
+  const blockedEl = $('updateBlockedHint');
+  const dlBtn = $('btnDownloadUpdate');
+  const applyBtn = $('btnApplyUpdate');
+  const relBtn = $('btnOpenReleasePage');
+
+  const hasNew = ['available', 'downloading', 'ready', 'applying'].includes(st) && !!snap.latestVersion;
+  if (pill) {
+    pill.hidden = !hasNew;
+    pill.classList.toggle('is-ready', st === 'ready');
+    if (st === 'ready') pill.textContent = `🔄 更新就绪 v${snap.latestVersion}`;
+    else if (st === 'downloading') pill.textContent = `⬇ 下载中 ${snap.percent || 0}%`;
+    else if (hasNew) pill.textContent = `⬆ 新版本 v${snap.latestVersion}`;
+  }
+  if (dot) dot.hidden = !hasNew;
+  const cornerTag = $('cornerVersionTag');
+  if (cornerTag) {
+    const curVer = snap.currentVersion || state.systemInfo.version;
+    cornerTag.textContent = `v${curVer}`;
+    cornerTag.classList.toggle('has-update', hasNew);
+    cornerTag.title = hasNew
+      ? `当前 v${curVer} · 发现新版本 v${snap.latestVersion}（点击查看）`
+      : `当前版本 v${curVer} · 点击检查更新`;
+  }
+
+  if (titleEl) {
+    if (st === 'checking') titleEl.textContent = '正在检查 GitHub Releases…';
+    else if (st === 'available') titleEl.textContent = `发现新版本 v${snap.latestVersion}（当前 v${snap.currentVersion}）`;
+    else if (st === 'downloading') titleEl.textContent = `正在下载 v${snap.latestVersion}…`;
+    else if (st === 'ready') titleEl.textContent = `新版本 v${snap.latestVersion} 已校验就绪`;
+    else if (st === 'applying') titleEl.textContent = `正在安装 v${snap.latestVersion} 并重启…`;
+    else if (st === 'up_to_date') titleEl.textContent = `已是最新版本（v${snap.currentVersion}）`;
+    else if (st === 'error') titleEl.textContent = '更新检查或下载失败';
+    else titleEl.textContent = `当前版本 v${snap.currentVersion}`;
+  }
+  if (subEl) {
+    subEl.textContent = snap.message || snap.error || '点击右侧按钮检查 GitHub Releases 最新版本';
+  }
+  if (checkBtn) {
+    checkBtn.disabled = st === 'checking' || st === 'downloading' || st === 'applying';
+    checkBtn.textContent = st === 'checking' ? '检查中…' : '检查更新';
+  }
+
+  if (progWrap && progFill && progText) {
+    const showProg = st === 'downloading' || st === 'ready';
+    progWrap.hidden = !showProg;
+    if (showProg) {
+      const pct = Math.max(0, Math.min(100, Number(snap.percent || 0)));
+      progFill.style.width = `${pct}%`;
+      const sizeStr = snap.totalBytes > 0
+        ? `${formatUpdateBytes(snap.downloadedBytes)} / ${formatUpdateBytes(snap.totalBytes)}`
+        : formatUpdateBytes(snap.downloadedBytes);
+      progText.textContent = st === 'ready'
+        ? `校验通过 (${sizeStr}) · SHA-256 ${String(snap.verifiedSha256 || '').slice(0, 12)}`
+        : `已下载 ${sizeStr} (${pct}%)`;
+    }
+  }
+
+  if (notesBox) {
+    const notes = String(snap.releaseNotes || '').trim();
+    notesBox.hidden = !notes;
+    notesBox.textContent = notes;
+  }
+
+  if (blockedEl) {
+    const showBlocked = hasNew && snap.canAutoUpdate === false && !!snap.autoUpdateBlockedReason;
+    blockedEl.hidden = !showBlocked;
+    blockedEl.textContent = showBlocked ? snap.autoUpdateBlockedReason : '';
+  }
+
+  if (dlBtn) {
+    dlBtn.hidden = !(st === 'available' || (st === 'error' && !!snap.downloadUrl)) || snap.canAutoUpdate === false;
+  }
+  if (applyBtn) {
+    applyBtn.hidden = st !== 'ready' || snap.canAutoUpdate === false;
+    applyBtn.disabled = st === 'applying';
+  }
+  if (relBtn) {
+    relBtn.hidden = !snap.releaseUrl;
+  }
+}
+
+async function checkAppUpdates({ silent = false } = {}) {
+  try {
+    if (!silent && state.updateState) renderUpdateState({ ...state.updateState, status: 'checking', message: '正在检查 GitHub 最新版本…' });
+    const snap = await api('/api/update/check', { method: 'POST' });
+    renderUpdateState(snap);
+    if (snap?.status === 'downloading') pollUpdateDownload();
+    if (!silent) {
+      if (snap?.status === 'available') showToast(`发现新版本 v${snap.latestVersion}`);
+      else if (snap?.status === 'ready') showToast(`新版本 v${snap.latestVersion} 已下载就绪`);
+      else if (snap?.status === 'up_to_date') showToast(snap.message || '当前已是最新版本');
+      else if (snap?.status === 'error') showToast(snap.error || '检查更新失败', 'error');
+    }
+    return snap;
+  } catch (err) {
+    if (!silent) showToast(err?.message || '检查更新失败', 'error');
+    return null;
+  }
+}
+
+function pollUpdateDownload() {
+  if (updatePollTimer) clearTimeout(updatePollTimer);
+  updatePollTimer = setTimeout(async () => {
+    updatePollTimer = null;
+    try {
+      const snap = await api('/api/update/status');
+      renderUpdateState(snap);
+      if (snap?.status === 'downloading') {
+        pollUpdateDownload();
+      } else if (snap?.status === 'ready') {
+        showToast(`v${snap.latestVersion} 下载校验完成，可在「关于与存储」中安装并重启`);
+      } else if (snap?.status === 'error') {
+        showToast(snap.error || '下载更新失败', 'error');
+      }
+    } catch { /* ignore transient poll errors */ }
+  }, 400);
+}
+
+let autoUpdateTimer = null;
+
+function scheduleAutoUpdateCheck({ immediateInitial = false } = {}) {
+  if (autoUpdateTimer) {
+    clearTimeout(autoUpdateTimer);
+    autoUpdateTimer = null;
+  }
+  const raw = Number(state.settings?.updateCheckIntervalSeconds ?? 3600);
+  if (!Number.isFinite(raw) || raw <= 0) return;
+  const intervalMs = Math.max(5, Math.min(604800, Math.floor(raw))) * 1000;
+  const delayMs = immediateInitial ? Math.min(2500, intervalMs) : intervalMs;
+  const tick = async () => {
+    autoUpdateTimer = null;
+    const st = state.updateState?.status;
+    if (st !== 'downloading' && st !== 'applying') {
+      await checkAppUpdates({ silent: true });
+    }
+    const latestRaw = Number(state.settings?.updateCheckIntervalSeconds ?? 3600);
+    if (Number.isFinite(latestRaw) && latestRaw > 0) {
+      const nextMs = Math.max(5, Math.min(604800, Math.floor(latestRaw))) * 1000;
+      autoUpdateTimer = setTimeout(tick, nextMs);
+    }
+  };
+  autoUpdateTimer = setTimeout(tick, delayMs);
 }
 
 async function loadSettings() {
@@ -5445,6 +5614,8 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
     switchSettingsTab(initialTab);
     return;
   }
+  if (state.updateState) renderUpdateState(state.updateState);
+  else api('/api/update/status').then(renderUpdateState).catch(() => {});
   state.dirtyAgentIds.clear();
   document.querySelectorAll('input[name="settingCloseAction"]').forEach((r) => { r.checked = r.value === (s.closeAction || 'ask'); });
   document.querySelectorAll('input[name="settingPermPolicy"]').forEach((r) => { r.checked = r.value === (s.permissionPolicy || 'auto'); });
@@ -5459,6 +5630,9 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
   $('settingAccentGlow').checked = s.accentGlow !== false;
   $('settingCompactMessages').checked = !!s.compactMessages;
   $('settingSendOnEnter').checked = s.sendOnEnter !== false;
+  if ($('settingUpdateCheckInterval')) {
+    $('settingUpdateCheckInterval').value = String(s.updateCheckIntervalSeconds ?? 3600);
+  }
   const prefs = getVisualPrefs();
   document.querySelectorAll('#settingVisualTheme [data-visual-theme]').forEach((b) => {
     b.classList.toggle('active', b.dataset.visualTheme === prefs.theme);
@@ -5890,6 +6064,10 @@ async function saveSettingsFromModal() {
   const closeAction = document.querySelector('input[name="settingCloseAction"]:checked')?.value || 'ask';
   const permissionPolicy = document.querySelector('input[name="settingPermPolicy"]:checked')?.value || 'auto';
   const nextDefaultWs = $('settingDefaultWorkspace').value.trim();
+  const rawUpdInterval = Number($('settingUpdateCheckInterval')?.value ?? state.settings.updateCheckIntervalSeconds ?? 3600);
+  const updateCheckIntervalSeconds = (!Number.isFinite(rawUpdInterval) || rawUpdInterval <= 0)
+    ? 0
+    : Math.max(5, Math.min(604800, Math.floor(rawUpdInterval)));
   const payload = {
     ...state.settings,
     closeAction,
@@ -5905,10 +6083,12 @@ async function saveSettingsFromModal() {
     defaultGroupMode: $('settingDefaultMode').value,
     defaultMaxAutoHops: Number($('settingDefaultHops').value),
     defaultUseWorktree: $('settingDefaultWorktree').checked,
+    updateCheckIntervalSeconds,
     quickChatAgentIds: state.settings.quickChatAgentIds || []
   };
 
   state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+  scheduleAutoUpdateCheck({ immediateInitial: false });
   if (nextDefaultWs) state.heroWorkspace = nextDefaultWs;
   state.heroMode = state.settings.defaultGroupMode || 'mention';
   applyAppearanceSettings();
@@ -8412,7 +8592,9 @@ function bindEvents() {
       if (!$('modalConfirm').hidden) return true;
       confirmDiscardAgentEdits().then((ok) => {
         if (ok && !modalEl.hidden) {
-          state.dirtyAgentIds.clear();
+          if (state.updateState) renderUpdateState(state.updateState);
+  else api('/api/update/status').then(renderUpdateState).catch(() => {});
+  state.dirtyAgentIds.clear();
           applyAppearanceSettings();
           modalEl.hidden = true;
         }
@@ -8420,7 +8602,9 @@ function bindEvents() {
       return true;
     }
     if (modalEl.id === 'modalSettings') {
-      state.dirtyAgentIds.clear();
+      if (state.updateState) renderUpdateState(state.updateState);
+  else api('/api/update/status').then(renderUpdateState).catch(() => {});
+  state.dirtyAgentIds.clear();
       applyAppearanceSettings();
     }
     if (modalEl.id === 'modalSummary') cancelSummaryRequest();
@@ -8596,6 +8780,44 @@ function bindEvents() {
   });
   $('btnSaveSettings').onclick = saveSettingsFromModal;
   $('btnOpenDataDir').onclick = () => api('/api/system/open-folder', { method: 'POST', body: JSON.stringify({}) });
+  if ($('cornerVersionTag')) $('cornerVersionTag').onclick = () => openSettingsModal('about');
+  if ($('btnUpdatePill')) $('btnUpdatePill').onclick = () => openSettingsModal('about');
+  if ($('btnCheckUpdate')) $('btnCheckUpdate').onclick = () => checkAppUpdates({ silent: false });
+  if ($('btnDownloadUpdate')) {
+    $('btnDownloadUpdate').onclick = async () => {
+      try {
+        const snap = await api('/api/update/download', { method: 'POST' });
+        renderUpdateState(snap);
+        if (snap?.status === 'downloading') pollUpdateDownload();
+      } catch (err) {
+        showToast(err?.message || '启动下载失败', 'error');
+      }
+    };
+  }
+  if ($('btnApplyUpdate')) {
+    $('btnApplyUpdate').onclick = async () => {
+      const ver = state.updateState?.latestVersion ? `v${state.updateState.latestVersion}` : '新版本';
+      const confirmed = await showConfirmDialog({
+        title: `安装更新并重启 (${ver})`,
+        message: `确定立即退出并升级到 ${ver} 吗？`,
+        detail: '本地数据库、密钥与会话记录保存在数据目录中，升级过程不会丢失个人数据。',
+        confirmText: '立即安装并重启'
+      });
+      if (!confirmed) return;
+      try {
+        const snap = await api('/api/update/apply', { method: 'POST' });
+        renderUpdateState(snap);
+        showToast('正在应用更新并重启 ChorusCode…');
+      } catch (err) {
+        showToast(err?.message || '安装更新失败', 'error');
+      }
+    };
+  }
+  if ($('btnOpenReleasePage')) {
+    $('btnOpenReleasePage').onclick = () => {
+      if (state.updateState?.releaseUrl) window.open(state.updateState.releaseUrl, '_blank');
+    };
+  }
 
   // Sidebar workspace tree actions, conversation click / 2-step safe delete / dblclick rename
   $('convScroll').onclick = async (e) => {
