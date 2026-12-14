@@ -53,16 +53,50 @@ jobs:
           -p:InformationalVersion=$env:RELEASE_VERSION
           -o release-out/ChorusCode-win-x64
 
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          $candidates = @(
+            $isccCmd,
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $iscc = $candidates | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+          $srcDir = (Resolve-Path 'release-out/ChorusCode-win-x64').Path
+          $outDir = (Resolve-Path 'release-artifacts').Path
+          & $iscc "/DAppVersion=$env:RELEASE_VERSION" "/DSourceDir=$srcDir" "/DOutputDir=$outDir" "installer/ChorusCode.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
       - name: Package zip, SHA256SUMS, and latest.json
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
           $assetName = "ChorusCode-win-x64.zip"
           $zipPath = "release-artifacts/$assetName"
+          $setupName = "ChorusCode-Setup-x64.exe"
+          $setupPath = "release-artifacts/$setupName"
           Compress-Archive -Path "release-out/ChorusCode-win-x64/*" -DestinationPath $zipPath -Force
 
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $assetName" | Out-File -FilePath "release-artifacts/SHA256SUMS.txt" -Encoding ascii
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  $assetName",
+            "$setupHash  $setupName"
+          ) | Out-File -FilePath "release-artifacts/SHA256SUMS.txt" -Encoding ascii
 
           $size = (Get-Item $zipPath).Length
           $repo = "${{ github.repository }}"
@@ -87,7 +121,8 @@ jobs:
             releaseUrl = "https://github.com/$repo/releases/tag/$tag"
             assetName = $assetName
             downloadUrl = "https://github.com/$repo/releases/download/$tag/$assetName"
-            sha256 = $hash
+            installerUrl = "https://github.com/$repo/releases/download/$tag/$setupName"
+            sha256 = $zipHash
             size = $size
           }
           $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "release-artifacts/latest.json" -Encoding utf8
@@ -101,12 +136,14 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag `
+              release-artifacts/ChorusCode-Setup-x64.exe `
               release-artifacts/ChorusCode-win-x64.zip `
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
               --clobber
           } else {
             gh release create $tag `
+              release-artifacts/ChorusCode-Setup-x64.exe `
               release-artifacts/ChorusCode-win-x64.zip `
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
