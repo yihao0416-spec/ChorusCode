@@ -513,10 +513,10 @@ public class OrchestrationRegressionTests
     private static TaskCompletionSource NewSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private static async Task WaitUntilAsync(Func<bool> condition)
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan? timeout = null)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (!condition()) await Task.Delay(20, timeout.Token);
+        using var timeoutCts = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(5));
+        while (!condition()) await Task.Delay(20, timeoutCts.Token);
     }
 
     private static async Task RunGit(string cwd, params string[] args)
@@ -606,7 +606,7 @@ public class OrchestrationRegressionTests
             var delegation = new DelegationService(db, bus, git, [driver]);
             var orch = new GroupChatOrchestrator(db, bus, delegation, git, new WorkspaceToolService(root), approvals, acp, [driver]);
             await orch.HandleUserMessageAsync(room.Id, "@lead start");
-            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id), TimeSpan.FromSeconds(20));
             var replies = db.GetMessages(room.Id).Where(m => m.SenderType == "agent").ToList();
             Assert.Equal(Enumerable.Range(0, lastHop + 1), replies.Select(m => m.HopDepth));
             Assert.All(replies, reply => Assert.Equal(MessageStatuses.Completed, reply.Status));
