@@ -20,11 +20,12 @@ public static class GroupModes
 public static class AutoHopLimits
 {
     public const int Unlimited = -1;
-    public const int MaxFinite = 10;
+    public const int MaxFinite = int.MaxValue;
 
-    public static int Normalize(int limit) => limit == Unlimited ? Unlimited : Math.Clamp(limit, 0, MaxFinite);
+    // 0 is accepted as the user-facing "unlimited" input and stored as the legacy -1 sentinel.
+    public static int Normalize(int limit) => limit <= 0 ? Unlimited : limit;
 
-    public static bool Allows(int limit, int hop) => limit == Unlimited || hop <= limit;
+    public static bool Allows(int limit, int hop) => limit <= 0 || hop <= limit;
 }
 
 public static class MessageStatuses

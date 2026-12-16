@@ -1076,7 +1076,7 @@
               <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
               <div>
                 <div style="font-size:16px;font-weight:600;">ChorusCode</div>
-                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.1 · 多智能体协同与群聊桌面工作台</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.2 · 多智能体协同与群聊桌面工作台</div>
               </div>
             </div>
             <div class="update-card" id="updateCard">
@@ -1334,6 +1334,26 @@
     </div>
   </div>
 
+  <!-- Modal: Custom Auto-Hop Limit -->
+  <div id="modalHopLimit" class="modal-backdrop" hidden>
+    <div class="modal-card modal-close-card">
+      <div class="modal-header">
+        <h2>自定义接力轮数</h2>
+        <button class="icon-btn" data-close="modalHopLimit" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="hopLimitCustomInput">自动接力上限</label>
+        <input id="hopLimitCustomInput" class="input-compact" type="number" min="0" max="2147483647" step="1" inputmode="numeric" value="3" aria-describedby="hopLimitCustomHint">
+        <div id="hopLimitCustomHint" class="hop-limit-hint">输入正整数设置自定义轮数；输入 0 表示无限轮数。</div>
+        <div id="hopLimitCustomError" class="hop-limit-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="modalHopLimit" type="button">取消</button>
+        <button id="btnConfirmHopLimit" class="btn btn-primary" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Unified In-App Confirmation -->
   <div id="modalConfirm" class="modal-backdrop modal-confirm-backdrop" hidden>
     <div class="modal-card modal-confirm-card">
@@ -1379,7 +1399,7 @@
       <div class="modal-body"><div id="inboxList"></div></div>
     </div>
   </div>
-  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.1</button>
+  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.2</button>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

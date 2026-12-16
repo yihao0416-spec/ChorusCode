@@ -175,7 +175,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.1' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.2' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -191,6 +191,9 @@ const MODE_LABELS = {
 };
 const MODE_ORDER = ['mention', 'broadcast', 'round-robin', 'moderator'];
 const UNLIMITED_HOPS = -1;
+const CUSTOM_HOPS_VALUE = '__custom__';
+const MAX_HOPS_INPUT = 2147483647;
+let pendingHopLimitSelect = null;
 const PROVIDER_ROUTE_PREFIX = 'relay::';
 const PROVIDER_PROTOCOLS = [
   { id: 'openai-responses', label: 'OpenAI Responses' },
@@ -294,18 +297,103 @@ function getCompatibleCliNamesForProtocol(protocol) {
 }
 
 function describeHopLimit(hops = 3) {
-  return hops === UNLIMITED_HOPS ? '接力无限制' : `最多 ${hops} 轮接力`;
+  const value = Number(hops);
+  return !Number.isFinite(value) || value <= 0 ? '接力无限制' : `最多 ${value} 轮接力`;
 }
 
 function populateHopLimitOptions(select) {
   const isDefault = select.id === 'settingDefaultHops';
-  for (let hop = 0; hop <= 10; hop++) {
+  for (let hop = 1; hop <= 10; hop++) {
     let label = `${hop} 轮接力`;
-    if (isDefault && hop === 0) label += '（关闭自动接力）';
     if (isDefault && hop === 3) label += '（推荐）';
     select.add(new Option(label, String(hop), hop === 3, hop === 3));
   }
-  select.add(new Option('无限制', String(UNLIMITED_HOPS)));
+  select.add(new Option('自定义轮数…', CUSTOM_HOPS_VALUE));
+}
+
+function setHopLimitSelectValue(selectEl, hops) {
+  const value = Number(hops);
+  if (Number.isFinite(value) && value > 0) {
+    const finite = Math.min(Math.trunc(value), MAX_HOPS_INPUT);
+    let option = [...selectEl.options].find((opt) => opt.value === String(finite));
+    if (!option) {
+      option = new Option(`${finite} 轮接力`, String(finite));
+      // 自定义轮数永远排在固定选项之后、“自定义轮数…”之前，并按数值升序排列。
+      const nextOption = [...selectEl.options].find((opt) =>
+        opt.value !== CUSTOM_HOPS_VALUE && opt.value !== '' && Number(opt.value) > finite
+      );
+      const customOption = [...selectEl.options].find((opt) => opt.value === CUSTOM_HOPS_VALUE);
+      selectEl.add(option, nextOption || customOption || null);
+    }
+    option.hidden = false;
+    selectEl.value = String(finite);
+  } else {
+    // 0 是用户输入的无限值；原生值 0 只通过“自定义轮数”输入产生，不在下拉中直接列出。
+    let option = [...selectEl.options].find((opt) => opt.dataset.hopLimitUnlimited === 'true');
+    if (!option) {
+      option = new Option('无限轮数（0）', '0');
+      option.dataset.hopLimitUnlimited = 'true';
+      selectEl.add(option);
+    }
+    option.hidden = true;
+    selectEl.value = '0';
+  }
+  syncCustomSelect(selectEl);
+}
+
+function setHopLimitCustomError(message) {
+  const error = $('hopLimitCustomError');
+  error.textContent = message;
+  error.hidden = !message;
+  $('hopLimitCustomInput').setAttribute('aria-invalid', String(!!message));
+}
+
+function openHopLimitCustom(selectEl) {
+  pendingHopLimitSelect = selectEl;
+  const input = $('hopLimitCustomInput');
+  const current = Number(selectEl.value);
+  input.value = current > 0 ? String(current) : '0';
+  setHopLimitCustomError('');
+  $('modalHopLimit').hidden = false;
+  input.focus();
+  input.select();
+}
+
+function confirmHopLimitCustom() {
+  const selectEl = pendingHopLimitSelect;
+  if (!selectEl) {
+    $('modalHopLimit').hidden = true;
+    return;
+  }
+  const input = $('hopLimitCustomInput');
+  const raw = input.value.trim();
+  if (!/^\d+$/.test(raw)) {
+    setHopLimitCustomError('请输入 0 或正整数（0 表示无限轮数）');
+    input.focus();
+    return;
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed > MAX_HOPS_INPUT) {
+    setHopLimitCustomError(`轮数不能超过 ${MAX_HOPS_INPUT}`);
+    input.focus();
+    return;
+  }
+  const normalized = parsed === 0 ? UNLIMITED_HOPS : parsed;
+  pendingHopLimitSelect = null;
+  $('modalHopLimit').hidden = true;
+  setHopLimitSelectValue(selectEl, normalized);
+  selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+function bindHopLimitCustomControls() {
+  const input = $('hopLimitCustomInput');
+  input.addEventListener('input', () => setHopLimitCustomError(''));
+  input.addEventListener('keydown', (e) => {
+    if (isImeKey(e) || e.key !== 'Enter') return;
+    e.preventDefault();
+    confirmHopLimitCustom();
+  });
+  $('btnConfirmHopLimit').onclick = confirmHopLimitCustom;
 }
 
 const SLASH_COMMANDS = [
@@ -759,7 +847,7 @@ function openCselectMenu(selectEl, rec) {
 
   const menu = document.createElement('div');
   menu.className = 'cselect-menu';
-  const opts = [...selectEl.options];
+  const opts = [...selectEl.options].filter((opt) => !opt.hidden);
   const optBtns = [];
   const groupHeaders = [];
   const list = document.createElement('div');
@@ -791,7 +879,8 @@ function openCselectMenu(selectEl, rec) {
 
   let lastGroup = null;
   let currentGroupEntry = null;
-  opts.forEach((opt, idx) => {
+  opts.forEach((opt) => {
+    const isSelected = opt.selected;
     const parentGroup = opt.parentElement?.tagName === 'OPTGROUP' ? opt.parentElement : null;
     if (parentGroup !== lastGroup) {
       lastGroup = parentGroup;
@@ -808,17 +897,21 @@ function openCselectMenu(selectEl, rec) {
     }
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'cselect-option' + (idx === selectEl.selectedIndex ? ' selected' : '');
+    btn.className = 'cselect-option' + (isSelected ? ' selected' : '');
     btn.disabled = opt.disabled || !!opt.closest('optgroup:disabled');
     btn.setAttribute('role', 'option');
-    btn.setAttribute('aria-selected', String(idx === selectEl.selectedIndex));
+    btn.setAttribute('aria-selected', String(isSelected));
     btn.innerHTML = `<span>${escapeHtml(opt.textContent)}</span>` +
-      (idx === selectEl.selectedIndex ? `<span class="cselect-check">✓</span>` : '');
+      (isSelected ? `<span class="cselect-check">✓</span>` : '');
     btn.onclick = (e) => {
       e.stopPropagation();
-      selectEl.selectedIndex = idx;
       closeActiveCselect();
       rec.trigger.focus();
+      if (opt.value === CUSTOM_HOPS_VALUE) {
+        openHopLimitCustom(selectEl);
+        return;
+      }
+      selectEl.value = opt.value;
       selectEl.dispatchEvent(new Event('change', { bubbles: true }));
       syncCustomSelect(selectEl);
     };
@@ -968,6 +1061,7 @@ async function init() {
   dispatchHub = createDispatchHubController({ onJumpToMessage: jumpToTimelineMessage });
   initPaneResizers();
   bindEvents();
+  bindHopLimitCustomControls();
   bindModalFocus();
   $('btnRetryStartup').onclick = () => loadStartup(false);
   await loadStartup(true);
@@ -3464,8 +3558,7 @@ function renderDraftRoom() {
   $('convBranchPill').textContent = draft.useWorktree ? '待创建 Worktree' : '';
 
   if (isGroup) {
-    $('maxHopsSelect').value = String(draft.maxAutoHops ?? 3);
-    syncCustomSelect($('maxHopsSelect'));
+    setHopLimitSelectValue($('maxHopsSelect'), draft.maxAutoHops ?? 3);
     renderGroupRoomChrome({
       title: draft.title,
       groupMode: draft.groupMode,
@@ -3543,8 +3636,7 @@ function renderActiveConversation() {
   $('convBranchPill').textContent = c.branchName || '';
 
   if (isGroup) {
-    $('maxHopsSelect').value = String(c.maxAutoHops);
-    syncCustomSelect($('maxHopsSelect'));
+    setHopLimitSelectValue($('maxHopsSelect'), c.maxAutoHops);
     renderGroupRoomChrome({
       title: c.title,
       groupMode: c.groupMode,
@@ -5893,8 +5985,7 @@ function openCreateModal(kind, preferredWorkspace = null) {
   $('createWorkspace').value = preferredWorkspace || currentWorkspacePath() || state.settings.defaultWorkspace;
   $('createGroupMode').value = state.settings.defaultGroupMode || 'mention';
   syncCustomSelect($('createGroupMode'));
-  $('createMaxHops').value = String(state.settings.defaultMaxAutoHops ?? 3);
-  syncCustomSelect($('createMaxHops'));
+  setHopLimitSelectValue($('createMaxHops'), state.settings.defaultMaxAutoHops ?? 3);
   $('createUseWorktree').checked = !!(state.heroUseWorktree ?? state.settings.defaultUseWorktree);
 
   if (kind === 'group') {
@@ -5924,8 +6015,7 @@ function applyTeamPreset(presetId) {
   $('createTitle').value = preset.name;
   $('createGroupMode').value = preset.GroupMode || preset.groupMode;
   syncCustomSelect($('createGroupMode'));
-  $('createMaxHops').value = String(preset.maxAutoHops ?? state.settings.defaultMaxAutoHops ?? 3);
-  syncCustomSelect($('createMaxHops'));
+  setHopLimitSelectValue($('createMaxHops'), preset.maxAutoHops ?? state.settings.defaultMaxAutoHops ?? 3);
   $('createUseWorktree').checked = !!preset.useWorktree;
 
   renderRoleSlotsInto($('createMembersPicker'), 'create', preset.roles || [], { allowAutoAgent: false });
@@ -6143,9 +6233,8 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
     b.classList.toggle('active', Number(b.dataset.particleDensity) === prefs.density);
   });
   $('settingDefaultMode').value = s.defaultGroupMode || 'mention';
-  $('settingDefaultHops').value = String(s.defaultMaxAutoHops ?? 3);
   syncCustomSelect($('settingDefaultMode'));
-  syncCustomSelect($('settingDefaultHops'));
+  setHopLimitSelectValue($('settingDefaultHops'), s.defaultMaxAutoHops ?? 3);
   $('settingDefaultWorktree').checked = !!s.defaultUseWorktree;
 
   renderAgentManagerList();
@@ -7008,10 +7097,9 @@ function resetTeamEditor() {
   $('teamEditName').value = '';
   $('teamEditDesc').value = '';
   $('teamEditMode').value = state.settings.defaultGroupMode || 'mention';
-  $('teamEditHops').value = String(state.settings.defaultMaxAutoHops ?? 3);
   $('teamEditWorktree').checked = !!state.settings.defaultUseWorktree;
   syncCustomSelect($('teamEditMode'));
-  syncCustomSelect($('teamEditHops'));
+  setHopLimitSelectValue($('teamEditHops'), state.settings.defaultMaxAutoHops ?? 3);
   renderTeamMembersEditor([]);
   setTeamEditorDirty(false);
   const scrollEl = $('teamEditorScroll');
@@ -7023,10 +7111,9 @@ function loadTeamIntoEditor(team, cloneAsNew = false) {
   $('teamEditName').value = cloneAsNew ? `${team.name} (副本)` : team.name;
   $('teamEditDesc').value = team.description || '';
   $('teamEditMode').value = team.groupMode || 'mention';
-  $('teamEditHops').value = String(team.maxAutoHops ?? 3);
   $('teamEditWorktree').checked = !!team.useWorktree;
   syncCustomSelect($('teamEditMode'));
-  syncCustomSelect($('teamEditHops'));
+  setHopLimitSelectValue($('teamEditHops'), team.maxAutoHops ?? 3);
   renderTeamMembersEditor(team.roles || []);
   setTeamEditorDirty(!!cloneAsNew);
   if (cloneAsNew && $('btnSaveTeam')) $('btnSaveTeam').textContent = '另存为新团队';
@@ -9122,6 +9209,7 @@ function bindEvents() {
       ++arenaDetailRequest;
       clearTimeout(state.arenaPollTimer);
     }
+    if (modalEl.id === 'modalHopLimit') pendingHopLimitSelect = null;
     modalEl.hidden = true;
     return true;
   };

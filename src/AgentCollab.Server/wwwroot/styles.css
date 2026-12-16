@@ -1486,6 +1486,19 @@ body.compact-messages .msg-body {
   gap: 8px;
 }
 
+.hop-limit-hint {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.hop-limit-error {
+  margin-top: 4px;
+  color: #fca5a5;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 /* Settings Modal */
 .settings-layout {
   flex: 1;

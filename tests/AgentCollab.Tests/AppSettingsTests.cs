@@ -54,7 +54,7 @@ public class AppSettingsTests
             Assert.Equal(CloseActions.Minimize, loaded.CloseAction);
             Assert.Equal(@"E:\workspace\MyRepo", loaded.DefaultWorkspace);
             Assert.Equal(GroupModes.Broadcast, loaded.DefaultGroupMode);
-            Assert.Equal(10, loaded.DefaultMaxAutoHops);
+            Assert.Equal(99, loaded.DefaultMaxAutoHops);
             Assert.True(loaded.DefaultUseWorktree);
             Assert.False(loaded.AccentGlow);
             Assert.True(loaded.CompactMessages);
@@ -87,5 +87,24 @@ public class AppSettingsTests
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
+    }
+
+    [Theory]
+    [InlineData(0, AutoHopLimits.Unlimited)]
+    [InlineData(-1, AutoHopLimits.Unlimited)]
+    [InlineData(11, 11)]
+    [InlineData(99, 99)]
+    [InlineData(int.MaxValue, int.MaxValue)]
+    public void AutoHopLimitsNormalizeZeroToUnlimitedAndKeepCustomFiniteValues(int input, int expected)
+    {
+        Assert.Equal(expected, AutoHopLimits.Normalize(input));
+    }
+
+    [Fact]
+    public void AutoHopLimitsAllowCustomFiniteCountsAndUnlimitedZero()
+    {
+        Assert.True(AutoHopLimits.Allows(0, 1000));
+        Assert.True(AutoHopLimits.Allows(12, 12));
+        Assert.False(AutoHopLimits.Allows(12, 13));
     }
 }

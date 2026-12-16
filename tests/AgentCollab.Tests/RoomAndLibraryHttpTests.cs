@@ -60,35 +60,38 @@ public sealed class RoomAndLibraryHttpTests : IAsyncLifetime
 
     [Theory]
     [InlineData(0)]
-    [InlineData(10)]
-    [InlineData(AutoHopLimits.Unlimited)]
+    [InlineData(-1)]
+    [InlineData(12)]
+    [InlineData(99)]
     public async Task HopLimitSurvivesSettingsPresetLaunchAndRoomUpdate(int limit)
     {
+        var expected = limit <= 0 ? AutoHopLimits.Unlimited : limit;
         using var settings = await _client.PutAsJsonAsync("/api/settings", new AppSettings { DefaultMaxAutoHops = limit, DefaultWorkspace = _directory });
         settings.EnsureSuccessStatusCode();
-        Assert.Equal(limit, (await _client.GetFromJsonAsync<AppSettings>("/api/settings"))!.DefaultMaxAutoHops);
+        Assert.Equal(expected, (await _client.GetFromJsonAsync<AppSettings>("/api/settings"))!.DefaultMaxAutoHops);
 
         var request = new CreatePresetRequest("Relay", "", GroupModes.Mention, false,
             [new PresetRoleTemplate("Writer", "", true, "available")], limit);
         using var saved = await _client.PostAsJsonAsync("/api/presets", request);
         saved.EnsureSuccessStatusCode();
         var preset = Assert.Single(_db.GetCustomPresets());
-        Assert.Equal(limit, preset.MaxAutoHops);
+        Assert.Equal(expected, preset.MaxAutoHops);
         var exported = await _client.GetFromJsonAsync<LibraryExportBundle>("/api/library/export");
-        Assert.Equal(limit, Assert.Single(exported!.Presets).MaxAutoHops);
+        Assert.Equal(expected, Assert.Single(exported!.Presets).MaxAutoHops);
 
         using var launch = await _client.PostAsJsonAsync($"/api/teams/{preset.Id}/launch", new { workspacePath = _directory });
         launch.EnsureSuccessStatusCode();
         var room = Assert.Single(_db.GetConversations());
-        Assert.Equal(limit, room.MaxAutoHops);
-        var changed = limit == 10 ? AutoHopLimits.Unlimited : 10;
+        Assert.Equal(expected, room.MaxAutoHops);
+        var changed = limit > 0 ? 0 : 12;
+        var expectedChanged = changed <= 0 ? AutoHopLimits.Unlimited : changed;
         using var edit = await _client.PatchAsJsonAsync($"/api/conversations/{room.Id}", new { maxAutoHops = changed });
         edit.EnsureSuccessStatusCode();
-        Assert.Equal(changed, new AppDatabase(_directory).GetConversation(room.Id)!.MaxAutoHops);
+        Assert.Equal(expectedChanged, new AppDatabase(_directory).GetConversation(room.Id)!.MaxAutoHops);
 
         using var created = await _client.PostAsJsonAsync("/api/conversations", new { title = "From defaults", kind = "group", workspacePath = _directory });
         created.EnsureSuccessStatusCode();
-        Assert.Equal(limit, (await created.Content.ReadFromJsonAsync<ConversationDetailDto>())!.Conversation.MaxAutoHops);
+        Assert.Equal(expected, (await created.Content.ReadFromJsonAsync<ConversationDetailDto>())!.Conversation.MaxAutoHops);
     }
 
     [Fact]
@@ -143,4 +146,3 @@ public sealed class RoomAndLibraryHttpTests : IAsyncLifetime
         Directory.Delete(_directory, recursive: true);
     }
 }
-

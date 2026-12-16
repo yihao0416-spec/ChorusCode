@@ -569,7 +569,7 @@ public class OrchestrationRegressionTests
     }
 
     [Theory]
-    [InlineData(GroupModes.Mention, 0, 0)]
+    [InlineData(GroupModes.Mention, 0, 14)]
     [InlineData(GroupModes.Mention, 10, 10)]
     [InlineData(GroupModes.Moderator, 10, 10)]
     [InlineData(GroupModes.Mention, AutoHopLimits.Unlimited, 14)]

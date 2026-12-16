@@ -12,7 +12,7 @@
 
 - **原生桌面体验**：双击 `ChorusCode.exe` 或运行 `.\launch.ps1` 直接打开独立桌面窗口（无需手动开浏览器），数据持久化在 `%LOCALAPPDATA%\ChorusCode\data\agent-collab.db`。
 - **本地 CLI 原生驱动**：自动识别 **Claude Code**、**Codex CLI**、**OpenCode**，以及基于 ACP（JSON-RPC 2.0 over stdio）的 **Kimi Code**、**CodeBuddy**、**DeepSeek Harness** 和任意自定义 ACP 智能体。
-- **4 种群聊协作模式**：`@点名协作`、`全员并行`、`顺序圆桌`、`主持人调度`（支持自动 `@mention` 接力与 `MaxAutoHops` 防环上限）。
+- **4 种群聊协作模式**：`@点名协作`、`全员并行`、`顺序圆桌`、`主持人调度`（支持自动 `@mention` 接力与 `MaxAutoHops` 防环上限；下拉可选 1–10 轮或自定义任意正整数轮，填 `0` 表示无限轮数）。
 - **子任务委派与 Git Worktree 隔离**：支持 `<<<DELEGATE>>>` 自动派发与手动派发，支持独立分支与实时 Diff 查看。
 - **上下文交接 (Handoff)**：一键将当前会话摘要交接给另一位智能体继续执行。
 

@@ -197,7 +197,7 @@ public sealed class StoragePersistenceRegressionTests : IDisposable
         var storedPreset = Assert.Single(db.GetCustomPresets(), p => p.Name == "defaulted");
         Assert.StartsWith("pre_", storedPreset.Id);
         Assert.Equal(GroupModes.Mention, storedPreset.GroupMode);
-        Assert.Equal(10, storedPreset.MaxAutoHops);
+        Assert.Equal(99, storedPreset.MaxAutoHops);
 
         db.ImportLibrary([], [Preset("Case_Id", "first"), Preset("case_id", "second")]);
         Assert.Equal("second", Assert.Single(db.GetCustomPresets(),
