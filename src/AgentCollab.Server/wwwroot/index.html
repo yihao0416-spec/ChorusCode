@@ -93,8 +93,9 @@
 
       <div class="sidebar-dock">
         <div class="dock-left">
-          <button id="btnOpenSettings" class="icon-btn" title="设置" type="button">
+          <button id="btnOpenSettings" class="icon-btn badge-anchor" title="设置" type="button">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span id="settingsEntryUpdateDot" class="settings-entry-update-dot" aria-label="有可用更新" hidden></span>
           </button>
           <button id="btnManageAgents" class="icon-btn badge-anchor" title="本机智能体状态与配置" type="button">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>
@@ -1076,7 +1077,7 @@
               <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
               <div>
                 <div style="font-size:16px;font-weight:600;">ChorusCode</div>
-                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.2 · 多智能体协同与群聊桌面工作台</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.3 · 多智能体协同与群聊桌面工作台</div>
               </div>
             </div>
             <div class="update-card" id="updateCard">
@@ -1093,7 +1094,7 @@
                 </div>
                 <div id="updateProgressText" class="rc-desc" style="font-size:11px;margin-top:4px;">准备下载…</div>
               </div>
-              <pre id="updateNotesBox" class="update-notes-box" hidden></pre>
+              <div id="updateNotesBox" class="update-notes-box" hidden></div>
               <div id="updateBlockedHint" class="rc-desc update-blocked-hint" hidden></div>
               <div class="update-interval-row">
                 <div>
@@ -1354,6 +1355,39 @@
     </div>
   </div>
 
+  <!-- Modal: Update Available -->
+  <div id="modalUpdatePrompt" class="modal-backdrop update-prompt-backdrop" hidden>
+    <div class="modal-card modal-update-card" role="dialog" aria-modal="true" aria-labelledby="updatePromptTitle">
+      <div class="modal-header update-prompt-header">
+        <div class="update-prompt-heading">
+          <span class="update-prompt-icon" aria-hidden="true">↑</span>
+          <div>
+            <h2 id="updatePromptTitle">发现新版本</h2>
+            <div id="updatePromptSub" class="update-prompt-sub"></div>
+          </div>
+        </div>
+        <button class="icon-btn" data-close="modalUpdatePrompt" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body update-prompt-body">
+        <div id="updatePromptDetails" class="update-details"></div>
+        <div id="updatePromptProgressWrap" class="update-progress-wrap update-prompt-progress" hidden>
+          <div class="update-progress-track">
+            <div id="updatePromptProgressFill" class="update-progress-fill" style="width:0%"></div>
+          </div>
+          <div id="updatePromptProgressText" class="rc-desc update-prompt-progress-text">准备下载…</div>
+        </div>
+        <div id="updatePromptBlockedHint" class="rc-desc update-blocked-hint" hidden></div>
+      </div>
+      <div class="modal-footer update-prompt-footer">
+        <button id="btnUpdatePromptLater" class="btn btn-ghost" data-close="modalUpdatePrompt" type="button">稍后更新</button>
+        <div class="update-prompt-actions">
+          <button id="btnUpdatePromptPrimary" class="btn btn-primary" type="button">立即更新</button>
+          <button id="btnUpdatePromptSkip" class="btn btn-ghost update-prompt-skip" type="button">跳过此版本</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Unified In-App Confirmation -->
   <div id="modalConfirm" class="modal-backdrop modal-confirm-backdrop" hidden>
     <div class="modal-card modal-confirm-card">
@@ -1399,7 +1433,7 @@
       <div class="modal-body"><div id="inboxList"></div></div>
     </div>
   </div>
-  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.2</button>
+  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.3</button>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

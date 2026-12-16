@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.1.2"
+    assert corner.inner_text() == "v0.1.3"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
@@ -151,6 +151,177 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     assert page.locator("#modalSettings").is_visible()
     assert page.locator("#settingsTabAbout").evaluate("el => el.classList.contains('active')")
     assert page.locator("#settingUpdateCheckInterval").input_value() == "3600"
+
+
+def install_update_api_stub(page: Page, check: dict, downloading: dict | None = None,
+                            ready: dict | None = None, applying: dict | None = None) -> None:
+    page.evaluate(
+        """(snapshots) => {
+          window.updateTestCalls = [];
+          window.api = async (path) => {
+            window.updateTestCalls.push(path);
+            if (path === '/api/update/check') return snapshots.check;
+            if (path === '/api/update/download') return snapshots.downloading || snapshots.check;
+            if (path === '/api/update/status') return snapshots.ready || snapshots.check;
+            if (path === '/api/update/apply') return snapshots.applying || snapshots.check;
+            throw new Error(`unexpected api: ${path}`);
+          };
+        }""",
+        {"check": check, "downloading": downloading, "ready": ready, "applying": applying},
+    )
+
+
+def available_update(version: str = "0.4.0") -> dict:
+    return {
+        "currentVersion": "0.1.3",
+        "status": "available",
+        "latestVersion": version,
+        "releaseNotes": "- test: 内部记录\n- chore: 内部记录\n- feat: 可读的旧版更新",
+        "highlights": {
+            "purpose": "让更新提醒更清楚。",
+            "features": ["启动更新弹窗", "应用内下载"],
+            "fixes": ["修复轮询"],
+            "improvements": ["整理公告"],
+        },
+        "releaseUrl": f"https://github.com/yihao0416-spec/ChorusCode/releases/tag/v{version}",
+        "canAutoUpdate": True,
+        "downloadUrl": f"https://github.com/yihao0416-spec/ChorusCode/releases/download/v{version}/ChorusCode-win-x64.zip",
+        "message": f"发现新版本 v{version}",
+    }
+
+
+def verify_startup_update_prompt_actions_and_red_dots(page: Page) -> None:
+    install_fixture(page)
+    install_update_api_stub(page, available_update())
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+
+    prompt = page.locator("#modalUpdatePrompt")
+    assert prompt.is_visible()
+    assert "发现新版本 v0.4.0" in page.locator("#updatePromptTitle").inner_text()
+    details = page.locator("#updatePromptDetails")
+    assert details.locator('[data-update-section="purpose"]').inner_text().find("让更新提醒更清楚") >= 0
+    assert details.locator('[data-update-section="features"]').inner_text().find("启动更新弹窗") >= 0
+    assert details.locator('[data-update-section="fixes"]').inner_text().find("修复轮询") >= 0
+    assert details.locator('[data-update-section="improvements"]').inner_text().find("整理公告") >= 0
+    assert "test:" not in details.inner_text() and "chore:" not in details.inner_text()
+    assert page.locator("#btnUpdatePromptPrimary").inner_text() == "立即更新"
+    assert page.locator("#btnUpdatePromptLater").is_visible()
+    assert page.locator("#btnUpdatePromptSkip").is_visible()
+    assert page.locator("#settingsEntryUpdateDot").is_visible()
+    assert not page.locator("#settingsAboutDot").evaluate("el => el.hidden")
+
+    # 稍后更新：关闭弹窗，但设置入口和关于页的红点都必须保留。
+    page.locator("#btnUpdatePromptLater").click()
+    assert prompt.is_hidden()
+    assert page.locator("#settingsEntryUpdateDot").is_visible()
+    assert page.locator("#btnUpdatePill").is_visible()
+
+    page.locator("#btnOpenSettings").click()
+    assert page.locator("#modalSettings").is_visible()
+    assert page.locator("#settingsAboutDot").is_visible()
+    page.locator('.settings-nav-item[data-settings-tab="about"]').click()
+    assert page.locator("#settingsTabAbout").evaluate("el => el.classList.contains('active')")
+    about_details = page.locator("#updateNotesBox")
+    assert about_details.locator('[data-update-section="purpose"]').is_visible()
+    assert about_details.locator('[data-update-section="features"]').inner_text().find("应用内下载") >= 0
+    assert "test:" not in about_details.inner_text() and "chore:" not in about_details.inner_text()
+    assert page.locator("#settingsAboutDot").is_visible()
+
+    page.locator("#modalSettings [data-close]").first.click()
+    assert page.locator("#modalSettings").is_hidden()
+    # 同一次启动中后续的静默检查不应再次弹窗打扰。
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+    assert prompt.is_hidden()
+    assert page.locator("#settingsEntryUpdateDot").is_visible()
+
+
+def verify_startup_check_retries_prompt_after_error(page: Page) -> None:
+    install_fixture(page)
+    failed = {**available_update(), "status": "error", "error": "检查更新失败：网络不可用"}
+    install_update_api_stub(page, failed)
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+    assert page.locator("#modalUpdatePrompt").is_hidden()
+
+    install_update_api_stub(page, available_update())
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+    assert page.locator("#modalUpdatePrompt").is_visible()
+    assert "发现新版本 v0.4.0" in page.locator("#updatePromptTitle").inner_text()
+
+
+def verify_skip_version_is_scoped_and_persisted(page: Page) -> None:
+    install_fixture(page)
+    install_update_api_stub(page, available_update())
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+    assert page.locator("#modalUpdatePrompt").is_visible()
+
+    page.locator("#btnUpdatePromptSkip").click()
+    assert page.locator("#modalUpdatePrompt").is_hidden()
+    assert page.evaluate("() => localStorage.getItem('ac_update_skipped_version')") == "0.4.0"
+    assert page.locator("#settingsEntryUpdateDot").is_hidden()
+    assert page.locator("#settingsAboutDot").evaluate("el => el.hidden")
+    assert page.locator("#btnUpdatePill").is_hidden()
+
+    # 新开的窗口共用 localStorage，相当于下次启动；被跳过的版本不再弹窗或亮红点。
+    same_version_page = page.context.new_page()
+    same_version_page.set_default_timeout(4000)
+    try:
+        install_fixture(same_version_page)
+        install_update_api_stub(same_version_page, available_update())
+        same_version_page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+        assert same_version_page.locator("#modalUpdatePrompt").is_hidden()
+        assert same_version_page.locator("#settingsEntryUpdateDot").is_hidden()
+    finally:
+        same_version_page.close()
+
+    newer_version_page = page.context.new_page()
+    newer_version_page.set_default_timeout(4000)
+    try:
+        install_fixture(newer_version_page)
+        install_update_api_stub(newer_version_page, available_update("0.5.0"))
+        newer_version_page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+        assert newer_version_page.locator("#modalUpdatePrompt").is_visible()
+        assert "v0.5.0" in newer_version_page.locator("#updatePromptTitle").inner_text()
+        assert newer_version_page.locator("#settingsEntryUpdateDot").is_visible()
+    finally:
+        newer_version_page.close()
+
+
+def verify_prompt_downloads_and_installs_in_app(page: Page) -> None:
+    install_fixture(page)
+    available = available_update()
+    downloading = {
+        **available, "status": "downloading", "downloadedBytes": 52428800,
+        "totalBytes": 104857600, "percent": 50,
+    }
+    ready = {
+        **available, "status": "ready", "downloadedBytes": 104857600,
+        "totalBytes": 104857600, "percent": 100, "verifiedSha256": "abcdef1234567890",
+    }
+    applying = {**available, "status": "applying"}
+    install_update_api_stub(page, available, downloading, ready, applying)
+    page.evaluate("async () => { await checkAppUpdates({ silent: true, allowStartupPrompt: true }); }")
+
+    primary = page.locator("#btnUpdatePromptPrimary")
+    primary.click()
+    page.wait_for_function(
+        "() => window.updateTestCalls.filter(path => path === '/api/update/download').length === 1"
+    )
+    page.wait_for_function(
+        "() => document.getElementById('btnUpdatePromptPrimary').textContent === '立即安装并重启'"
+    )
+    assert page.locator("#updatePromptProgressWrap").is_visible()
+    assert "校验通过" in page.locator("#updatePromptProgressText").inner_text()
+    assert "abcdef123456" in page.locator("#updatePromptProgressText").inner_text()
+    assert not page.locator("#btnUpdatePromptPrimary").is_disabled()
+
+    primary.click()
+    page.wait_for_function(
+        "() => window.updateTestCalls.filter(path => path === '/api/update/apply').length === 1"
+    )
+    page.wait_for_function(
+        "() => document.getElementById('btnUpdatePromptPrimary').textContent === '正在安装并重启…'"
+    )
+    assert page.locator("#modalUpdatePrompt").is_visible()
 
 
 def verify_permission_popover_only_controls_permissions(page: Page) -> None:
@@ -196,6 +367,10 @@ def main() -> None:
         verify_update_available_downloading_and_ready_states,
         verify_blocked_environment_shows_manual_download,
         verify_corner_version_badge_and_interval_setting,
+        verify_startup_update_prompt_actions_and_red_dots,
+        verify_startup_check_retries_prompt_after_error,
+        verify_skip_version_is_scoped_and_persisted,
+        verify_prompt_downloads_and_installs_in_app,
         verify_permission_popover_only_controls_permissions,
     ]
     failures = []

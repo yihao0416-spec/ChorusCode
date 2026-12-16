@@ -175,7 +175,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.2' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.3' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -1138,13 +1138,255 @@ function formatUpdateBytes(bytes) {
 }
 
 let updatePollTimer = null;
+let updateStartupPromptPending = true;
+const UPDATE_SKIPPED_VERSION_KEY = 'ac_update_skipped_version';
+const UPDATE_HIGHLIGHT_SECTIONS = [
+  ['features', '新增功能'],
+  ['fixes', '问题修复'],
+  ['improvements', '体验优化']
+];
+
+function normalizeUpdateVersion(version) {
+  return String(version || '').trim().replace(/^v/i, '');
+}
+
+function hasNewUpdate(snap) {
+  return !!snap &&
+    ['available', 'downloading', 'ready', 'applying'].includes(String(snap.status || '')) &&
+    !!snap.latestVersion;
+}
+
+function getSkippedUpdateVersion() {
+  try { return normalizeUpdateVersion(localStorage.getItem(UPDATE_SKIPPED_VERSION_KEY)); }
+  catch { return ''; }
+}
+
+function skipUpdateVersion(version) {
+  const normalized = normalizeUpdateVersion(version);
+  if (!normalized) return;
+  try { localStorage.setItem(UPDATE_SKIPPED_VERSION_KEY, normalized); } catch { /* storage can be unavailable */ }
+}
+
+function isUpdateVersionSkipped(version) {
+  const normalized = normalizeUpdateVersion(version);
+  return !!normalized && normalized === getSkippedUpdateVersion();
+}
+
+function syncUpdateAttentionDots() {
+  const snap = state.updateState;
+  const showEntry = hasNewUpdate(snap) && !isUpdateVersionSkipped(snap.latestVersion);
+
+  const pill = $('btnUpdatePill');
+  if (pill) pill.hidden = !showEntry;
+  const aboutDot = $('settingsAboutDot');
+  if (aboutDot) aboutDot.hidden = !showEntry;
+  const entryDot = $('settingsEntryUpdateDot');
+  if (entryDot) entryDot.hidden = !showEntry;
+  const cornerTag = $('cornerVersionTag');
+  if (cornerTag) cornerTag.classList.toggle('has-update', showEntry);
+}
+
+function cleanLegacyReleaseNotes(raw) {
+  const lines = [];
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const body = trimmed.replace(/^[-*•]\s*/, '').trim();
+    if (/^(test|chore|ci|docs|build|style)(\([^)]*\))?!?:/i.test(body)) continue;
+    if (/^(Merge (branch|pull request)|Revert )/i.test(body)) continue;
+    lines.push(trimmed);
+  }
+  return lines;
+}
+
+function normalizeUpdateItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items.map(item => String(item ?? '').trim()).filter(Boolean);
+}
+
+function renderUpdateDetails(container, highlights, fallbackNotes) {
+  if (!container) return;
+  container.replaceChildren();
+  const h = highlights && typeof highlights === 'object' ? highlights : null;
+  const purpose = h ? String(h.purpose || '').trim() : '';
+
+  if (purpose) {
+    const section = document.createElement('section');
+    section.className = 'update-detail-block update-detail-purpose';
+    section.dataset.updateSection = 'purpose';
+    const label = document.createElement('div');
+    label.className = 'update-detail-label';
+    label.textContent = '本次更新目的';
+    const text = document.createElement('p');
+    text.textContent = purpose;
+    section.append(label, text);
+    container.appendChild(section);
+  }
+
+  for (const [key, title] of UPDATE_HIGHLIGHT_SECTIONS) {
+    const items = normalizeUpdateItems(h ? h[key] : null);
+    if (!items.length) continue;
+    const section = document.createElement('section');
+    section.className = `update-detail-block update-detail-${key}`;
+    section.dataset.updateSection = key;
+    const label = document.createElement('div');
+    label.className = 'update-detail-label';
+    label.textContent = title;
+    const list = document.createElement('ul');
+    list.className = 'update-detail-list';
+    for (const item of items) {
+      const li = document.createElement('li');
+      li.textContent = item;
+      list.appendChild(li);
+    }
+    section.append(label, list);
+    container.appendChild(section);
+  }
+
+  if (!container.childElementCount) {
+    const cleanLines = cleanLegacyReleaseNotes(fallbackNotes);
+    if (cleanLines.length) {
+      const section = document.createElement('section');
+      section.className = 'update-detail-block update-detail-legacy';
+      section.dataset.updateSection = 'legacy';
+      const label = document.createElement('div');
+      label.className = 'update-detail-label';
+      label.textContent = '更新内容';
+      const plain = document.createElement('div');
+      plain.className = 'update-detail-plain';
+      plain.textContent = cleanLines.join('\n');
+      section.append(label, plain);
+      container.appendChild(section);
+    }
+  }
+  container.hidden = !container.childElementCount;
+}
+
+function updateProgressCopy(snap) {
+  const st = String(snap?.status || 'idle');
+  const pct = Math.max(0, Math.min(100, Number(snap?.percent || 0)));
+  const sizeStr = snap?.totalBytes > 0
+    ? `${formatUpdateBytes(snap.downloadedBytes)} / ${formatUpdateBytes(snap.totalBytes)}`
+    : formatUpdateBytes(snap?.downloadedBytes);
+  return {
+    pct,
+    text: st === 'ready'
+      ? `校验通过 (${sizeStr}) · SHA-256 ${String(snap?.verifiedSha256 || '').slice(0, 12)}`
+      : `已下载 ${sizeStr} (${pct}%)`
+  };
+}
+
+function renderUpdatePrompt(snap) {
+  const modal = $('modalUpdatePrompt');
+  if (!modal || modal.hidden || !snap) return;
+
+  const st = String(snap.status || 'idle');
+  const latest = normalizeUpdateVersion(snap.latestVersion);
+  const current = normalizeUpdateVersion(snap.currentVersion);
+  const progress = updateProgressCopy(snap);
+  const titleEl = $('updatePromptTitle');
+  const subEl = $('updatePromptSub');
+  const promptIcon = modal.querySelector('.update-prompt-icon');
+
+  if (titleEl) {
+    if (st === 'available') titleEl.textContent = `发现新版本 v${latest}`;
+    else if (st === 'downloading') titleEl.textContent = `正在下载 v${latest}`;
+    else if (st === 'ready') titleEl.textContent = `新版本 v${latest} 已下载就绪`;
+    else if (st === 'applying') titleEl.textContent = `正在安装 v${latest} 并重启…`;
+    else if (st === 'error') titleEl.textContent = '更新下载未完成';
+    else if (st === 'up_to_date') titleEl.textContent = `已是最新版本（v${current}）`;
+    else titleEl.textContent = '版本更新';
+  }
+  if (promptIcon) promptIcon.textContent = (st === 'ready' || st === 'downloading') ? '↓' : '↑';
+  if (subEl) {
+    if (st === 'available') subEl.textContent = `当前版本 v${current} · 新版本已发布，可立即更新`;
+    else if (st === 'downloading') subEl.textContent = '下载完成后会自动校验，期间可继续使用 ChorusCode';
+    else if (st === 'ready') subEl.textContent = '下载与校验已完成，安装会重启应用并保留现有数据';
+    else if (st === 'applying') subEl.textContent = '正在关闭应用并替换程序文件…';
+    else if (st === 'error') subEl.textContent = snap.error || '下载没有完成，请重试';
+    else subEl.textContent = snap.message || '';
+  }
+
+  renderUpdateDetails($('updatePromptDetails'), snap.highlights, snap.releaseNotes);
+
+  const progressWrap = $('updatePromptProgressWrap');
+  const progressFill = $('updatePromptProgressFill');
+  const progressText = $('updatePromptProgressText');
+  if (progressWrap && progressFill && progressText) {
+    const showProgress = st === 'downloading' || st === 'ready';
+    progressWrap.hidden = !showProgress;
+    if (showProgress) {
+      progressFill.style.width = `${progress.pct}%`;
+      progressText.textContent = progress.text;
+    }
+  }
+
+  const canAuto = snap.canAutoUpdate !== false;
+  const blockedEl = $('updatePromptBlockedHint');
+  if (blockedEl) {
+    const showBlocked = !canAuto && !!snap.autoUpdateBlockedReason &&
+      ['available', 'downloading', 'ready'].includes(st);
+    blockedEl.hidden = !showBlocked;
+    blockedEl.textContent = showBlocked ? snap.autoUpdateBlockedReason : '';
+  }
+
+  const primary = $('btnUpdatePromptPrimary');
+  if (primary) {
+    let action = 'check';
+    let label = '检查更新';
+    let disabled = false;
+    if (st === 'downloading') {
+      action = 'download';
+      label = `下载中 ${progress.pct}%`;
+      disabled = true;
+    } else if (st === 'applying') {
+      action = 'apply';
+      label = '正在安装并重启…';
+      disabled = true;
+    } else if (st === 'ready') {
+      action = 'apply';
+      label = '立即安装并重启';
+      disabled = !canAuto;
+    } else if (st === 'available' || (st === 'error' && snap.downloadUrl)) {
+      action = 'download';
+      label = st === 'error' ? '重试下载' : '立即更新';
+      disabled = !canAuto;
+    } else if (st === 'error') {
+      action = 'check';
+      label = '重新检查';
+    }
+    primary.hidden = false;
+    primary.disabled = disabled;
+    primary.textContent = label;
+    primary.dataset.updateAction = action;
+  }
+  const skip = $('btnUpdatePromptSkip');
+  if (skip) skip.disabled = st === 'applying';
+}
+
+function maybeOpenStartupUpdatePrompt(snap) {
+  // 启动检查遇到网络失败时保留待办，让本轮稍后的定时检查还能补上弹窗。
+  if (!updateStartupPromptPending || !snap) return;
+  const status = String(snap.status || '');
+  if (status === 'error' || status === 'checking') return;
+  if (!['available', 'ready'].includes(status)) {
+    updateStartupPromptPending = false;
+    return;
+  }
+  updateStartupPromptPending = false;
+  if (isUpdateVersionSkipped(snap.latestVersion)) return;
+  const modal = $('modalUpdatePrompt');
+  if (!modal) return;
+  modal.hidden = false;
+  renderUpdatePrompt(snap);
+}
 
 function renderUpdateState(snap) {
   if (!snap) return;
   state.updateState = snap;
   const st = String(snap.status || 'idle');
+  const hasNew = hasNewUpdate(snap);
   const pill = $('btnUpdatePill');
-  const dot = $('settingsAboutDot');
   const titleEl = $('updateStatusTitle');
   const subEl = $('updateStatusSub');
   const checkBtn = $('btnCheckUpdate');
@@ -1157,7 +1399,6 @@ function renderUpdateState(snap) {
   const applyBtn = $('btnApplyUpdate');
   const relBtn = $('btnOpenReleasePage');
 
-  const hasNew = ['available', 'downloading', 'ready', 'applying'].includes(st) && !!snap.latestVersion;
   if (pill) {
     pill.hidden = !hasNew;
     pill.classList.toggle('is-ready', st === 'ready');
@@ -1165,12 +1406,10 @@ function renderUpdateState(snap) {
     else if (st === 'downloading') pill.textContent = `⬇ 下载中 ${snap.percent || 0}%`;
     else if (hasNew) pill.textContent = `⬆ 新版本 v${snap.latestVersion}`;
   }
-  if (dot) dot.hidden = !hasNew;
   const cornerTag = $('cornerVersionTag');
   if (cornerTag) {
     const curVer = snap.currentVersion || state.systemInfo.version;
     cornerTag.textContent = `v${curVer}`;
-    cornerTag.classList.toggle('has-update', hasNew);
     cornerTag.title = hasNew
       ? `当前 v${curVer} · 发现新版本 v${snap.latestVersion}（点击查看）`
       : `当前版本 v${curVer} · 点击检查更新`;
@@ -1198,22 +1437,13 @@ function renderUpdateState(snap) {
     const showProg = st === 'downloading' || st === 'ready';
     progWrap.hidden = !showProg;
     if (showProg) {
-      const pct = Math.max(0, Math.min(100, Number(snap.percent || 0)));
-      progFill.style.width = `${pct}%`;
-      const sizeStr = snap.totalBytes > 0
-        ? `${formatUpdateBytes(snap.downloadedBytes)} / ${formatUpdateBytes(snap.totalBytes)}`
-        : formatUpdateBytes(snap.downloadedBytes);
-      progText.textContent = st === 'ready'
-        ? `校验通过 (${sizeStr}) · SHA-256 ${String(snap.verifiedSha256 || '').slice(0, 12)}`
-        : `已下载 ${sizeStr} (${pct}%)`;
+      const progress = updateProgressCopy(snap);
+      progFill.style.width = `${progress.pct}%`;
+      progText.textContent = progress.text;
     }
   }
 
-  if (notesBox) {
-    const notes = String(snap.releaseNotes || '').trim();
-    notesBox.hidden = !notes;
-    notesBox.textContent = notes;
-  }
+  if (notesBox) renderUpdateDetails(notesBox, snap.highlights, snap.releaseNotes);
 
   if (blockedEl) {
     const showBlocked = hasNew && snap.canAutoUpdate === false && !!snap.autoUpdateBlockedReason;
@@ -1231,13 +1461,16 @@ function renderUpdateState(snap) {
   if (relBtn) {
     relBtn.hidden = !snap.releaseUrl;
   }
+  syncUpdateAttentionDots();
+  renderUpdatePrompt(snap);
 }
 
-async function checkAppUpdates({ silent = false } = {}) {
+async function checkAppUpdates({ silent = false, allowStartupPrompt = false } = {}) {
   try {
     if (!silent && state.updateState) renderUpdateState({ ...state.updateState, status: 'checking', message: '正在检查 GitHub 最新版本…' });
     const snap = await api('/api/update/check', { method: 'POST' });
     renderUpdateState(snap);
+    if (allowStartupPrompt) maybeOpenStartupUpdatePrompt(snap);
     if (snap?.status === 'downloading') pollUpdateDownload();
     if (!silent) {
       if (snap?.status === 'available') showToast(`发现新版本 v${snap.latestVersion}`);
@@ -1247,9 +1480,52 @@ async function checkAppUpdates({ silent = false } = {}) {
     }
     return snap;
   } catch (err) {
+    if (allowStartupPrompt) maybeOpenStartupUpdatePrompt(null);
     if (!silent) showToast(err?.message || '检查更新失败', 'error');
     return null;
   }
+}
+
+async function startUpdateDownload() {
+  try {
+    const snap = await api('/api/update/download', { method: 'POST' });
+    renderUpdateState(snap);
+    if (snap?.status === 'downloading') pollUpdateDownload();
+    else if (snap?.status === 'error') showToast(snap.error || '下载更新失败', 'error');
+    return snap;
+  } catch (err) {
+    showToast(err?.message || '下载更新失败', 'error');
+    return null;
+  }
+}
+
+async function applyUpdateInstall() {
+  try {
+    const snap = await api('/api/update/apply', { method: 'POST' });
+    renderUpdateState(snap);
+    return snap;
+  } catch (err) {
+    showToast(err?.message || '安装更新失败', 'error');
+    return null;
+  }
+}
+
+function handleUpdatePromptPrimary() {
+  const primary = $('btnUpdatePromptPrimary');
+  if (!primary || primary.disabled) return;
+  const action = primary.dataset.updateAction;
+  if (action === 'download') startUpdateDownload();
+  else if (action === 'apply') applyUpdateInstall();
+  else checkAppUpdates();
+}
+
+function skipCurrentUpdateVersion() {
+  const version = state.updateState?.latestVersion;
+  if (!version) return;
+  skipUpdateVersion(version);
+  const modal = $('modalUpdatePrompt');
+  if (modal) modal.hidden = true;
+  syncUpdateAttentionDots();
 }
 
 function pollUpdateDownload() {
@@ -1266,7 +1542,9 @@ function pollUpdateDownload() {
       } else if (snap?.status === 'error') {
         showToast(snap.error || '下载更新失败', 'error');
       }
-    } catch { /* ignore transient poll errors */ }
+    } catch {
+      if (state.updateState?.status === 'downloading') pollUpdateDownload();
+    }
   }, 400);
 }
 
@@ -1285,7 +1563,7 @@ function scheduleAutoUpdateCheck({ immediateInitial = false } = {}) {
     autoUpdateTimer = null;
     const st = state.updateState?.status;
     if (st !== 'downloading' && st !== 'applying') {
-      await checkAppUpdates({ silent: true });
+      await checkAppUpdates({ silent: true, allowStartupPrompt: updateStartupPromptPending });
     }
     const latestRaw = Number(state.settings?.updateCheckIntervalSeconds ?? 3600);
     if (Number.isFinite(latestRaw) && latestRaw > 0) {
@@ -6260,6 +6538,7 @@ function switchSettingsTab(tab) {
     about: 'settingsTabAbout'
   };
   $(map[tab] || 'settingsTabGeneral').classList.add('active');
+  syncUpdateAttentionDots();
 }
 
 function parseEnvLines(text) {
@@ -9415,6 +9694,8 @@ function bindEvents() {
       if (state.updateState?.releaseUrl) window.open(state.updateState.releaseUrl, '_blank');
     };
   }
+  if ($('btnUpdatePromptPrimary')) $('btnUpdatePromptPrimary').onclick = handleUpdatePromptPrimary;
+  if ($('btnUpdatePromptSkip')) $('btnUpdatePromptSkip').onclick = skipCurrentUpdateVersion;
 
   // Sidebar workspace tree actions, conversation click / 2-step safe delete / dblclick rename
   $('convScroll').onclick = async (e) => {

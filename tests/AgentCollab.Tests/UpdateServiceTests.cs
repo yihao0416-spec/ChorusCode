@@ -33,6 +33,47 @@ public sealed class UpdateServiceTests
     }
 
     [Fact]
+    public void ParseLatestJsonReadsStructuredHighlights()
+    {
+        const string json = """
+        {
+          "version": "0.2.0",
+          "tag": "v0.2.0",
+          "notes": "- raw git log",
+          "highlights": {
+            "purpose": " 让更新提醒更清楚 ",
+            "features": [" 启动更新弹窗 ", " ", 42, "内置下载"],
+            "fixes": ["修复轮询"],
+            "improvements": ["整理公告"]
+          }
+        }
+        """;
+
+        var manifest = UpdateService.ParseLatestJson(json);
+
+        Assert.NotNull(manifest.Highlights);
+        Assert.Equal("让更新提醒更清楚", manifest.Highlights.Purpose);
+        Assert.Equal(new[] { "启动更新弹窗", "内置下载" }, manifest.Highlights.Features);
+        Assert.Equal(new[] { "修复轮询" }, manifest.Highlights.Fixes);
+        Assert.Equal(new[] { "整理公告" }, manifest.Highlights.Improvements);
+    }
+
+    [Fact]
+    public void ParseLatestJsonKeepsLegacyNotesWhenHighlightsAreMissingOrEmpty()
+    {
+        var legacy = UpdateService.ParseLatestJson("""
+        { "version": "0.2.0", "notes": "- 旧版更新说明" }
+        """);
+        Assert.Null(legacy.Highlights);
+        Assert.Equal("- 旧版更新说明", legacy.Notes);
+
+        var empty = UpdateService.ParseLatestJson("""
+        { "version": "0.2.0", "highlights": { "purpose": " ", "features": [], "fixes": [], "improvements": [] } }
+        """);
+        Assert.Null(empty.Highlights);
+    }
+
+    [Fact]
     public void IsAllowedDownloadUrlRestrictsToTrustedGitHubHosts()
     {
         Assert.True(UpdateService.IsAllowedDownloadUrl("https://github.com/yihao0416-spec/ChorusCode/releases/download/v0.4.0/ChorusCode-win-x64.zip"));
@@ -91,6 +132,13 @@ public sealed class UpdateServiceTests
                 tag = "v0.4.0",
                 publishedAt = "2026-12-14T08:00:00Z",
                 notes = "- Added auto-updater\n- Improved stability",
+                highlights = new
+                {
+                    purpose = "Faster updates",
+                    features = new[] { "In-app download" },
+                    fixes = new[] { "Polling" },
+                    improvements = Array.Empty<string>()
+                },
                 releaseUrl = "https://github.com/yihao0416-spec/ChorusCode/releases/tag/v0.4.0",
                 assetName = "ChorusCode-win-x64.zip",
                 downloadUrl = $"{origin}/download/ChorusCode-win-x64.zip",
@@ -118,6 +166,11 @@ public sealed class UpdateServiceTests
             Assert.Equal("0.4.0", checkedSnap.LatestVersion);
             Assert.True(checkedSnap.CanAutoUpdate);
             Assert.Contains("Added auto-updater", checkedSnap.ReleaseNotes);
+            Assert.Equal("Faster updates", checkedSnap.Highlights?.Purpose);
+            Assert.Equal(new[] { "In-app download" }, checkedSnap.Highlights!.Features);
+            Assert.Equal(new[] { "Polling" }, checkedSnap.Highlights.Fixes);
+            Assert.Empty(checkedSnap.Highlights.Improvements);
+            Assert.Equal("Faster updates", svc.GetStatus().Highlights?.Purpose);
 
             var dlStart = svc.StartDownload();
             Assert.Equal("downloading", dlStart.Status);
@@ -177,7 +230,20 @@ public sealed class UpdateServiceTests
             {
                 tag_name = "v0.5.0",
                 html_url = "https://github.com/yihao0416-spec/ChorusCode/releases/tag/v0.5.0",
-                body = "Release from API",
+                body = """
+                    ## 更新目的
+                    让更新提醒更清楚。
+
+                    ## 新增功能
+                    - 启动更新弹窗
+                    - 内置下载
+
+                    ## 问题修复
+                    - 修复轮询
+
+                    ## 体验优化
+                    - 整理公告
+                    """,
                 published_at = "2026-12-14T08:00:00Z",
                 assets = new object[]
                 {
@@ -200,6 +266,11 @@ public sealed class UpdateServiceTests
             Assert.Equal("available", apiSnap.Status);
             Assert.Equal("0.5.0", apiSnap.LatestVersion);
             Assert.Equal(zipHash, apiSnap.ExpectedSha256);
+            Assert.NotNull(apiSnap.Highlights);
+            Assert.Equal("让更新提醒更清楚。", apiSnap.Highlights.Purpose);
+            Assert.Equal(new[] { "启动更新弹窗", "内置下载" }, apiSnap.Highlights.Features);
+            Assert.Equal(new[] { "修复轮询" }, apiSnap.Highlights.Fixes);
+            Assert.Equal(new[] { "整理公告" }, apiSnap.Highlights.Improvements);
 
             serveApi = false;
             var noneSnap = await svc.CheckForUpdatesAsync();

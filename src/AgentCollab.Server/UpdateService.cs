@@ -29,7 +29,7 @@ public static class AppVersion
             return $"{Math.Max(0, v.Major)}.{Math.Max(0, v.Minor)}.{Math.Max(0, v.Build)}";
         }
 
-        return "0.1.2";
+        return "0.1.3";
     }
 }
 
@@ -42,7 +42,15 @@ public sealed record UpdateManifest(
     string AssetName,
     string DownloadUrl,
     string Sha256,
-    long Size
+    long Size,
+    UpdateHighlights? Highlights = null
+);
+
+public sealed record UpdateHighlights(
+    string Purpose,
+    IReadOnlyList<string> Features,
+    IReadOnlyList<string> Fixes,
+    IReadOnlyList<string> Improvements
 );
 
 public sealed record UpdateStateSnapshot(
@@ -64,7 +72,8 @@ public sealed record UpdateStateSnapshot(
     string AutoUpdateBlockedReason,
     string Error,
     string CheckedAt,
-    string Message
+    string Message,
+    UpdateHighlights? Highlights
 );
 
 public sealed class UpdateService : IDisposable
@@ -101,6 +110,7 @@ public sealed class UpdateService : IDisposable
     private string _tag = string.Empty;
     private string _publishedAt = string.Empty;
     private string _releaseNotes = string.Empty;
+    private UpdateHighlights? _highlights;
     private string _releaseUrl = string.Empty;
     private string _assetName = string.Empty;
     private string _downloadUrl = string.Empty;
@@ -304,6 +314,7 @@ public sealed class UpdateService : IDisposable
                 _tag = manifest.Tag;
                 _publishedAt = manifest.PublishedAt;
                 _releaseNotes = manifest.Notes;
+                _highlights = manifest.Highlights;
                 _releaseUrl = manifest.ReleaseUrl;
                 _assetName = manifest.AssetName;
                 _downloadUrl = manifest.DownloadUrl;
@@ -776,6 +787,7 @@ public sealed class UpdateService : IDisposable
             throw new InvalidOperationException("latest.json 缺少 version 字段。");
 
         var size = root.TryGetProperty("size", out var sz) && sz.TryGetInt64(out var szVal) ? szVal : 0;
+        var highlights = ParseLatestHighlights(root);
         return new UpdateManifest(
             Version: version,
             Tag: tag,
@@ -785,7 +797,87 @@ public sealed class UpdateService : IDisposable
             AssetName: GetJsonString(root, "assetName"),
             DownloadUrl: GetJsonString(root, "downloadUrl"),
             Sha256: GetJsonString(root, "sha256").ToLowerInvariant(),
-            Size: size);
+            Size: size,
+            Highlights: highlights);
+    }
+
+    private static UpdateHighlights? ParseLatestHighlights(JsonElement root)
+    {
+        if (!root.TryGetProperty("highlights", out var highlights) || highlights.ValueKind != JsonValueKind.Object)
+            return null;
+
+        return BuildHighlights(
+            GetJsonString(highlights, "purpose"),
+            GetJsonStringList(highlights, "features"),
+            GetJsonStringList(highlights, "fixes"),
+            GetJsonStringList(highlights, "improvements"));
+    }
+
+    private static IReadOnlyList<string> GetJsonStringList(JsonElement el, string prop)
+    {
+        if (!el.TryGetProperty(prop, out var val) || val.ValueKind != JsonValueKind.Array)
+            return Array.Empty<string>();
+
+        return val.EnumerateArray()
+            .Where(item => item.ValueKind == JsonValueKind.String)
+            .Select(item => (item.GetString() ?? string.Empty).Trim())
+            .Where(item => item.Length > 0)
+            .ToArray();
+    }
+
+    private static UpdateHighlights? BuildHighlights(
+        string purpose,
+        IReadOnlyList<string> features,
+        IReadOnlyList<string> fixes,
+        IReadOnlyList<string> improvements)
+    {
+        var cleanPurpose = purpose.Trim();
+        if (cleanPurpose.Length == 0 && features.Count == 0 && fixes.Count == 0 && improvements.Count == 0)
+            return null;
+
+        return new UpdateHighlights(cleanPurpose, features, fixes, improvements);
+    }
+
+    private static UpdateHighlights? ParseReleaseBodyHighlights(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+
+        var purposeLines = new List<string>();
+        var features = new List<string>();
+        var fixes = new List<string>();
+        var improvements = new List<string>();
+        string? section = null;
+
+        foreach (var raw in body.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("## ", StringComparison.Ordinal))
+            {
+                section = line[3..].Trim();
+                continue;
+            }
+
+            if (section is null || line.Length == 0) continue;
+            if (section == "更新目的")
+            {
+                purposeLines.Add(line);
+                continue;
+            }
+
+            if (section is not ("新增功能" or "问题修复" or "体验优化")) continue;
+            if (!(line.StartsWith("- ", StringComparison.Ordinal) ||
+                  line.StartsWith("* ", StringComparison.Ordinal) ||
+                  line.StartsWith("• ", StringComparison.Ordinal)))
+                continue;
+
+            var item = line[2..].Trim();
+            if (item.Length == 0) continue;
+            if (section == "新增功能") features.Add(item);
+            else if (section == "问题修复") fixes.Add(item);
+            else improvements.Add(item);
+        }
+
+        return BuildHighlights(string.Join("\n", purposeLines), features, fixes, improvements);
     }
 
     private async Task<UpdateManifest> ParseGitHubReleaseApiAsync(string json, CancellationToken ct)
@@ -848,7 +940,17 @@ public sealed class UpdateService : IDisposable
             }
         }
 
-        return new UpdateManifest(version, tag, publishedAt, notes, releaseUrl, assetName, downloadUrl, sha256, size);
+        return new UpdateManifest(
+            version,
+            tag,
+            publishedAt,
+            notes,
+            releaseUrl,
+            assetName,
+            downloadUrl,
+            sha256,
+            size,
+            ParseReleaseBodyHighlights(notes));
     }
 
     private static string GetJsonString(JsonElement el, string prop) =>
@@ -880,5 +982,6 @@ public sealed class UpdateService : IDisposable
         AutoUpdateBlockedReason: _blockedReason,
         Error: _error,
         CheckedAt: _checkedAt,
-        Message: _message);
+        Message: _message,
+        Highlights: _highlights);
 }
