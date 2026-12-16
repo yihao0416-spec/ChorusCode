@@ -109,6 +109,48 @@ jobs:
           } else {
             (git log -n 15 --pretty=format:"- %s" | Out-String).Trim()
           }
+          $notesFile = "release-notes/$tag.md"
+          $highlights = $null
+          if (Test-Path -LiteralPath $notesFile) {
+            $notes = (Get-Content -LiteralPath $notesFile -Raw -Encoding UTF8).Trim()
+            $purpose = [System.Collections.Generic.List[string]]::new()
+            $features = [System.Collections.Generic.List[string]]::new()
+            $fixes = [System.Collections.Generic.List[string]]::new()
+            $improvements = [System.Collections.Generic.List[string]]::new()
+            $currentSection = ''
+            foreach ($rawLine in ($notes -split "`r?`n")) {
+              $line = $rawLine.Trim()
+              if ($line -match '^##\s+(.+?)\s*$') {
+                switch ($Matches[1]) {
+                  '更新目的' { $currentSection = 'purpose' }
+                  '新增功能' { $currentSection = 'features' }
+                  '问题修复' { $currentSection = 'fixes' }
+                  '体验优化' { $currentSection = 'improvements' }
+                  default { $currentSection = '' }
+                }
+                continue
+              }
+              if (-not $line -or -not $currentSection) { continue }
+              if ($currentSection -eq 'purpose') { $purpose.Add($line); continue }
+              if ($line -match '^\s*[-*•]\s+(.+)$') {
+                $item = $Matches[1].Trim()
+                switch ($currentSection) {
+                  'features' { $features.Add($item) }
+                  'fixes' { $fixes.Add($item) }
+                  'improvements' { $improvements.Add($item) }
+                }
+              }
+            }
+            if ($purpose.Count -gt 0 -or $features.Count -gt 0 -or $fixes.Count -gt 0 -or $improvements.Count -gt 0) {
+              $highlights = [ordered]@{
+                purpose = ($purpose -join ' ')
+                features = @($features)
+                fixes = @($fixes)
+                improvements = @($improvements)
+              }
+            }
+            Copy-Item -LiteralPath $notesFile -Destination "release-artifacts/RELEASE_NOTES.md" -Force
+          }
           if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = "ChorusCode $tag"
           }
@@ -118,6 +160,7 @@ jobs:
             tag = $tag
             publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             notes = $notes
+            highlights = $highlights
             releaseUrl = "https://github.com/$repo/releases/tag/$tag"
             assetName = $assetName
             downloadUrl = "https://github.com/$repo/releases/download/$tag/$assetName"
@@ -125,7 +168,7 @@ jobs:
             sha256 = $zipHash
             size = $size
           }
-          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "release-artifacts/latest.json" -Encoding utf8
+          $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath "release-artifacts/latest.json" -Encoding utf8
 
       - name: Create or update GitHub Release
         shell: pwsh
@@ -133,6 +176,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
+          $notesFile = "release-artifacts/RELEASE_NOTES.md"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag `
@@ -141,12 +185,19 @@ jobs:
               release-artifacts/latest.json `
               release-artifacts/SHA256SUMS.txt `
               --clobber
+            if (Test-Path -LiteralPath $notesFile) {
+              gh release edit $tag --notes-file $notesFile
+            }
           } else {
-            gh release create $tag `
-              release-artifacts/ChorusCode-Setup-x64.exe `
-              release-artifacts/ChorusCode-win-x64.zip `
-              release-artifacts/latest.json `
-              release-artifacts/SHA256SUMS.txt `
-              --title "ChorusCode $tag" `
-              --generate-notes
+            $releaseArgs = @(
+              "release-artifacts/ChorusCode-Setup-x64.exe",
+              "release-artifacts/ChorusCode-win-x64.zip",
+              "release-artifacts/latest.json",
+              "release-artifacts/SHA256SUMS.txt"
+            )
+            if (Test-Path -LiteralPath $notesFile) {
+              gh release create $tag @releaseArgs --title "ChorusCode $tag" --notes-file $notesFile
+            } else {
+              gh release create $tag @releaseArgs --title "ChorusCode $tag" --generate-notes
+            }
           }
