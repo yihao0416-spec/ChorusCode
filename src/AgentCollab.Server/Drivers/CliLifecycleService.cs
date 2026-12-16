@@ -11,10 +11,12 @@ namespace AgentCollab.Server.Drivers;
 public sealed class CliLifecycleService
 {
     private readonly ProviderDiscoveryService _discovery;
+    private readonly INodeRuntimeProvisioner _nodeRuntime;
 
-    public CliLifecycleService(ProviderDiscoveryService discovery)
+    public CliLifecycleService(ProviderDiscoveryService discovery, INodeRuntimeProvisioner nodeRuntime)
     {
         _discovery = discovery;
+        _nodeRuntime = nodeRuntime;
     }
 
     public async Task<(bool Ok, string Message, AgentConfig? Agent)> InstallOrUpgradeAsync(
@@ -39,6 +41,10 @@ public sealed class CliLifecycleService
             await onOutput("stderr", hint);
             return (false, hint, null);
         }
+
+        var prerequisite = await NpmPrerequisite.EnsureReadyAsync(cmd, _nodeRuntime, onOutput, ct);
+        if (!prerequisite.Ok)
+            return (false, prerequisite.Message, null);
 
         await onOutput("stdout", $"正在执行官方安装命令: {cmd}");
         var psi = new ProcessStartInfo

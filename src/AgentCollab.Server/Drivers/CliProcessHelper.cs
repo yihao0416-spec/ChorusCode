@@ -193,7 +193,9 @@ public static class CliProcessHelper
                 Path.Combine(home, ".kimi-code", "bin"),
                 Path.Combine(home, ".grok", "bin"),
                 Path.Combine(home, ".qoder-cn", "bin", "qoderclicn"),
-                Path.Combine(localApp, "Programs", "Tuanjie Cowork", "cli", "bin", "win32-x64")
+                Path.Combine(localApp, "Programs", "Tuanjie Cowork", "cli", "bin", "win32-x64"),
+                Path.Combine(localApp, "ChorusCode", "runtimes", "node"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm")
             };
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

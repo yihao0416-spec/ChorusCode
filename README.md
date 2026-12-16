@@ -12,6 +12,7 @@
 
 - **原生桌面体验**：双击 `ChorusCode.exe` 或运行 `.\launch.ps1` 直接打开独立桌面窗口（无需手动开浏览器），数据持久化在 `%LOCALAPPDATA%\ChorusCode\data\agent-collab.db`。
 - **本地 CLI 原生驱动**：自动识别 **Claude Code**、**Codex CLI**、**OpenCode**，以及基于 ACP（JSON-RPC 2.0 over stdio）的 **Kimi Code**、**CodeBuddy**、**DeepSeek Harness** 和任意自定义 ACP 智能体。
+- **CLI 安装前置自检**：在智能体管理器执行 `npm` 安装/升级命令前，ChorusCode 会自动检测 Node.js 与 npm；缺失时从官方源或 npmmirror 下载经过 SHA-256 校验的 Node.js LTS 便携运行时并加入当前进程和用户 PATH，然后继续安装 CLI，无需管理员权限。
 - **4 种群聊协作模式**：`@点名协作`、`全员并行`、`顺序圆桌`、`主持人调度`（支持自动 `@mention` 接力与 `MaxAutoHops` 防环上限；下拉可选 1–10 轮或自定义任意正整数轮，填 `0` 表示无限轮数）。
 - **子任务委派与 Git Worktree 隔离**：支持 `<<<DELEGATE>>>` 自动派发与手动派发，支持独立分支与实时 Diff 查看。
 - **上下文交接 (Handoff)**：一键将当前会话摘要交接给另一位智能体继续执行。
@@ -31,7 +32,7 @@ cd E:\workspace\Agent\AgentCollaboration\ChorusCode
 
 ## DeepSeek Harness
 
-ChorusCode 会探测 PATH 中的 `dsh` 与 Windows 桌面版自带的 CLI。也可以在智能体管理器用 Node.js 24.9 或以上版本安装官方 `@deepseek-ai/dsh`。使用兼容 `dsh --profile acp` 的版本。
+ChorusCode 会探测 PATH 中的 `dsh` 与 Windows 桌面版自带的 CLI。也可以在智能体管理器一键安装官方 `@deepseek-ai/dsh`：如果本机没有 Node.js/npm，安装流程会先自动准备 Node.js LTS（自带 npm；需要 Node.js 24.9 或以上版本），再执行官方安装命令。使用兼容 `dsh --profile acp` 的版本。
 
 在 **设置 → 智能体管理 → DeepSeek Harness** 点 **刷新模型**，可同步本机 Harness 的 ACP 模型列表。选择模型时会保留供应商，同名模型可分别用于单聊或团队角色。若仅在 Harness 桌面版（`desktop` profile）配置了第三方供应商而 `acp` profile 未覆盖，ChorusCode 会自动通过 `--patch` 继承这些供应商配置。
 

@@ -59,6 +59,7 @@ public static class ServerHost
         builder.Services.AddSingleton<IAgentDriver>(sp => sp.GetRequiredService<AcpAgentDriver>());
 
         builder.Services.AddSingleton<ProviderDiscoveryService>();
+        builder.Services.AddSingleton<INodeRuntimeProvisioner>(_ => new NodeRuntimeProvisioner());
         builder.Services.AddSingleton<CliLifecycleService>();
         builder.Services.AddSingleton<DelegationService>();
         builder.Services.AddSingleton<GroupChatOrchestrator>();
