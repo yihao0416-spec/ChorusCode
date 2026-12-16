@@ -22,7 +22,9 @@ public class OrchestrationRegressionTests
             var task = await delegation.StartDelegationAsync(parent.Id, "user", "agent", "cancel", "work", false);
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(delegation.CancelTask(task.Id));
-            await WaitUntilAsync(() => db.GetTask(task.Id)?.Status == TaskStatuses.Cancelled);
+            await WaitUntilAsync(() =>
+                db.GetTask(task.Id)?.Status == TaskStatuses.Cancelled
+                && db.GetMessages(parent.Id).Any(m => m.SenderType == "system"));
 
             var message = Assert.Single(db.GetMessages(task.ChildConversationId), m => m.SenderType == "agent");
             Assert.Equal(MessageStatuses.Cancelled, message.Status);
