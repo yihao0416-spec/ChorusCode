@@ -30,7 +30,8 @@ public sealed partial class AppDatabase
             CREATE TRIGGER IF NOT EXISTS delete_room_drafts AFTER DELETE ON conversations
                 BEGIN DELETE FROM local_drafts WHERE room = OLD.id; END;
             CREATE TABLE IF NOT EXISTS context_pins (
-                message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE);
+                message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                requirement INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS relay_checks (
                 agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
                 model TEXT NOT NULL, latency_ms INTEGER NOT NULL, checked_at TEXT NOT NULL,
@@ -40,6 +41,7 @@ public sealed partial class AppDatabase
                 BEGIN DELETE FROM relay_checks WHERE agent_id=NEW.id; END;
             """;
         cmd.ExecuteNonQuery();
+        EnsureColumnExists(conn, "context_pins", "requirement", "INTEGER NOT NULL DEFAULT 0");
     }
 
     public AppSettings GetEffectiveSettings(string conversationId)
@@ -188,7 +190,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = """
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
             FROM messages WHERE conversation_id=$room AND id < $first
             AND (id IN (SELECT message_id FROM context_pins) OR
                 (sender_type='system' AND sender_name IN ('新会话上下文','上下文压缩 (/compact)')))
@@ -245,15 +247,39 @@ public sealed partial class AppDatabase
         return result;
     }
 
-    public void SetPin(string id, long messageId, bool pinned)
+    public HashSet<long> GetProjectRequirementIds(string room)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT p.message_id FROM context_pins p
+            JOIN messages m ON m.id = p.message_id
+            WHERE m.conversation_id = $room AND p.requirement = 1;
+            """;
+        cmd.Parameters.AddWithValue("$room", room);
+        using var rows = cmd.ExecuteReader();
+        var result = new HashSet<long>();
+        while (rows.Read()) result.Add(rows.GetInt64(0));
+        return result;
+    }
+
+    public void SetPin(string id, long messageId, bool pinned, bool requirement = false)
     {
         lock (_writeLock)
         {
             if (GetMessage(messageId)?.ConversationId != id) throw new InvalidOperationException("消息已失效。");
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = pinned ? "INSERT OR IGNORE INTO context_pins VALUES($id)" : "DELETE FROM context_pins WHERE message_id=$id";
+            cmd.CommandText = pinned
+                ? """
+                  INSERT INTO context_pins(message_id, requirement) VALUES($id, $req)
+                  ON CONFLICT(message_id) DO UPDATE SET requirement = CASE WHEN $req = 1 THEN 1 ELSE requirement END;
+                  """
+                : requirement
+                    ? "UPDATE context_pins SET requirement=0 WHERE message_id=$id"
+                    : "DELETE FROM context_pins WHERE message_id=$id";
             cmd.Parameters.AddWithValue("$id", messageId);
+            if (pinned) cmd.Parameters.AddWithValue("$req", requirement ? 1 : 0);
             cmd.ExecuteNonQuery();
         }
     }

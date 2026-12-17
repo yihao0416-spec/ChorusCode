@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentCollab.Server.Models;
+using AgentCollab.Server.Orchestration;
 using Microsoft.Data.Sqlite;
 
 namespace AgentCollab.Server.Storage;
@@ -31,6 +32,7 @@ public sealed partial class AppDatabase
         InitializeWorkspacePreferences();
         InitializeRuns();
         InitializeUsage();
+        InitializeSwitching();
     }
 
     private SqliteConnection OpenConnection()
@@ -105,6 +107,7 @@ public sealed partial class AppDatabase
                     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     sender_type TEXT NOT NULL,
                     sender_agent_id TEXT NOT NULL DEFAULT '',
+                    sender_member_id TEXT NOT NULL DEFAULT '',
                     sender_name TEXT NOT NULL DEFAULT '',
                     sender_color TEXT NOT NULL DEFAULT '#3B82F6',
                     content TEXT NOT NULL DEFAULT '',
@@ -203,6 +206,7 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "messages", "output_tokens", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "messages", "cost_usd", "REAL NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "messages", "model_used", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "messages", "sender_member_id", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "auth_status", "TEXT NOT NULL DEFAULT 'unknown'");
             EnsureColumnExists(conn, "agents", "auth_summary", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "custom_base_url", "TEXT NOT NULL DEFAULT ''");
@@ -985,7 +989,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = $"""
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
             FROM messages
             WHERE conversation_id = $convId AND id > $afterId AND id < $beforeId
             ORDER BY id {(newestFirst ? "DESC" : "ASC")} LIMIT $limit;
@@ -1051,7 +1055,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = """
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
             FROM messages WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", messageId);
@@ -1077,11 +1081,11 @@ public sealed partial class AppDatabase
             }
             cmd.CommandText = """
                 INSERT INTO messages (
-                    conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
+                    conversation_id, sender_type, sender_agent_id, sender_member_id, sender_name, sender_color,
                     content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
                     attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used
                 ) VALUES (
-                    $convId, $senderType, $senderAgentId, $senderName, $senderColor,
+                    $convId, $senderType, $senderAgentId, $senderMemberId, $senderName, $senderColor,
                     $content, $thinking, $toolCallsJson, $status, $hopDepth, $parentMessageId, $createdAt,
                     $attachmentsJson, $durationMs, $inputTokens, $outputTokens, $costUsd, $modelUsed
                 );
@@ -1090,6 +1094,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$convId", msg.ConversationId);
             cmd.Parameters.AddWithValue("$senderType", msg.SenderType);
             cmd.Parameters.AddWithValue("$senderAgentId", msg.SenderAgentId);
+            cmd.Parameters.AddWithValue("$senderMemberId", msg.SenderMemberId ?? string.Empty);
             cmd.Parameters.AddWithValue("$senderName", msg.SenderName);
             cmd.Parameters.AddWithValue("$senderColor", msg.SenderColor);
             cmd.Parameters.AddWithValue("$content", msg.Content);
@@ -1199,28 +1204,35 @@ public sealed partial class AppDatabase
         }
     }
 
-    private static ChatMessage ReadMessage(SqliteDataReader r) => new()
+    private static ChatMessage ReadMessage(SqliteDataReader r)
     {
-        Id = r.GetInt64(0),
-        ConversationId = r.GetString(1),
-        SenderType = r.GetString(2),
-        SenderAgentId = r.GetString(3),
-        SenderName = r.GetString(4),
-        SenderColor = r.GetString(5),
-        Content = r.GetString(6),
-        Thinking = r.GetString(7),
-        ToolCallsJson = r.GetString(8),
-        Status = r.GetString(9),
-        HopDepth = r.GetInt32(10),
-        ParentMessageId = r.IsDBNull(11) ? null : r.GetInt64(11),
-        CreatedAt = r.GetString(12),
-        AttachmentsJson = r.IsDBNull(13) ? "[]" : r.GetString(13),
-        DurationMs = r.IsDBNull(14) ? 0 : r.GetInt64(14),
-        InputTokens = r.IsDBNull(15) ? 0 : r.GetInt32(15),
-        OutputTokens = r.IsDBNull(16) ? 0 : r.GetInt32(16),
-        CostUsd = r.IsDBNull(17) ? 0 : r.GetDouble(17),
-        ModelUsed = r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : string.Empty
-    };
+        var status = r.GetString(9);
+        var content = r.GetString(6);
+        return new()
+        {
+            Id = r.GetInt64(0),
+            ConversationId = r.GetString(1),
+            SenderType = r.GetString(2),
+            SenderAgentId = r.GetString(3),
+            SenderName = r.GetString(4),
+            SenderColor = r.GetString(5),
+            Content = content,
+            Thinking = r.GetString(7),
+            ToolCallsJson = r.GetString(8),
+            Status = status,
+            FailureKind = status == MessageStatuses.Error ? AgentFailover.Classify(content) ?? string.Empty : string.Empty,
+            HopDepth = r.GetInt32(10),
+            ParentMessageId = r.IsDBNull(11) ? null : r.GetInt64(11),
+            CreatedAt = r.GetString(12),
+            AttachmentsJson = r.IsDBNull(13) ? "[]" : r.GetString(13),
+            DurationMs = r.IsDBNull(14) ? 0 : r.GetInt64(14),
+            InputTokens = r.IsDBNull(15) ? 0 : r.GetInt32(15),
+            OutputTokens = r.IsDBNull(16) ? 0 : r.GetInt32(16),
+            CostUsd = r.IsDBNull(17) ? 0 : r.GetDouble(17),
+            ModelUsed = r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : string.Empty,
+            SenderMemberId = r.FieldCount > 19 && !r.IsDBNull(19) ? r.GetString(19) : string.Empty
+        };
+    }
 
     // ---- Delegation Tasks ----
 

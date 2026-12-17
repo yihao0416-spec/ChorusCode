@@ -1,0 +1,294 @@
+/* 备用智能体（故障转移）设置面板样式，仅在 #agentFailoverSettings 容器内生效 */
+#agentFailoverSettings:empty { display: none; }
+#agentFailoverSettings { font-size: 13px; color: var(--text-primary, #f1f3f7); }
+
+#agentFailoverSettings .af-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  outline: none;
+}
+
+#agentFailoverSettings .af-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 12px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.075));
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+}
+#agentFailoverSettings .af-head-text { min-width: 0; }
+#agentFailoverSettings .af-title { margin-bottom: 3px; }
+
+#agentFailoverSettings .af-enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.03);
+}
+#agentFailoverSettings .af-enable:hover { border-color: var(--accent, #6366f1); }
+#agentFailoverSettings .af-enable input,
+#agentFailoverSettings .af-toggle input,
+#agentFailoverSettings .af-trigger input { accent-color: var(--accent, #6366f1); cursor: pointer; }
+#agentFailoverSettings .af-enable input { width: 15px; height: 15px; margin: 0; }
+
+#agentFailoverSettings .af-off-hint {
+  display: none;
+  padding: 7px 10px;
+  border: 1px dashed rgba(251, 191, 36, 0.42);
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.07);
+  color: #fcd34d;
+  font-size: 11.8px;
+  line-height: 1.5;
+}
+#agentFailoverSettings .af-section.is-off .af-off-hint { display: block; }
+#agentFailoverSettings .af-section.is-off .af-block { opacity: 0.8; }
+#agentFailoverSettings .af-section.is-off .af-block:focus-within { opacity: 1; }
+
+#agentFailoverSettings .af-block {
+  padding: 11px 12px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.075));
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.015);
+  transition: opacity 0.15s ease;
+}
+#agentFailoverSettings .af-block-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary, #f1f3f7);
+}
+#agentFailoverSettings .af-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted, #6e778b);
+}
+
+/* 备用列表 */
+#agentFailoverSettings .af-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#agentFailoverSettings .af-empty {
+  padding: 12px;
+  border: 1px dashed var(--border-strong, rgba(255, 255, 255, 0.14));
+  border-radius: 8px;
+  color: var(--text-muted, #6e778b);
+  font-size: 12px;
+  text-align: center;
+  line-height: 1.6;
+}
+#agentFailoverSettings .af-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.075));
+  border-radius: 8px;
+  background: var(--bg-surface, rgba(16, 21, 34, 0.68));
+  cursor: grab;
+  user-select: none;
+  transition: border-color 0.15s ease, opacity 0.15s ease, box-shadow 0.12s ease;
+}
+#agentFailoverSettings .af-row:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
+#agentFailoverSettings .af-row:active { cursor: grabbing; }
+#agentFailoverSettings .af-row.is-unavailable {
+  border-style: dashed;
+  background: rgba(255, 255, 255, 0.015);
+  opacity: 0.82;
+}
+#agentFailoverSettings .af-row.is-unavailable:hover { opacity: 1; }
+#agentFailoverSettings .af-row.is-dragging { opacity: 0.42; }
+#agentFailoverSettings .af-row.drag-over-before { box-shadow: inset 0 2px 0 0 var(--accent-bright, #818cf8); }
+#agentFailoverSettings .af-row.drag-over-after { box-shadow: inset 0 -2px 0 0 var(--accent-bright, #818cf8); }
+
+#agentFailoverSettings .af-grip {
+  flex: none;
+  padding: 2px 1px;
+  color: var(--text-muted, #6e778b);
+  font-size: 12px;
+  letter-spacing: -2px;
+  line-height: 1;
+  cursor: grab;
+}
+#agentFailoverSettings .af-order {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(129, 140, 248, 0.16);
+  color: var(--accent-bright, #818cf8);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+#agentFailoverSettings .af-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.06);
+}
+#agentFailoverSettings .af-info { flex: 1 1 auto; min-width: 0; }
+#agentFailoverSettings .af-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary, #f1f3f7);
+  overflow-wrap: anywhere;
+}
+#agentFailoverSettings .af-meta {
+  font-size: 11px;
+  color: var(--text-muted, #6e778b);
+  overflow-wrap: anywhere;
+}
+#agentFailoverSettings .af-badge {
+  padding: 1px 6px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-radius: 99px;
+  background: rgba(251, 191, 36, 0.1);
+  color: #fbbf24;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+#agentFailoverSettings .af-row-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+#agentFailoverSettings .af-icon-btn {
+  min-width: 25px;
+  padding: 3px 6px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-secondary, #a1a9ba);
+}
+#agentFailoverSettings .af-icon-btn:disabled { opacity: 0.28; cursor: default; }
+#agentFailoverSettings .af-row.is-unavailable .af-remove-btn { color: #f87171; }
+
+/* 添加 / 清理 */
+#agentFailoverSettings .af-add-row-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+#agentFailoverSettings .af-add-row {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#agentFailoverSettings .af-add-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+#agentFailoverSettings .af-clean-btn { flex: none; color: #fbbf24; }
+#agentFailoverSettings .af-note {
+  margin-top: 7px;
+  color: var(--text-muted, #6e778b);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+/* 触发条件 */
+#agentFailoverSettings .af-triggers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+}
+#agentFailoverSettings .af-trigger {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 9px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.075));
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+#agentFailoverSettings .af-trigger:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
+#agentFailoverSettings .af-trigger.is-checked {
+  border-color: rgba(129, 140, 248, 0.55);
+  background: rgba(99, 102, 241, 0.1);
+}
+#agentFailoverSettings .af-trigger input {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+}
+#agentFailoverSettings .af-trigger-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+#agentFailoverSettings .af-trigger-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary, #f1f3f7);
+}
+#agentFailoverSettings .af-trigger-desc {
+  font-size: 10.8px;
+  line-height: 1.45;
+  color: var(--text-muted, #6e778b);
+  overflow-wrap: anywhere;
+}
+
+/* 切换方式 */
+#agentFailoverSettings .af-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 11px;
+  margin-bottom: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.075));
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+#agentFailoverSettings .af-toggle:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
+#agentFailoverSettings .af-toggle:last-child { margin-bottom: 0; }
+#agentFailoverSettings .af-toggle input { flex: none; width: 16px; height: 16px; margin: 0; }
+#agentFailoverSettings .af-toggle-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+
+/* 状态提示 */
+#agentFailoverSettings .af-status {
+  min-height: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--accent-bright, #818cf8);
+}
+#agentFailoverSettings .af-status:empty { display: none; }
+
+@media (max-width: 720px) {
+  #agentFailoverSettings .af-head { flex-wrap: wrap; }
+  #agentFailoverSettings .af-triggers { grid-template-columns: 1fr; }
+}

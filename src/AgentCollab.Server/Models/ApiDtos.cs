@@ -276,7 +276,8 @@ public sealed record ConversationDetailDto(
     List<QueuedMessageDto>? QueuedMessages = null,
     HashSet<long>? Pins = null,
     RunProgress? Progress = null,
-    string? RoomPermission = null
+    string? RoomPermission = null,
+    HashSet<long>? ProjectRequirements = null
 );
 
 public sealed record MessagePage(List<ChatMessage> Messages, List<CheckpointRecord> Checkpoints, bool HasOlder, bool HasNewer);

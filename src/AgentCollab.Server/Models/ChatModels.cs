@@ -106,6 +106,7 @@ public sealed class ChatMessage
     public string ConversationId { get; set; } = string.Empty;
     public string SenderType { get; set; } = "user"; // user | agent | system
     public string SenderAgentId { get; set; } = string.Empty;
+    public string SenderMemberId { get; set; } = string.Empty;
     public string SenderName { get; set; } = string.Empty;
     public string SenderColor { get; set; } = "#3B82F6";
     public string Content { get; set; } = string.Empty;
@@ -113,6 +114,7 @@ public sealed class ChatMessage
     public string ToolCallsJson { get; set; } = "[]";
     public string AttachmentsJson { get; set; } = "[]";
     public string Status { get; set; } = MessageStatuses.Completed;
+    public string FailureKind { get; set; } = string.Empty;
     public int HopDepth { get; set; }
     public long? ParentMessageId { get; set; }
     public long DurationMs { get; set; }

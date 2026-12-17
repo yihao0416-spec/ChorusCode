@@ -148,6 +148,7 @@ public sealed class AppSettings
     public int UpdateCheckIntervalSeconds { get; set; } = 3600;
     public List<string> QuickChatAgentIds { get; set; } = [];
     public List<WorkspaceCategory> WorkspaceCategories { get; set; } = [];
+    public AgentFailoverSettings AgentFailover { get; set; } = new();
 
     public AppSettings Normalized() => new()
     {
@@ -176,7 +177,8 @@ public sealed class AppSettings
         AutoInjectProjectRules = AutoInjectProjectRules,
         UpdateCheckIntervalSeconds = UpdateCheckIntervalSeconds <= 0 ? 0 : Math.Clamp(UpdateCheckIntervalSeconds, 5, 604800),
         QuickChatAgentIds = (QuickChatAgentIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-        WorkspaceCategories = NormalizeWorkspaceCategories(WorkspaceCategories)
+        WorkspaceCategories = NormalizeWorkspaceCategories(WorkspaceCategories),
+        AgentFailover = (AgentFailover ?? new AgentFailoverSettings()).Normalized()
     };
 
     public AppSettings WithRecordedWorkspace(string? path)

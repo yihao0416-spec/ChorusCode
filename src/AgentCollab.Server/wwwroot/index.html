@@ -7,6 +7,8 @@
   <link rel="icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/workspace.css" />
+  <link rel="stylesheet" href="/agent-switch.css" />
+  <link rel="stylesheet" href="/agent-failover.css" />
 </head>
 <body>
   <div id="auroraLayer" class="aurora-layer" aria-hidden="true">
@@ -817,6 +819,7 @@
           <button class="settings-nav-item" data-settings-tab="appearance" type="button">外观与交互</button>
           <button class="settings-nav-item" data-settings-tab="agents" type="button">本机智能体</button>
           <button class="settings-nav-item" data-settings-tab="relays" type="button">模型提供方</button>
+          <button class="settings-nav-item" data-settings-tab="failover" type="button">备用智能体</button>
           <button class="settings-nav-item" data-settings-tab="orchestration" type="button">协同默认规则</button>
           <button class="settings-nav-item" data-settings-tab="about" type="button">关于与存储<span id="settingsAboutDot" class="nav-update-dot" hidden></span></button>
         </nav>
@@ -1056,6 +1059,10 @@
             <div class="settings-group-title">已配置的模型提供方</div>
             <p id="relayEmpty" class="rc-desc">尚未添加外部模型提供方。填入上方协议、端点和密钥即可让兼容的本地 CLI 借用。</p>
             <div id="relayManagerList" class="agent-manager-list"></div>
+          </div>
+
+          <div id="settingsTabFailover" class="settings-pane">
+            <div id="agentFailoverSettings"></div>
           </div>
 
           <div id="settingsTabOrchestration" class="settings-pane">

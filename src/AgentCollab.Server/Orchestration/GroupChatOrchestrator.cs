@@ -450,6 +450,8 @@ public sealed partial class GroupChatOrchestrator
     {
         lock (_queueLock)
         {
+            item = null;
+            if (_switching.ContainsKey(conversationId)) return false;
             item = _db.TakePendingMessage(conversationId, queueId);
             if (item is null) return false;
             PublishQueue(conversationId);
@@ -775,14 +777,10 @@ public sealed partial class GroupChatOrchestrator
         if (members.Count == 0)
             throw new InvalidOperationException("当前会话没有可用成员。");
 
-        var target = members.FirstOrDefault(m =>
-                m.AgentId.Equals(failedMsg.SenderAgentId, StringComparison.OrdinalIgnoreCase) &&
-                (failedMsg.SenderName == m.AgentName ||
-                 (!string.IsNullOrWhiteSpace(m.DisplayName) && failedMsg.SenderName == $"{m.DisplayName} ({m.AgentName})")))
-            ?? members.FirstOrDefault(m => !string.IsNullOrWhiteSpace(m.DisplayName) &&
-                failedMsg.SenderName.StartsWith(m.DisplayName + " (", StringComparison.Ordinal))
-            ?? members.FirstOrDefault(m => m.AgentId.Equals(failedMsg.SenderAgentId, StringComparison.OrdinalIgnoreCase))
-            ?? (members.Count == 1 ? members[0] : throw new InvalidOperationException("该角色已移除，请重新点名。"));
+        var target = ResolveRetryMember(members, failedMsg);
+        if (failedMsg.Status is not (MessageStatuses.Error or MessageStatuses.Cancelled))
+            throw new InvalidOperationException("只能重试已失败或取消的回复。");
+        var plan = ResolveContinuation(conv, target, failedMsg, _db.GetRunProgress(conversationId));
 
         var useAlternate = !string.IsNullOrWhiteSpace(agentId) || model != null;
         if (useAlternate)
@@ -820,21 +818,20 @@ public sealed partial class GroupChatOrchestrator
             catch { }
         }
 
-        if (failedMsg.Status is not (MessageStatuses.Error or MessageStatuses.Cancelled))
-            throw new InvalidOperationException("只能重试已失败或取消的回复。");
-        WorkspacePath.Require(string.IsNullOrEmpty(conv.WorktreePath) ? conv.WorkspacePath : conv.WorktreePath);
+        WorkspacePath.Require(ExecutionDirectory(conv, target));
         var cts = StartRun(conversationId);
         try
         {
-            target.LastSeenMessageId = Math.Max(0, triggerMsg.Id - 1);
-            var runTask = Task.Run(() => RetryAsync(conv, target, failedMsg.HopDepth, triggerMsg.Id, cts, useAlternate), CancellationToken.None);
+            target.LastSeenMessageId = Math.Max(0, plan.Parent - 1);
+            var runTask = Task.Run(() => RetryAsync(conv, target, plan.Hop, plan.Parent, cts, useAlternate), CancellationToken.None);
             _activeRunTasks[conv.Id] = runTask;
             return Task.CompletedTask;
         }
         catch { EndRun(conv.Id, cts); throw; }
     }
 
-    private async Task RetryAsync(Conversation conv, ConversationMember member, int hopDepth, long triggerId, CancellationTokenSource cts, bool useAlternate)
+    private async Task RetryAsync(Conversation conv, ConversationMember member, int hopDepth, long triggerId,
+        CancellationTokenSource cts, bool useAlternate, string? temporarySummary = null)
     {
         var completedNormally = false;
         try
@@ -849,7 +846,8 @@ public sealed partial class GroupChatOrchestrator
                 RefreshConversationRelaySettings(conv);
                 advance = TrackStage(conv, members, pending, returnToModerator: conv.GroupMode == GroupModes.Moderator);
             }
-            var reply = await RunMemberTurnAsync(conv, members, member, hopDepth, triggerId, cts.Token, useAlternate, advance);
+            var reply = await RunMemberTurnAsync(conv, members, member, hopDepth, triggerId, cts.Token, useAlternate, advance,
+                progressSnapshot: pending, temporarySummary: temporarySummary);
             completedNormally = reply?.Status == MessageStatuses.Completed && !cts.IsCancellationRequested;
             if (completedNormally && reply is not null)
                 await TriggerDelegationsFromReplyAsync(conv, reply.SenderAgentId, reply.Content, cts.Token);
@@ -891,51 +889,74 @@ public sealed partial class GroupChatOrchestrator
 
     private bool TryKickoffNextQueued(string conversationId, bool completedNormally)
     {
-        if (!completedNormally || IsRunning(conversationId))
-            return false;
-        if (!TryDequeueNext(conversationId, out var nextItem) || nextItem is null)
-            return false;
-
-        _ = Task.Run(async () =>
+        if (!completedNormally) return false;
+        lock (_queueLock)
         {
-            try
+            if (IsRunning(conversationId) || !TryDequeueNext(conversationId, out var nextItem) || nextItem is null)
+                return false;
+            // Reserve the next turn before releasing the queue lock. Otherwise a switch or
+            // a second sender can slip in after dequeue and leave the message stranded.
+            var cts = StartRun(conversationId);
+            _ = Task.Run(async () =>
             {
-                await HandleUserMessageAsync(conversationId, nextItem.Content, nextItem.FilePaths, nextItem.Attachments, nextItem.Id, nextItem.RecipientMemberId);
-            }
-            catch (Exception ex)
-            {
-                RequeueFront(nextItem);
-                InsertAndPublishSystem(conversationId, "排队发送失败", ex.Message);
-            }
-        }, CancellationToken.None);
-        return true;
+                try
+                {
+                    var conv = _db.GetConversation(conversationId) ?? throw new InvalidOperationException("会话不存在。");
+                    ValidateRecipient(conversationId, nextItem.RecipientMemberId);
+                    await StartUserTurnAsync(conv, nextItem.Content, nextItem.FilePaths, nextItem.Attachments,
+                        cts, nextItem.Id, nextItem.RecipientMemberId);
+                }
+                catch (Exception ex)
+                {
+                    EndRun(conversationId, cts);
+                    RequeueFront(nextItem);
+                    InsertAndPublishSystem(conversationId, "排队发送失败", ex.Message);
+                }
+            }, CancellationToken.None);
+            return true;
+        }
     }
 
-    private CancellationTokenSource StartRun(string id)
+
+    private CancellationTokenSource StartRun(string id, bool forSwitch = false)
     {
-        var cts = new CancellationTokenSource();
-        if (!_delegation.IsChildRunning(id) && _activeRuns.TryAdd(id, cts))
+        lock (_queueLock)
         {
+            if ((!forSwitch && _switching.ContainsKey(id)) || IsRunning(id))
+                throw new InvalidOperationException("当前会话正在执行，请等待或停止后重试。");
+            var cts = new CancellationTokenSource();
+            _activeRuns[id] = cts;
             _bus.Publish(id, "room_status", new { running = true });
             return cts;
         }
-        cts.Dispose();
-        throw new InvalidOperationException("当前会话正在执行，请等待或停止后重试。");
     }
 
     private void EndRun(string id, CancellationTokenSource cts)
     {
-        if (_activeRuns.TryRemove(new KeyValuePair<string, CancellationTokenSource>(id, cts)))
+        lock (_queueLock)
         {
-            _activeRunTasks.TryRemove(id, out _);
-            _bus.Publish(id, "room_status", new { running = _activeRuns.ContainsKey(id) });
+            if (_activeRuns.TryRemove(new KeyValuePair<string, CancellationTokenSource>(id, cts)))
+            {
+                _activeRunTasks.TryRemove(id, out _);
+                _bus.Publish(id, "room_status", new { running = false });
+            }
+            cts.Dispose();
         }
-        cts.Dispose();
     }
 
     public bool IsRunning(string id) => _activeRuns.ContainsKey(id) || _delegation.IsChildRunning(id);
 
     public bool StopConversation(string conversationId)
+    {
+        lock (_queueLock)
+        {
+            var waiting = _switching.TryGetValue(conversationId, out var reservation);
+            reservation?.Cancel();
+            return StopActiveRun(conversationId) || waiting;
+        }
+    }
+
+    private bool StopActiveRun(string conversationId)
     {
         _approvals.CancelAllForConversation(conversationId);
         if (_activeRuns.TryGetValue(conversationId, out var cts))
@@ -949,7 +970,7 @@ public sealed partial class GroupChatOrchestrator
 
     public void StopAll()
     {
-        foreach (var convId in _activeRuns.Keys.ToArray())
+        foreach (var convId in _activeRuns.Keys.Union(_switching.Keys).ToArray())
         {
             StopConversation(convId);
         }
@@ -991,9 +1012,12 @@ public sealed partial class GroupChatOrchestrator
             foreach (var later in _db.GetCheckpoints(conversationId).Where(c => c.MessageId > cp.MessageId))
                 await _git.DeleteCheckpointRefAsync(later, conv.WorkspacePath);
             _db.DeleteMessagesAfter(conversationId, cp.MessageId);
+            _db.ClearRunProgress(conversationId);
+            _db.ClearAgentSessions(conversationId);
+            var boundary = _db.GetMessages(conversationId).LastOrDefault(IsMemoryBoundary)?.Id ?? 0;
             foreach (var m in _db.GetMembers(conversationId))
             {
-                _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: 0);
+                _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: boundary);
             }
         }
 
@@ -1016,7 +1040,8 @@ public sealed partial class GroupChatOrchestrator
             page.Messages,
             _db.GetTasks(conversationId),
             page.Checkpoints,
-            _approvals.GetPending(conversationId), page.HasOlder
+            _approvals.GetPending(conversationId), page.HasOlder, Pins: _db.GetPins(conversationId),
+            ProjectRequirements: _db.GetProjectRequirementIds(conversationId)
         );
         return (true, "已恢复快照。", detail);
     }
@@ -1133,10 +1158,13 @@ public sealed partial class GroupChatOrchestrator
         if (parts.Length == 0) return (false, "空命令。", null);
 
         var cmd = parts[0].ToLowerInvariant();
+        if (cmd is "/clear" or "/compact" or "/model" && (IsRunning(conversationId) || _switching.ContainsKey(conversationId)))
+            return (false, "请在本轮执行结束后更新上下文。", null);
         switch (cmd)
         {
             case "/clear":
             {
+                _db.ClearAgentSessions(conversationId);
                 _db.ClearRunProgress(conversationId);
                 _bus.Publish(conversationId, "run_progress", new { stages = Array.Empty<string>() });
                 var members = _db.GetMembers(conversationId);
@@ -1150,6 +1178,7 @@ public sealed partial class GroupChatOrchestrator
             }
             case "/compact":
             {
+                _db.ClearAgentSessions(conversationId);
                 var members = _db.GetMembers(conversationId);
                 var msgs = _db.GetMessages(conversationId);
                 var latestId = msgs.LastOrDefault()?.Id ?? 0;
@@ -1821,17 +1850,19 @@ public sealed partial class GroupChatOrchestrator
         }
     }
 
-    private async Task<ChatMessage?> RunMemberTurnAsync(
+    private async Task<ChatMessage?> RunMemberAttemptAsync(
         Conversation conv,
         IReadOnlyList<ConversationMember> allMembers,
         ConversationMember member,
         int hopDepth,
         long parentMessageId,
         CancellationToken ct,
-        bool temporaryProvider = false,
-        Func<string, long, string, RunProgress>? advance = null,
-        RunProgress? progressSnapshot = null,
-        string? extraSystemDirective = null)
+        bool temporaryProvider,
+        Func<string, long, string, RunProgress>? advance,
+        RunProgress? progressSnapshot,
+        string? extraSystemDirective,
+        string? temporarySummary,
+        bool compact, bool rebuildSession)
     {
         var agent = _db.GetAgent(member.AgentId);
         if (agent is not null && agent.Driver == AgentDriverType.OpenAiCompatible)
@@ -1839,6 +1870,7 @@ public sealed partial class GroupChatOrchestrator
             var providerErrMsg = _db.InsertMessage(new ChatMessage
             {
                 ConversationId = conv.Id,
+                SenderMemberId = member.Id,
                 SenderType = "agent",
                 SenderAgentId = member.AgentId,
                 SenderName = member.AgentName,
@@ -1857,6 +1889,7 @@ public sealed partial class GroupChatOrchestrator
             var errMsg = _db.InsertMessage(new ChatMessage
             {
                 ConversationId = conv.Id,
+                SenderMemberId = member.Id,
                 SenderType = "agent",
                 SenderAgentId = member.AgentId,
                 SenderName = member.AgentName,
@@ -1871,14 +1904,17 @@ public sealed partial class GroupChatOrchestrator
             return null;
         }
 
-        var deltaMessages = _db.GetMessages(conv.Id, afterId: member.LastSeenMessageId);
+        var pending = temporaryProvider ? null : _db.GetPendingTransfer(member.Id);
+        var transfer = pending != null || compact || temporaryProvider || rebuildSession;
+        var deltaMessages = transfer ? _db.GetMessages(conv.Id, limit: 1, newestFirst: true)
+            : _db.GetMessages(conv.Id, afterId: member.LastSeenMessageId);
         if (deltaMessages.Count == 0)
             return null;
 
         var highestSeenBeforeTurn = deltaMessages[^1].Id;
-        var workDir = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
+        var workDir = ExecutionDirectory(conv, member);
         var appSettings = _db.GetEffectiveSettings(conv.Id);
-        var sharedRulesPrompt = appSettings.AutoInjectProjectRules && string.IsNullOrWhiteSpace(member.ProviderSessionId)
+        var sharedRulesPrompt = !transfer && appSettings.AutoInjectProjectRules && string.IsNullOrWhiteSpace(member.ProviderSessionId)
             ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt
             : string.Empty;
         var reworkCount = progressSnapshot?.ReworkCount ?? 0;
@@ -1887,11 +1923,16 @@ public sealed partial class GroupChatOrchestrator
             maxReworkLoops: appSettings.MaxReworkLoops, extraSystemDirective: extraSystemDirective);
 
         string? freshPrompt = null;
-        if (string.IsNullOrWhiteSpace(member.ProviderSessionId) ? member.LastSeenMessageId > 0 : agent.Driver is AgentDriverType.Acp or AgentDriverType.Claude)
+        if (transfer)
+        {
+            (prompt, deltaMessages) = await BuildSwitchPromptAsync(conv, allMembers, member, parentMessageId,
+                highestSeenBeforeTurn, temporarySummary ?? pending?.Summary, compact, appSettings, hopDepth, reworkCount, extraSystemDirective);
+            freshPrompt = prompt;
+            ct.ThrowIfCancellationRequested();
+        }
+        else if (string.IsNullOrWhiteSpace(member.ProviderSessionId) ? member.LastSeenMessageId > 0 : agent.Driver is AgentDriverType.Acp or AgentDriverType.Claude)
         {
             var history = _db.GetFreshContext(conv.Id, 32);
-            if (temporaryProvider && history.All(m => m.Id != parentMessageId) && _db.GetMessage(parentMessageId) is { } trigger)
-                history.Insert(0, trigger);
             var rules = appSettings.AutoInjectProjectRules ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt : "";
             freshPrompt = BuildMemberPrompt(conv, allMembers, member, history, _promptExtensions, rules, freshSession: true,
                 currentHop: hopDepth, maxAutoHops: conv.MaxAutoHops, reworkCount: reworkCount,
@@ -1904,6 +1945,7 @@ public sealed partial class GroupChatOrchestrator
             var errMsg = _db.InsertMessage(new ChatMessage
             {
                 ConversationId = conv.Id,
+                SenderMemberId = member.Id,
                 SenderType = "agent",
                 SenderAgentId = agent.Id,
                 SenderName = string.IsNullOrWhiteSpace(member.DisplayName) ? agent.Name : $"{member.DisplayName} ({agent.Name})",
@@ -1924,6 +1966,7 @@ public sealed partial class GroupChatOrchestrator
         var placeholder = _db.InsertMessage(new ChatMessage
         {
             ConversationId = conv.Id,
+            SenderMemberId = member.Id,
             SenderType = "agent",
             SenderAgentId = agent.Id,
             SenderName = senderName,
@@ -2093,6 +2136,7 @@ public sealed partial class GroupChatOrchestrator
             status == MessageStatuses.Completed && advance != null ? () => advance(member.Id, placeholder.Id, finalContent) : null);
         if (temporaryProvider) _acpDriver.CloseMemberSession(conv.Id, runtimeId, agent.Id);
         else _db.UpdateMemberRuntime(member.Id, lastSeenMessageId: Math.Max(highestSeenBeforeTurn, placeholder.Id));
+        if (pending != null && status == MessageStatuses.Completed) _db.CompleteTransfer(member.Id);
         _db.TouchConversation(conv.Id);
 
         var finalMsg = _db.GetMessage(placeholder.Id)!;

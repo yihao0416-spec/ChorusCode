@@ -11,6 +11,8 @@ import {
 import { initWorkspace, agentCapabilities } from './workspace.js';
 import { initReview } from './review.js';
 import { initInbox } from './inbox.js';
+import { createAgentSwitch } from './agent-switch.js';
+import { createFailoverSettings } from './agent-failover.js';
 
 let dispatchHub = null;
 
@@ -978,7 +980,7 @@ let customSelectGlobalBound = false;
 
 function initCustomSelects() {
   document.querySelectorAll('select').forEach((selectEl) => {
-    if (customSelectRegistry.has(selectEl)) return;
+    if (customSelectRegistry.has(selectEl) || selectEl.closest('#modalAgentSwitch, #agentFailoverSettings')) return;
     if (selectEl.hasAttribute('data-hop-limit')) populateHopLimitOptions(selectEl);
     const isPill = selectEl.classList.contains('select-pill');
     const isAgentPill = selectEl.classList.contains('agent-pill');
@@ -1008,8 +1010,14 @@ function initCustomSelects() {
     customSelectRegistry.set(selectEl, rec);
     syncCustomSelect(selectEl);
 
+    function openDirectSwitch() {
+      if (selectEl.id !== 'directChatAgentSelect' || state.draftRoom || !state.detail?.members?.[0]) return false;
+      agentSwitch.open(state.detail.members[0].id);
+      return true;
+    }
     trigger.onclick = (e) => {
       e.stopPropagation();
+      if (openDirectSwitch()) return;
       if (selectEl.id === 'heroDirectModel' || selectEl.id === 'directChatModelSelect') {
         openSelectCascadingModelPicker(selectEl, rec.trigger);
         return;
@@ -1019,7 +1027,7 @@ function initCustomSelects() {
     trigger.addEventListener('keydown', e => {
       if (!isImeKey(e) && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
-        openCselectMenu(selectEl, rec);
+        if (!openDirectSwitch()) openCselectMenu(selectEl, rec);
       }
     });
     selectEl.addEventListener('change', () => syncCustomSelect(selectEl));
@@ -3944,6 +3952,7 @@ function openCascadingModelPicker(cfg) {
           `<div class="model-pop-title">${escapeHtml(title)}</div>` +
           `<div class="model-pop-sub">${escapeHtml(subtitle)}</div>` +
         `</div>` +
+        (st.memberId && !st.isDraft && st.scope !== 'hero' ? '<button type="button" class="btn btn-ghost btn-xs" data-change-executor>切换智能体</button>' : '') +
       `</div>` +
       `<div class="model-cascade-grid">` +
         `<div class="model-opt-list">` +
@@ -4536,7 +4545,7 @@ function renderMessageCard(m) {
 
   const members = state.detail?.members || [];
   const matchedMember = m.senderType === 'agent'
-    ? members.find((mem) => {
+    ? members.find(mem => m.senderMemberId && mem.id === m.senderMemberId) || members.find((mem) => {
         const expected = mem.displayName ? `${mem.displayName} (${mem.agentName})` : mem.agentName;
         return expected === m.senderName;
       }) || members.find((mem) => mem.agentId === m.senderAgentId)
@@ -4565,12 +4574,18 @@ function renderMessageCard(m) {
   const metricsHtml = metricParts.length ? `<span class="msg-metrics">${escapeHtml(metricParts.join(' · '))}</span>` : '';
 
   const cp = findCheckpointForMessage(m.id);
-  const canRetry = m.senderType === 'agent' && (m.status === 'error' || m.status === 'cancelled');
+  const canRetry = m.senderType === 'agent' && (m.status === 'error' || m.status === 'cancelled') &&
+    !state.detail?.hasNewer && !state.detail?.messages?.some(next => next.id > m.id && (
+      next.senderType === 'user' ||
+      (next.senderType === 'system' && ['新会话上下文', '上下文压缩 (/compact)'].includes(next.senderName)) ||
+      (next.senderType === 'agent' && (state.detail.conversation.kind === 'direct' ||
+        (m.senderMemberId && next.senderMemberId === m.senderMemberId)))));
   const canEditResend = m.senderType === 'user';
   const actionsHtml = `<span class="msg-action-bar">` +
     (canRetry ? `<button class="msg-mini-btn" data-retry-alternate="${m.id}" type="button">换模型</button>` : '') +
     (m.senderType === 'agent' && m.status !== 'streaming' ? `<button class="msg-mini-btn" data-message-usage="${m.id}" type="button">用量</button>` : '') +
-    (m.status !== 'streaming' ? `<button class="msg-mini-btn" data-pin-context="${m.id}" type="button">${state.detail?.pins?.includes(m.id) ? '取消固定' : '固定'}</button>` : '') +
+    (m.status !== 'streaming' ? `<button class="msg-mini-btn" data-pin-context="${m.id}" type="button">${state.detail?.pins?.includes(m.id) ? '取消固定' : '固定记忆'}</button>` : '') +
+    (m.senderType === 'user' && m.status !== 'streaming' ? `<button class="msg-mini-btn" data-project-requirement="${m.id}" type="button">${state.detail?.projectRequirements?.includes(m.id) ? '取消项目要求' : '设为项目要求'}</button>` : '') +
     (canRetry ? `<button class="msg-mini-btn" data-retry-msg="${m.id}" title="重试该轮智能体回复" type="button">↻ 重试</button>` : '') +
     (canEditResend ? `<button class="msg-mini-btn" data-edit-resend="${m.id}" title="填回输入框重新编辑发送" type="button">✎ 重发</button>` : '') +
     `<button class="msg-mini-btn" data-copy-msg="${m.id}" title="复制整条消息文本" type="button">复制</button>` +
@@ -4735,6 +4750,7 @@ function renderMessageCard(m) {
     thinkingHtml +
     toolsHtml +
     archivedHtml +
+    (canRetry ? agentSwitch.errorActions(m) : '') +
     `<div class="msg-footer agent-footer${priorityCls}">` +
       `<div class="msg-footer-meta">${statusHtml}${directModelMeta}${metricsHtml}${timeHtml}${hasFooterMeta ? '' : ''}</div>` +
       actionsHtml +
@@ -4909,7 +4925,15 @@ function connectSse(convId) {
       d.checkpoints = (d.checkpoints || []).filter(c => c.messageId !== removed.id);
       d.hasOlder = true;
       renderTimeline();
-    } else updateMessageElement(msg);
+    } else {
+      updateMessageElement(msg);
+      if (index < 0) {
+        for (const previous of d.messages) {
+          if (previous.id < msg.id && previous.senderType === 'agent' && ['error', 'cancelled'].includes(previous.status))
+            updateMessageElement(previous);
+        }
+      }
+    }
 
     if (d.messages.length >= 1) {
       closeWorkspacePopover();
@@ -4927,6 +4951,15 @@ function connectSse(convId) {
       }
     }
   }
+
+  listen('members_changed', (e) => {
+    const { members, notify, reason } = JSON.parse(e.data);
+    if (state.activeId !== convId || !state.detail) return;
+    state.detail.members = members;
+    renderActiveConversation();
+    if (notify && reason !== 'manual') showToast('已切换执行智能体');
+    loadConversations().catch(() => {});
+  });
 
   listen('room_status', (e) => {
     const data = JSON.parse(e.data);
@@ -6876,6 +6909,7 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
   }
   if ($('settingDefaultStageApproval')) $('settingDefaultStageApproval').checked = !!s.defaultRequireStageApproval;
   $('settingDefaultWorktree').checked = !!s.defaultUseWorktree;
+  failoverSettings.render();
 
   renderAgentManagerList();
   switchSettingsTab(initialTab);
@@ -6896,6 +6930,7 @@ function switchSettingsTab(tab) {
     appearance: 'settingsTabAppearance',
     agents: 'settingsTabAgents',
     relays: 'settingsTabRelays',
+    failover: 'settingsTabFailover',
     orchestration: 'settingsTabOrchestration',
     about: 'settingsTabAbout'
   };
@@ -7316,6 +7351,7 @@ async function saveSettingsFromModal() {
     defaultMaxAutoHops: Number($('settingDefaultHops').value),
     maxReworkLoops: Number($('settingMaxReworkLoops')?.value ?? 2),
     defaultRequireStageApproval: !!$('settingDefaultStageApproval')?.checked,
+    agentFailover: failoverSettings.read(),
     defaultUseWorktree: $('settingDefaultWorktree').checked,
     updateCheckIntervalSeconds,
     quickChatAgentIds: state.settings.quickChatAgentIds || []
@@ -9127,6 +9163,7 @@ function bindModalFocus() {
 }
 
 function bindEvents() {
+  agentSwitch.bind();
   initCustomSelects();
   initTooltips();
   document.querySelectorAll('.drag-region').forEach((el) => {
@@ -9415,16 +9452,8 @@ function bindEvents() {
       }
       const m = state.detail?.members?.[0];
       if (!m || !state.activeId || m.agentId === nextAgentId) return;
-      if (!await writeRoomPart('members', `/members/${m.id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ agentId: nextAgentId, modelOverride: '', reasoningEffortOverride: '' })
-      })) return;
-      const id = state.activeId;
-      syncDirectChatSelectors(state.detail.members[0]);
-      await loadConversations();
-      if (state.activeId !== id || !state.detail) return;
-      if (state.detail.messages.length === 0) renderActiveConversation();
-      showToast(`已切换为 ${newAg.name}（将自动继承当前完整上下文）`);
+      syncDirectChatSelectors(m);
+      agentSwitch.open(m.id, { agentId: nextAgentId });
     };
   }
   if ($('directChatModelSelect')) {
@@ -10695,6 +10724,12 @@ function bindEvents() {
     };
     $('rosterModelPopover').onclick = async (e) => {
       e.stopPropagation();
+      if (e.target.closest('[data-change-executor]') && activeRosterPopState) {
+        const memberId = activeRosterPopState.memberId;
+        closeRosterModelPopover();
+        agentSwitch.open(memberId);
+        return;
+      }
       const row = e.target.closest('[data-cascade-model]');
       if (row && activeRosterPopState) {
         const key = row.dataset.cascadeModel;
@@ -10861,18 +10896,27 @@ function bindEvents() {
     if (usage) return openStatsModal(Number(usage.dataset.messageUsage));
     const alternate = e.target.closest('[data-retry-alternate]');
     if (alternate) return workspace.retry(findMsg(Number(alternate.dataset.retryAlternate)));
-    const pin = e.target.closest('[data-pin-context]');
+    const pin = e.target.closest('[data-pin-context], [data-project-requirement]');
     if (pin && state.activeId) {
       const id = state.activeId;
-      const msgId = Number(pin.dataset.pinContext);
+      const requirement = pin.hasAttribute('data-project-requirement');
+      const msgId = Number(pin.dataset.pinContext || pin.dataset.projectRequirement);
+      const pinned = !(requirement ? state.detail.projectRequirements : state.detail.pins)?.includes(msgId);
+      await api(`/api/conversations/${id}/pins/${msgId}?pinned=${pinned}&requirement=${requirement}`, { method: 'PUT' });
+      if (state.activeId !== id || !state.detail) return;
       const pins = new Set(state.detail.pins || []);
-      const pinned = !pins.has(msgId);
-      await api(`/api/conversations/${id}/pins/${msgId}?pinned=${pinned}`, {method:'PUT'});
-      if (state.activeId !== id) return;
-      if (pinned) pins.add(msgId);
-      else pins.delete(msgId);
+      const requirements = new Set(state.detail.projectRequirements || []);
+      if (pinned) {
+        pins.add(msgId);
+        if (requirement) requirements.add(msgId);
+      } else {
+        if (!requirement) pins.delete(msgId);
+        requirements.delete(msgId);
+      }
       state.detail.pins = [...pins];
-      pin.textContent = pinned ? '取消固定' : '固定';
+      state.detail.projectRequirements = [...requirements];
+      const msg = findMsg(msgId);
+      if (msg) updateMessageElement(msg, 'full');
       return;
     }
     const retryBtn = e.target.closest('[data-retry-msg]');
@@ -11228,16 +11272,10 @@ function bindEvents() {
     const agentSel = e.target.closest('[data-member-agent-id]');
     if (agentSel) {
       const memberId = agentSel.dataset.memberAgentId;
-      if (!await writeRoomPart('members', `/members/${memberId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ agentId: agentSel.value, modelOverride: '' })
-      })) return;
-      const id = state.activeId;
-      await loadConversations();
-      if (state.activeId !== id || !state.detail) return;
-      renderActiveConversation();
-      const updated = state.detail.members.find((x) => x.id === memberId);
-      showToast(`角色已切换为 ${updated?.agentName || '新智能体'}（自动继承会话上下文）`);
+      const selectedId = agentSel.value;
+      agentSel.value = state.detail.members.find(m => m.id === memberId)?.agentId || '';
+      syncCustomSelect(agentSel);
+      agentSwitch.open(memberId, { agentId: selectedId });
       return;
     }
     const modelSel = e.target.closest('[data-member-model-id]');
@@ -12171,6 +12209,9 @@ function bindEvents() {
   });
 }
 
+const failoverSettings = createFailoverSettings({ state, escapeHtml, getExecutableAgents });
+const agentSwitch = createAgentSwitch({ state, api: (...args) => api(...args), escapeHtml, showToast,
+  getExecutableAgents, buildAgentModelOptionsHtml, getAgentSupportedEfforts, refreshActiveConversation, loadConversations });
 const inbox = initInbox({ state, $, api, escapeHtml, showToast, loadConversations, renderConversationLists,
   selectConversation, jumpToSearchHit, openWorkbenchTool, basename });
 const review = initReview({ state, $, api, escapeHtml, showToast, showConfirmDialog });

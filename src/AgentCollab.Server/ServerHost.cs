@@ -136,9 +136,9 @@ public static class ServerHost
             db.SaveRoomPermission(id, req.Permission);
             return Results.Ok(new { effective = db.GetEffectiveSettings(id).PermissionPolicy });
         });
-        app.MapPut("/api/conversations/{id}/pins/{messageId:long}", (string id, long messageId, bool pinned, AppDatabase db) =>
+        app.MapPut("/api/conversations/{id}/pins/{messageId:long}", (string id, long messageId, bool pinned, bool? requirement, AppDatabase db) =>
         {
-            db.SetPin(id, messageId, pinned);
+            db.SetPin(id, messageId, pinned, requirement == true);
             return Results.NoContent();
         });
         app.MapGet("/api/conversations/{id}/context", async (string id, AppDatabase db, GitWorktreeService git) =>
@@ -829,7 +829,8 @@ public static class ServerHost
             if (conv is null) return null;
             var page = db.GetMessagePage(id);
             return new(conv, db.GetMembers(id), page.Messages, db.GetTasks(id), page.Checkpoints,
-                approvals.GetPending(id), page.HasOlder, orch.IsRunning(id), orch.GetQueuedMessages(id), db.GetPins(id), db.GetRunProgress(id), db.GetRoomPermission(id));
+                approvals.GetPending(id), page.HasOlder, orch.IsRunning(id), orch.GetQueuedMessages(id), db.GetPins(id),
+                db.GetRunProgress(id), db.GetRoomPermission(id), db.GetProjectRequirementIds(id));
         }
 
         app.MapGet("/api/conversations/{id}", (string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
@@ -858,6 +859,7 @@ public static class ServerHost
                 if (wsChanged)
                 {
                     acp.CloseConversationSessions(id);
+                    db.ClearAgentSessions(id);
                     foreach (var member in db.GetMembers(id))
                     {
                         db.UpdateMemberRuntime(member.Id, clearSession: true, lastSeenMessageId: 0);
@@ -918,63 +920,57 @@ public static class ServerHost
             return Results.Ok(db.GetMembers(id));
         });
 
-        app.MapPatch("/api/conversations/{id}/members/{memberId}", (
+        app.MapGet("/api/conversations/{id}/members/{memberId}/switch-preview", async (
+            string id, string memberId, string? query, GroupChatOrchestrator orch) =>
+        {
+            try { return Results.Ok(await orch.PreviewSwitchAsync(id, memberId, query)); }
+            catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
+        });
+
+        app.MapPost("/api/conversations/{id}/members/{memberId}/switch", async (
+            string id, string memberId, AgentSwitchRequest request, GroupChatOrchestrator orch, CancellationToken ct) =>
+        {
+            try { return Results.Ok(await orch.SwitchAgentAsync(id, memberId, request, ct)); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+        });
+
+        app.MapPatch("/api/conversations/{id}/members/{memberId}", async (
             string id,
             string memberId,
             UpdateMemberRequest req,
             AppDatabase db,
             EventBus bus,
+            GroupChatOrchestrator orch,
             AcpAgentDriver acp) =>
         {
             var conv = db.GetConversation(id);
             var m = db.GetMember(memberId);
             if (conv is null || m is null || m.ConversationId != id) return Results.NotFound();
+            if (req.AgentId is { Length: > 0 } target && target.Trim() != m.AgentId)
+            {
+                try
+                {
+                    await orch.SwitchAgentAsync(id, memberId, new AgentSwitchRequest(target, m.AgentId,
+                        req.ModelOverride, req.ReasoningEffortOverride));
+                    m = db.GetMember(memberId)!;
+                    req = req with { AgentId = null, ModelOverride = null, ReasoningEffortOverride = null };
+                }
+                catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+            }
+            if (orch.IsRunning(id) && (req.ResetSession == true || req.ModelOverride != null))
+                return Results.Conflict(new { error = "请先停止当前任务，或在切换智能体窗口选择等待。" });
 
             var oldAgent = db.GetAgent(m.AgentId);
             var oldModelLabel = MemberModelLabel(m.ModelOverride, oldAgent, db);
 
-            string? nextAgentId = null;
             var nextModelOverride = req.ModelOverride;
             string? nextEffortOverride = req.ReasoningEffortOverride is null
                 ? null
                 : NormalizeMemberEffortOverride(req.ReasoningEffortOverride);
             var nextDisplayName = req.DisplayName?.Trim();
             var nextMemberHandle = req.MemberHandle?.Trim();
-            long? nextLastSeen = null;
             var shouldResetSession = req.ResetSession == true;
             var targetAgentHandle = m.AgentHandle;
-
-            if (!string.IsNullOrWhiteSpace(req.AgentId) &&
-                !string.Equals(req.AgentId.Trim(), m.AgentId, StringComparison.OrdinalIgnoreCase))
-            {
-                var newAgent = db.GetAgent(req.AgentId.Trim());
-                if (newAgent is null)
-                    return Results.BadRequest(new { error = "目标智能体不存在。" });
-                if (newAgent.Driver == AgentDriverType.OpenAiCompatible)
-                    return Results.BadRequest(new { error = $"「{newAgent.Name}」是模型提供方，不能直接作为执行智能体；请选择本地 CLI 智能体并在模型中选用此提供方。" });
-
-                nextAgentId = newAgent.Id;
-                targetAgentHandle = newAgent.Handle;
-                shouldResetSession = true;
-                // Reset lastSeenMessageId so the newly switched CLI automatically sees prior messages on its next turn
-                nextLastSeen = 0;
-                nextModelOverride ??= string.Empty;
-                nextEffortOverride ??= string.Empty;
-
-                if (nextDisplayName is null &&
-                    (string.IsNullOrWhiteSpace(m.DisplayName) ||
-                     string.Equals(m.DisplayName, m.AgentName, StringComparison.OrdinalIgnoreCase)))
-                {
-                    nextDisplayName = string.Empty;
-                }
-
-                if (nextMemberHandle is null)
-                {
-                    var usedDefault = string.IsNullOrWhiteSpace(m.MemberHandle) ||
-                        m.MemberHandle.Equals(m.AgentHandle, StringComparison.OrdinalIgnoreCase);
-                    nextMemberHandle = usedDefault ? newAgent.Handle : m.MemberHandle;
-                }
-            }
 
             if (nextMemberHandle is not null)
             {
@@ -996,12 +992,10 @@ public static class ServerHost
                 memberId,
                 rolePrompt: req.RolePrompt?.Trim(),
                 isModerator: req.IsModerator,
-                lastSeenMessageId: nextLastSeen,
                 clearSession: shouldResetSession,
                 modelOverride: nextModelOverride,
                 displayName: nextDisplayName,
                 memberHandle: nextMemberHandle,
-                agentId: nextAgentId,
                 reasoningEffortOverride: nextEffortOverride,
                 roleKey: req.RoleKey is null ? null : (TeamRoleCatalog.FindByKey(req.RoleKey)?.Key ?? req.RoleKey.Trim())
             );
@@ -1009,14 +1003,13 @@ public static class ServerHost
                 db.ClearOtherModerators(id, memberId);
             if (shouldResetSession)
             {
+                if (req.ResetSession == true) db.ClearAgentSessions(id, m.Id);
                 acp.CloseMemberSession(id, m.Id, m.AgentId);
-                if (!string.IsNullOrEmpty(nextAgentId))
-                    acp.CloseMemberSession(id, m.Id, nextAgentId);
             }
 
-            if ((nextAgentId is not null || modelChanged || effortChanged) && db.GetMessages(id, limit: 1).Count > 0)
+            if ((modelChanged || effortChanged) && db.GetMessages(id, limit: 1).Count > 0)
             {
-                var effectiveAgent = db.GetAgent(nextAgentId ?? m.AgentId);
+                var effectiveAgent = oldAgent;
                 var updatedMember = db.GetMember(memberId) ?? m;
                 var newModelLabel = MemberModelLabel(updatedMember.ModelOverride, effectiveAgent, db);
                 var effLabel = string.IsNullOrWhiteSpace(updatedMember.ReasoningEffortOverride)
@@ -1024,15 +1017,7 @@ public static class ServerHost
                     : $"（默认思考强度：{updatedMember.ReasoningEffortOverride}）";
 
                 string noticeText;
-                if (nextAgentId is not null)
-                {
-                    var oldCliName = oldAgent?.Name ?? m.AgentName;
-                    var newCliName = effectiveAgent?.Name ?? updatedMember.AgentName;
-                    noticeText = conv.Kind == ConversationKinds.Direct
-                        ? $"智能体已从 {oldCliName} ({oldModelLabel}) 切换为 {newCliName} ({newModelLabel}){effLabel}。"
-                        : $"@{updatedMember.EffectiveHandle} ({updatedMember.EffectiveName}) 已从 {oldCliName} ({oldModelLabel}) 切换为 {newCliName} ({newModelLabel}){effLabel}。";
-                }
-                else if (modelChanged)
+                if (modelChanged)
                 {
                     noticeText = conv.Kind == ConversationKinds.Direct
                         ? $"模型已从 {oldModelLabel} 更改为 {newModelLabel}{effLabel}。"
