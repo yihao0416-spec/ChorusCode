@@ -248,6 +248,38 @@ public class CliLifecycleTests
     }
 
     [Fact]
+    public void CliModelDiscoveryService_ClaudePickerUsesLabelsAndIgnoresCapabilityKeys()
+    {
+        const string json = """
+        {
+          "model": "codex666/gpt-6.3-astra",
+          "modelPicker": {
+            "options": [
+              { "label": "GPT-6.3 Astra · codex666中转", "model": "codex666/gpt-6.3-astra" },
+              { "label": "DeepSeek V4.1 Flash 1214 · Volcengine Ark", "model": "volcengine/deepseek-v4.1-flash-1214[1m]" }
+            ]
+          },
+          "env": {
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "codex666/gpt-6.3-astra",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "volcengine/deepseek-v4.1-flash-1214",
+            "CLAUDE_CODE_MODEL_CAPABILITIES": "codex666/gpt-6.3-astra=1;volcengine/deepseek-v4.1-flash-1214[1m]=1;mythos-magpie-0616931701=1"
+          }
+        }
+        """;
+
+        var (def, models) = CliModelDiscoveryService.ParseClaudeSettingsJson(json);
+
+        Assert.Equal("codex666/gpt-6.3-astra", def);
+        Assert.Equal(2, models.Count);
+        var gpt = Assert.Single(models, m => m.Id == "codex666/gpt-6.3-astra");
+        Assert.Equal("GPT-6.3 Astra · codex666中转", gpt.Label);
+        var deepseek = Assert.Single(models, m => m.Id == "volcengine/deepseek-v4.1-flash-1214[1m]");
+        Assert.Equal("DeepSeek V4.1 Flash 1214 · Volcengine Ark", deepseek.Label);
+        Assert.DoesNotContain(models, m => m.Id.StartsWith("mythos-magpie-", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(models, m => m.Id == "volcengine/deepseek-v4.1-flash-1214");
+    }
+
+    [Fact]
     public void CliModelDiscoveryService_ParsesAntigravityModelsOutput()
     {
         var raw = "Fetching available models...\n" +

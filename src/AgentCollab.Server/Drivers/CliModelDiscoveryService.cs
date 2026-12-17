@@ -75,9 +75,9 @@ public static partial class CliModelDiscoveryService
                     if (!string.IsNullOrWhiteSpace(def)) cliDefault = def;
                     items.AddRange(list);
                 }
-                AddIfMissing(items, "sonnet", "sonnet (Claude 别名)", "claude");
-                AddIfMissing(items, "opus", "opus (Claude 别名)", "claude");
-                AddIfMissing(items, "haiku", "haiku (Claude 别名)", "claude");
+                AddClaudeModelIfMissing(items, "sonnet", "sonnet (Claude 别名)", "claude");
+                AddClaudeModelIfMissing(items, "opus", "opus (Claude 别名)", "claude");
+                AddClaudeModelIfMissing(items, "haiku", "haiku (Claude 别名)", "claude");
             }
             else if (id == "codex" || agent.Driver == AgentDriverType.Codex)
             {
@@ -240,7 +240,7 @@ public static partial class CliModelDiscoveryService
             {
                 def = mProp.GetString()?.Trim() ?? string.Empty;
                 if (!string.IsNullOrEmpty(def))
-                    AddIfMissing(list, def, def, "claude-settings");
+                    AddClaudeModelIfMissing(list, def, def, "claude-settings");
             }
 
             if (root.TryGetProperty("modelPicker", out var mp) && mp.ValueKind == JsonValueKind.Object)
@@ -250,9 +250,15 @@ public static partial class CliModelDiscoveryService
                     if (prop.Value.ValueKind != JsonValueKind.Array) continue;
                     foreach (var item in prop.Value.EnumerateArray())
                     {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
                         var mid = item.TryGetProperty("model", out var im) ? im.GetString()?.Trim() : null;
                         if (!string.IsNullOrWhiteSpace(mid))
-                            AddIfMissing(list, mid, mid, "modelPicker");
+                        {
+                            var label = item.TryGetProperty("label", out var il) && il.ValueKind == JsonValueKind.String
+                                ? il.GetString()
+                                : null;
+                            AddClaudeModelIfMissing(list, mid, label, "modelPicker");
+                        }
                     }
                 }
             }
@@ -267,21 +273,13 @@ public static partial class CliModelDiscoveryService
                         if (!string.IsNullOrWhiteSpace(mid))
                         {
                             if (key == "ANTHROPIC_MODEL" && string.IsNullOrEmpty(def)) def = mid;
-                            AddIfMissing(list, mid, mid, "claude-env");
+                            AddClaudeModelIfMissing(list, mid, mid, "claude-env");
                         }
                     }
                 }
 
-                if (env.TryGetProperty("CLAUDE_CODE_MODEL_CAPABILITIES", out var caps) && caps.ValueKind == JsonValueKind.String)
-                {
-                    foreach (var entry in (caps.GetString() ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    {
-                        var eq = entry.IndexOf('=');
-                        var mid = (eq > 0 ? entry[..eq] : entry).Trim();
-                        if (!string.IsNullOrWhiteSpace(mid))
-                            AddIfMissing(list, mid, mid, "claude-capabilities");
-                    }
-                }
+                // CLAUDE_CODE_MODEL_CAPABILITIES is metadata about configured models (for example context limits),
+                // not a picker list. Some gateways also put internal routing keys there; never expose those as models.
             }
         }
         catch
@@ -763,5 +761,40 @@ public static partial class CliModelDiscoveryService
             return;
         }
         list.Add(new AgentModelOption(id, label, source, SupportedEfforts: supportedEfforts));
+    }
+
+    // Claude Code accepts a "[1m]" suffix to opt into the larger context window. It is a context selector,
+    // not a different model, so drop it only when comparing identities and keep the original id for selection.
+    private static string ClaudeModelIdentity(string id)
+    {
+        var trimmed = id.Trim();
+        const string contextSuffix = "[1m]";
+        return trimmed.EndsWith(contextSuffix, StringComparison.OrdinalIgnoreCase)
+            ? trimmed[..^contextSuffix.Length].TrimEnd()
+            : trimmed;
+    }
+
+    private static void AddClaudeModelIfMissing(List<AgentModelOption> list, string id, string? label, string source)
+    {
+        var modelId = id.Trim();
+        if (modelId.Length == 0) return;
+        var identity = ClaudeModelIdentity(modelId);
+        var idx = list.FindIndex(m => string.Equals(ClaudeModelIdentity(m.Id), identity, StringComparison.OrdinalIgnoreCase));
+        if (idx >= 0)
+        {
+            // Keep the first discovered id (root model precedes the picker) but upgrade its id-as-label
+            // placeholder once a human-readable picker label arrives.
+            var existing = list[idx];
+            var display = label?.Trim();
+            if (string.Equals(existing.Label, existing.Id, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(display))
+            {
+                list[idx] = existing with { Label = display };
+            }
+            return;
+        }
+
+        var displayLabel = string.IsNullOrWhiteSpace(label) ? modelId : label.Trim();
+        list.Add(new AgentModelOption(modelId, displayLabel, source));
     }
 }
