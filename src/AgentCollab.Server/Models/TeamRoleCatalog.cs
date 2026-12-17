@@ -87,7 +87,7 @@ public static partial class TeamRoleCatalog
             DefaultHandle: "reviewer",
             Stage: 3,
             StageLabel: "审查与验收",
-            DefaultPrompt: "专注审查实际已落盘的代码改动、边界条件、并发安全、架构合理性与构建测试；发现问题给出具体文件与修改建议并打回对应开发修改，验证通过后向主持汇报。"
+            DefaultPrompt: "专注审查实际已落盘的代码改动、边界条件、并发安全、架构合理性与构建测试；发现问题给出具体文件与修改建议并打回对应开发修改，验证通过后向主持汇报，由主持统一总结并交付。"
         ),
         new(
             Key: "qa",
@@ -95,7 +95,7 @@ public static partial class TeamRoleCatalog
             DefaultHandle: "qa",
             Stage: 3,
             StageLabel: "审查与验收",
-            DefaultPrompt: "编写或补全单元测试、集成测试与端到端回归测试，执行验证并排查边界问题；定位缺陷后明确反馈给对应开发修复，全部通过后向主持汇报。"
+            DefaultPrompt: "编写或补全单元测试、集成测试与端到端回归测试，执行验证并排查边界问题；定位缺陷后明确反馈给对应开发修复，全部通过后向主持汇报，由主持统一总结并交付。"
         )
     ];
 

@@ -107,4 +107,69 @@ public class AppSettingsTests
         Assert.True(AutoHopLimits.Allows(12, 12));
         Assert.False(AutoHopLimits.Allows(12, 13));
     }
+
+    [Fact]
+    public void WorkspaceCategories_NormalizeDefaultsPreserveOrderAndDeduplicatePaths()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"chorus-cats-{Guid.NewGuid():N}");
+        try
+        {
+            var db = new AppDatabase(tempDir);
+            db.SaveAppSettings(new AppSettings
+            {
+                WorkspaceCategories =
+                [
+                    new WorkspaceCategory
+                    {
+                        Id = "cat_chengge",
+                        Name = "承葛",
+                        Collapsed = false,
+                        WorkspacePaths = [@"E:\repo\Chengge", @"E:\repo\Shared"]
+                    },
+                    new WorkspaceCategory
+                    {
+                        Id = WorkspaceCategory.DefaultId,
+                        Name = "被篡改的名字",
+                        IsDefault = false,
+                        Collapsed = true,
+                        WorkspacePaths = [@"E:\repo\Shared", @"E:\repo\ProjectB"]
+                    },
+                    new WorkspaceCategory
+                    {
+                        Id = "cat_blank",
+                        Name = "   ",
+                        WorkspacePaths = [@"E:\repo\ShouldDrop"]
+                    }
+                ]
+            });
+
+            var loaded = db.GetAppSettings();
+            Assert.Equal(2, loaded.WorkspaceCategories.Count);
+            Assert.Equal("cat_chengge", loaded.WorkspaceCategories[0].Id);
+            Assert.Equal("承葛", loaded.WorkspaceCategories[0].Name);
+            Assert.False(loaded.WorkspaceCategories[0].IsDefault);
+
+            // Built-in default category stays in its dragged position (second), retains canonical name "项目", and deduplicates Shared
+            Assert.Equal(WorkspaceCategory.DefaultId, loaded.WorkspaceCategories[1].Id);
+            Assert.Equal(WorkspaceCategory.DefaultName, loaded.WorkspaceCategories[1].Name);
+            Assert.True(loaded.WorkspaceCategories[1].IsDefault);
+            Assert.True(loaded.WorkspaceCategories[1].Collapsed);
+            Assert.Equal([@"E:\repo\ProjectB"], loaded.WorkspaceCategories[1].WorkspacePaths);
+
+            // Recording existing categorized workspace does NOT move it out of custom category; new workspace goes into default "项目"
+            var afterExisting = loaded.WithRecordedWorkspace(@"E:\repo\Chengge");
+            Assert.Equal([@"E:\repo\Chengge", @"E:\repo\Shared"], afterExisting.WorkspaceCategories[0].WorkspacePaths);
+            Assert.Equal([@"E:\repo\ProjectB"], afterExisting.WorkspaceCategories[1].WorkspacePaths);
+
+            var afterNew = afterExisting.WithRecordedWorkspace(@"E:\repo\NewOne");
+            Assert.Equal([@"E:\repo\ProjectB", @"E:\repo\NewOne"], afterNew.WorkspaceCategories[1].WorkspacePaths);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+    }
 }

@@ -475,6 +475,75 @@ def verify_relay_control_bar_and_stage_approval_toggle(page: Page) -> None:
     assert page.evaluate("state.detail.conversation.requireStageApproval") is True
 
 
+def verify_workspace_categories_and_drag_drop(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate(
+        """() => {
+          state.settings.defaultWorkspace = 'C:/repo/Alpha';
+          state.heroWorkspace = 'C:/repo/Alpha';
+          state.settings.recentWorkspaces = ['C:/repo/Alpha', 'C:/repo/Beta'];
+          state.settings.workspaceCategories = [
+            { id: 'default_projects', name: '项目', isDefault: true, collapsed: false, workspacePaths: ['C:/repo/Alpha', 'C:/repo/Beta'] }
+          ];
+          state.conversations = [];
+          const prevApi = api;
+          api = async (url, options = {}) => {
+            if (url === '/api/settings' && options.method === 'PUT') {
+              const body = JSON.parse(options.body);
+              window.fixtureCalls.push({ url, method: 'PUT', body });
+              return body;
+            }
+            return prevApi(url, options);
+          };
+          renderConversationLists();
+        }"""
+    )
+
+    tree = page.locator("#workspacesTree")
+    default_cat = tree.locator('.ws-cat-group[data-ws-cat-id="default_projects"]')
+    expect(default_cat).to_be_visible()
+    expect(default_cat.locator(".ws-cat-name")).to_have_text("项目")
+    # Default '项目' cannot be deleted; no '最近' category exists
+    assert default_cat.locator("[data-ws-cat-del]").count() == 0
+    assert tree.locator('.ws-cat-name:text-is("最近")').count() == 0
+
+    # Create a custom category via '+ 分类'
+    page.locator("#btnAddWsCategory").click()
+    page.locator("#wsCatCreateInput").fill("承葛")
+    page.locator("#btnConfirmWsCatCreate").click()
+    custom_cat = tree.locator(".ws-cat-group").filter(has_text="承葛")
+    expect(custom_cat).to_be_visible()
+    custom_id = custom_cat.get_attribute("data-ws-cat-id")
+    assert custom_id and custom_id != "default_projects"
+
+    # Drag 'Beta' workspace into custom category '承葛'
+    beta_ws = tree.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]')
+    beta_ws.drag_to(custom_cat.locator(".ws-cat-head"))
+    assert custom_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 1
+    assert default_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 0
+
+    # Collapse & expand custom category
+    custom_cat.locator(".ws-cat-head").click()
+    expect(custom_cat).to_have_class(re.compile(r"\bcollapsed\b"))
+    custom_cat.locator(".ws-cat-head").click()
+    assert "collapsed" not in (custom_cat.get_attribute("class") or "")
+
+    # Reorder categories: drag default '项目' above custom '承葛' (target top edge)
+    cats_before = page.evaluate("state.settings.workspaceCategories.map(c => c.id)")
+    assert cats_before == [custom_id, "default_projects"]
+    default_cat.locator(".ws-cat-head").drag_to(
+        custom_cat.locator(".ws-cat-head"),
+        target_position={"x": 20, "y": 2},
+    )
+    cats_after = page.evaluate("state.settings.workspaceCategories.map(c => c.id)")
+    assert cats_after == ["default_projects", custom_id], cats_after
+
+    # Delete custom category -> 'Beta' safely moves back into '项目'
+    custom_cat.locator("[data-ws-cat-del]").click()
+    expect(tree.locator(f'.ws-cat-group[data-ws-cat-id="{custom_id}"]')).to_have_count(0)
+    assert default_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 1
+
+
 def main() -> None:
     tests = [
         verify_teams_modal_layout_and_scroll,
@@ -482,6 +551,7 @@ def main() -> None:
         verify_duplicate_team_ux,
         verify_builtin_role_catalog_dropdown_and_prompts,
         verify_relay_control_bar_and_stage_approval_toggle,
+        verify_workspace_categories_and_drag_drop,
     ]
     failures = []
     with sync_playwright() as playwright:

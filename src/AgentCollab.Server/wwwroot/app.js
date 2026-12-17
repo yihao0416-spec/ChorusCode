@@ -117,6 +117,9 @@ const DEFAULT_TEAM_ROLE_CATALOG = [
   }
 ];
 
+const DEFAULT_WS_CATEGORY_ID = 'default_projects';
+const DEFAULT_WS_CATEGORY_NAME = '项目';
+
 const state = {
   agents: [],
   presets: [],
@@ -160,6 +163,7 @@ const state = {
     notifyOnTurnComplete: true,
     autoInjectProjectRules: true,
     quickChatAgentIds: [],
+    workspaceCategories: [{ id: DEFAULT_WS_CATEGORY_ID, name: DEFAULT_WS_CATEGORY_NAME, isDefault: true, collapsed: false, workspacePaths: [] }],
     reasoningEffort: 'auto',
     modelDefaultEfforts: {}
   },
@@ -177,7 +181,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.42' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.43' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -1687,22 +1691,229 @@ function saveCollapsedWorkspaces() {
   try { localStorage.setItem(COLLAPSED_WS_KEY, JSON.stringify([...collapsedWorkspaces])); } catch {}
 }
 
-function getKnownWorkspaces() {
-  const list = [];
-  const seen = new Set();
-  const push = (p) => {
+let creatingWsCategory = false;
+let wsDragState = null;
+let wsCatSaveQueue = Promise.resolve();
+let wsCatPendingSaves = 0;
+
+function getNormalizedWorkspaceCategories() {
+  const raw = Array.isArray(state.settings?.workspaceCategories) ? state.settings.workspaceCategories : [];
+  const cats = [];
+  const seenIds = new Set();
+  const seenPaths = new Set();
+  let defaultCat = null;
+
+  for (const item of raw) {
+    if (!item) continue;
+    const isDefault = !!item.isDefault || String(item.id || '').trim().toLowerCase() === DEFAULT_WS_CATEGORY_ID;
+    const id = isDefault ? DEFAULT_WS_CATEGORY_ID : String(item.id || '').trim();
+    const name = isDefault ? DEFAULT_WS_CATEGORY_NAME : String(item.name || '').trim();
+    if (!id || (!isDefault && !name)) continue;
+    if (seenIds.has(id.toLowerCase())) continue;
+    seenIds.add(id.toLowerCase());
+
+    const paths = [];
+    for (const p of (Array.isArray(item.workspacePaths) ? item.workspacePaths : [])) {
+      const clean = String(p || '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seenPaths.has(key)) continue;
+      seenPaths.add(key);
+      paths.push(clean);
+    }
+
+    const cat = { id, name, isDefault, collapsed: !!item.collapsed, workspacePaths: paths };
+    if (isDefault) defaultCat = cat;
+    cats.push(cat);
+  }
+
+  if (!defaultCat) {
+    defaultCat = { id: DEFAULT_WS_CATEGORY_ID, name: DEFAULT_WS_CATEGORY_NAME, isDefault: true, collapsed: false, workspacePaths: [] };
+    cats.push(defaultCat);
+  }
+
+  const pushUncategorized = (p) => {
     const clean = String(p || '').trim();
     if (!clean) return;
     const key = clean.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    list.push(clean);
+    if (seenPaths.has(key)) return;
+    seenPaths.add(key);
+    defaultCat.workspacePaths.push(clean);
   };
-  push(state.heroWorkspace);
-  push(state.settings.defaultWorkspace);
-  (state.settings.recentWorkspaces || []).forEach(push);
-  (state.conversations || []).forEach((x) => push(x.conversation?.workspacePath));
+
+  pushUncategorized(state.heroWorkspace);
+  pushUncategorized(state.settings?.defaultWorkspace);
+  (state.settings?.recentWorkspaces || []).forEach(pushUncategorized);
+  (state.conversations || []).forEach((x) => pushUncategorized(x.conversation?.workspacePath));
+
+  return cats;
+}
+
+function getKnownWorkspaces() {
+  const list = [];
+  const seen = new Set();
+  for (const cat of getNormalizedWorkspaceCategories()) {
+    for (const ws of cat.workspacePaths) {
+      const key = ws.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(ws);
+      }
+    }
+  }
   return list;
+}
+
+function persistWorkspaceCategories(nextCats) {
+  state.settings.workspaceCategories = nextCats.map((c) => ({
+    id: c.id,
+    name: c.name,
+    isDefault: !!c.isDefault,
+    collapsed: !!c.collapsed,
+    workspacePaths: [...c.workspacePaths]
+  }));
+  wsCatPendingSaves++;
+  wsCatSaveQueue = wsCatSaveQueue.catch(() => {}).then(async () => {
+    try {
+      const updated = await api('/api/settings', { method: 'PUT', body: JSON.stringify(state.settings) });
+      if (wsCatPendingSaves === 1 && updated && typeof updated === 'object') {
+        state.settings = updated;
+      }
+    } catch {
+      // keep local optimistic categories
+    } finally {
+      wsCatPendingSaves = Math.max(0, wsCatPendingSaves - 1);
+    }
+  });
+  return wsCatSaveQueue;
+}
+
+async function createWorkspaceCategory(rawName) {
+  const name = String(rawName || '').trim();
+  if (!name) {
+    showToast('分类名称不能为空', 'error');
+    return false;
+  }
+  const cats = getNormalizedWorkspaceCategories();
+  if (cats.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+    showToast(`分类「${name}」已存在`, 'error');
+    return false;
+  }
+  const id = `cat_${(crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : String(Date.now())).slice(0, 8)}`;
+  const newCat = { id, name, isDefault: false, collapsed: false, workspacePaths: [] };
+  const defIdx = cats.findIndex((c) => c.isDefault);
+  if (defIdx >= 0) cats.splice(defIdx, 0, newCat);
+  else cats.unshift(newCat);
+  creatingWsCategory = false;
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
+  showToast(`已创建分类「${name}」`);
+  return true;
+}
+
+async function renameWorkspaceCategory(catId, rawName) {
+  const name = String(rawName || '').trim();
+  if (!name) {
+    showToast('分类名称不能为空', 'error');
+    return false;
+  }
+  const cats = getNormalizedWorkspaceCategories();
+  const target = cats.find((c) => c.id === catId);
+  if (!target || target.isDefault) return false;
+  if (cats.some((c) => c.id !== catId && c.name.toLowerCase() === name.toLowerCase())) {
+    showToast(`分类「${name}」已存在`, 'error');
+    return false;
+  }
+  target.name = name;
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
+  showToast(`分类已重命名为「${name}」`);
+  return true;
+}
+
+async function deleteWorkspaceCategory(catId) {
+  const cats = getNormalizedWorkspaceCategories();
+  const idx = cats.findIndex((c) => c.id === catId);
+  if (idx < 0) return;
+  const target = cats[idx];
+  if (target.isDefault) {
+    showToast('系统内置「项目」分类不可删除', 'error');
+    return;
+  }
+  const defCat = cats.find((c) => c.isDefault) || cats[0];
+  const existingKeys = new Set(defCat.workspacePaths.map((p) => p.toLowerCase()));
+  for (const ws of target.workspacePaths) {
+    if (!existingKeys.has(ws.toLowerCase())) {
+      existingKeys.add(ws.toLowerCase());
+      defCat.workspacePaths.push(ws);
+    }
+  }
+  cats.splice(idx, 1);
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
+  showToast(`已删除分类「${target.name}」，工作区已移回「${DEFAULT_WS_CATEGORY_NAME}」`);
+}
+
+async function moveWorkspaceToCategory(wsPath, targetCatId, anchorWsPath = null, placeAfter = false) {
+  const clean = String(wsPath || '').trim();
+  if (!clean) return;
+  const cats = getNormalizedWorkspaceCategories();
+  const targetCat = cats.find((c) => c.id === targetCatId);
+  if (!targetCat) return;
+
+  const cleanKey = clean.toLowerCase();
+  let canonical = clean;
+  for (const c of cats) {
+    const idx = c.workspacePaths.findIndex((p) => p.toLowerCase() === cleanKey);
+    if (idx >= 0) {
+      canonical = c.workspacePaths[idx];
+      c.workspacePaths.splice(idx, 1);
+    }
+  }
+
+  targetCat.collapsed = false;
+  if (anchorWsPath) {
+    const anchorIdx = targetCat.workspacePaths.findIndex((p) => p.toLowerCase() === anchorWsPath.toLowerCase());
+    if (anchorIdx >= 0) {
+      targetCat.workspacePaths.splice(placeAfter ? anchorIdx + 1 : anchorIdx, 0, canonical);
+    } else {
+      targetCat.workspacePaths.push(canonical);
+    }
+  } else {
+    targetCat.workspacePaths.push(canonical);
+  }
+
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
+}
+
+async function reorderWorkspaceCategory(dragCatId, targetCatId, placeAfter = false) {
+  if (!dragCatId || !targetCatId || dragCatId === targetCatId) return;
+  const cats = getNormalizedWorkspaceCategories();
+  const fromIdx = cats.findIndex((c) => c.id === dragCatId);
+  if (fromIdx < 0) return;
+  const [moved] = cats.splice(fromIdx, 1);
+  const targetIdx = cats.findIndex((c) => c.id === targetCatId);
+  if (targetIdx < 0) cats.push(moved);
+  else cats.splice(placeAfter ? targetIdx + 1 : targetIdx, 0, moved);
+
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
+}
+
+async function toggleWorkspaceCategoryCollapsed(catId) {
+  const cats = getNormalizedWorkspaceCategories();
+  const target = cats.find((c) => c.id === catId);
+  if (!target) return;
+  target.collapsed = !target.collapsed;
+  const savePromise = persistWorkspaceCategories(cats);
+  renderConversationLists();
+  await savePromise;
 }
 
 function isCurrentRoomWorkspaceLocked() {
@@ -1728,6 +1939,14 @@ async function addWorkspaceToSidebar(path) {
   if (!clean) return;
   collapsedWorkspaces.delete(clean.toLowerCase());
   saveCollapsedWorkspaces();
+  const cats = getNormalizedWorkspaceCategories();
+  const existsInCat = cats.some((c) => c.workspacePaths.some((p) => p.toLowerCase() === clean.toLowerCase()));
+  if (!existsInCat) {
+    const defCat = cats.find((c) => c.isDefault) || cats[0];
+    defCat.collapsed = false;
+    defCat.workspacePaths.push(clean);
+    state.settings.workspaceCategories = cats;
+  }
   if (!state.settings.defaultWorkspace) state.settings.defaultWorkspace = clean;
   if (!state.heroWorkspace) state.heroWorkspace = clean;
   await recordWorkspaceLocallyAndSave(clean);
@@ -1746,6 +1965,10 @@ async function removeWorkspaceFromSidebar(path) {
   }
   const prev = Array.isArray(state.settings.recentWorkspaces) ? state.settings.recentWorkspaces : [];
   state.settings.recentWorkspaces = prev.filter((x) => String(x || '').trim().toLowerCase() !== key);
+  state.settings.workspaceCategories = getNormalizedWorkspaceCategories().map((c) => ({
+    ...c,
+    workspacePaths: c.workspacePaths.filter((p) => p.toLowerCase() !== key)
+  }));
   const remaining = getKnownWorkspaces().filter((x) => x.toLowerCase() !== key);
   const fallback = remaining[0] || '';
   if ((state.settings.defaultWorkspace || '').trim().toLowerCase() === key) state.settings.defaultWorkspace = fallback;
@@ -2835,6 +3058,8 @@ function renderConversationLists() {
   if (!treeEl) return;
 
   const q = state.searchQuery.trim().toLowerCase();
+  const inboxVal = $('inboxFilter')?.value || 'all';
+  const categories = getNormalizedWorkspaceCategories();
   const knownWorkspaces = getKnownWorkspaces();
   const activeWsKey = (state.draftRoom?.workspacePath || state.detail?.conversation?.workspacePath || state.heroWorkspace || state.settings.defaultWorkspace || '').trim().toLowerCase();
 
@@ -2882,13 +3107,13 @@ function renderConversationLists() {
       );
   };
 
-  const visibleGroups = knownWorkspaces.map((ws) => {
+  const buildWorkspaceFolderHtml = (ws, catId) => {
     const key = ws.toLowerCase();
     const wsName = basename(ws) || ws;
     const wsMatched = !q || wsName.toLowerCase().includes(q) || key.includes(q);
     const allChildren = (state.conversations || []).filter((x) => (x.conversation?.workspacePath || '').trim().toLowerCase() === key);
     const shownChildren = inbox.filter(wsMatched ? allChildren : allChildren.filter(convMatches));
-    if (!shownChildren.length && $('inboxFilter').value !== 'all') return null;
+    if (!shownChildren.length && inboxVal !== 'all') return null;
     if (q && !wsMatched && shownChildren.length === 0) return null;
 
     const isCollapsed = !q && collapsedWorkspaces.has(key);
@@ -2896,8 +3121,8 @@ function renderConversationLists() {
     const hasRunning = allChildren.some((x) => (x.conversation.id === state.activeId ? !!state.isRunning : !!x.running));
     const canRemove = allChildren.length === 0;
 
-    return `<div class="ws-folder-group ${isCollapsed ? 'collapsed' : ''} ${isCurrentWs ? 'is-current-ws' : ''}" data-ws-group="${escapeHtml(ws)}">` +
-      `<div class="ws-folder-head" data-toggle-ws="${escapeHtml(ws)}" title="${escapeHtml(ws)}">` +
+    return `<div class="ws-folder-group ${isCollapsed ? 'collapsed' : ''} ${isCurrentWs ? 'is-current-ws' : ''}" draggable="true" data-ws-group="${escapeHtml(ws)}" data-ws-cat-id="${escapeHtml(catId)}">` +
+      `<div class="ws-folder-head" data-toggle-ws="${escapeHtml(ws)}" title="${escapeHtml(ws)}（按住可拖动排序或跨分类移动）">` +
         `<div class="ws-folder-title-wrap">` +
           `<span class="ws-chevron">▾</span>` +
           `<svg class="ws-folder-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>` +
@@ -2917,17 +3142,63 @@ function renderConversationLists() {
           : shownChildren.map(renderItem).join('')) +
       `</div>` +
     `</div>`;
+  };
+
+  const isFiltered = !!q || inboxVal !== 'all';
+  const createRowHtml = creatingWsCategory
+    ? `<div id="wsCatCreateRow" class="ws-cat-create-row">` +
+        `<input id="wsCatCreateInput" class="input-compact" type="text" maxlength="30" placeholder="分类名称（如：承葛 / 大项目）" />` +
+        `<button id="btnConfirmWsCatCreate" class="btn btn-primary btn-xs" type="button">确定</button>` +
+        `<button id="btnCancelWsCatCreate" class="btn btn-ghost btn-xs" type="button">取消</button>` +
+      `</div>`
+    : '';
+
+  const visibleCats = categories.map((cat) => {
+    const folderHtmlList = cat.workspacePaths.map((ws) => buildWorkspaceFolderHtml(ws, cat.id)).filter(Boolean);
+    if (isFiltered && folderHtmlList.length === 0) return null;
+    const isCatCollapsed = !q && !!cat.collapsed;
+    const actionsHtml = cat.isDefault
+      ? ''
+      : `<div class="ws-cat-actions">` +
+          `<button class="ws-act-btn" data-ws-cat-rename="${escapeHtml(cat.id)}" title="重命名分类" type="button">✎</button>` +
+          `<button class="ws-act-btn del" data-ws-cat-del="${escapeHtml(cat.id)}" title="删除分类（工作区移回「项目」）" type="button">✕</button>` +
+        `</div>`;
+    return `<div class="ws-cat-group ${isCatCollapsed ? 'collapsed' : ''} ${cat.isDefault ? 'is-default-cat' : ''}" data-ws-cat-id="${escapeHtml(cat.id)}">` +
+      `<div class="ws-cat-head" draggable="true" data-ws-cat-toggle="${escapeHtml(cat.id)}" data-ws-cat-drag="${escapeHtml(cat.id)}" title="${escapeHtml(cat.isDefault ? '内置分类（不可删除，可拖动调整位置）' : '点击折叠，拖动调整分类顺序')}">` +
+        `<div class="ws-cat-title-wrap">` +
+          `<span class="ws-cat-name">${escapeHtml(cat.name)}</span>` +
+          `<span class="ws-cat-chevron">▾</span>` +
+          `<span class="ws-count-pill">${cat.workspacePaths.length}</span>` +
+        `</div>` +
+        actionsHtml +
+      `</div>` +
+      `<div class="ws-cat-body" data-ws-cat-drop="${escapeHtml(cat.id)}">` +
+        (folderHtmlList.length > 0
+          ? folderHtmlList.join('')
+          : `<div class="ws-cat-empty">将工作区拖到此处归类</div>`) +
+      `</div>` +
+    `</div>`;
   }).filter(Boolean);
 
   if ($('sidebarWsCount')) $('sidebarWsCount').textContent = String(knownWorkspaces.length);
   const toggleAllBtn = $('btnToggleAllWorkspaces');
-  if (toggleAllBtn && knownWorkspaces.length > 0) {
-    const allCol = knownWorkspaces.every((w) => collapsedWorkspaces.has(w.toLowerCase()));
-    toggleAllBtn.textContent = allCol ? '展开全部' : '折叠全部';
+  if (toggleAllBtn) {
+    const allCollapsed = (knownWorkspaces.length > 0 || categories.length > 0) &&
+      categories.every((c) => !!c.collapsed) &&
+      knownWorkspaces.every((w) => collapsedWorkspaces.has(w.toLowerCase()));
+    toggleAllBtn.textContent = allCollapsed ? '展开全部' : '折叠全部';
   }
-  $('convEmptyNotice').hidden = visibleGroups.length > 0;
+  const hasCustomCat = categories.some((c) => !c.isDefault);
+  const showEmptyNotice = !creatingWsCategory && (isFiltered ? visibleCats.length === 0 : (knownWorkspaces.length === 0 && !hasCustomCat));
+  $('convEmptyNotice').hidden = !showEmptyNotice;
   $('convEmptyNotice').textContent = q ? '没有匹配的工作区或会话' : '点击上方「+ 添加工作区」添加项目目录';
-  treeEl.innerHTML = visibleGroups.join('');
+  treeEl.innerHTML = createRowHtml + visibleCats.join('');
+  if (creatingWsCategory) {
+    const inp = $('wsCatCreateInput');
+    if (inp && document.activeElement !== inp) {
+      inp.focus();
+    }
+  }
 }
 
 // ---- Navigation & Selection ----
@@ -9020,17 +9291,29 @@ function bindEvents() {
       renderConversationLists();
     };
   }
+  if ($('btnAddWsCategory')) {
+    $('btnAddWsCategory').onclick = () => {
+      creatingWsCategory = !creatingWsCategory;
+      renderConversationLists();
+    };
+  }
   if ($('btnToggleAllWorkspaces')) {
-    $('btnToggleAllWorkspaces').onclick = () => {
+    $('btnToggleAllWorkspaces').onclick = async () => {
+      const cats = getNormalizedWorkspaceCategories();
       const known = getKnownWorkspaces();
-      const allCol = known.length > 0 && known.every((w) => collapsedWorkspaces.has(w.toLowerCase()));
+      const allCol = cats.every((c) => !!c.collapsed) &&
+        known.every((w) => collapsedWorkspaces.has(w.toLowerCase()));
       if (allCol) {
         collapsedWorkspaces.clear();
+        cats.forEach((c) => { c.collapsed = false; });
       } else {
         known.forEach((w) => collapsedWorkspaces.add(w.toLowerCase()));
+        cats.forEach((c) => { c.collapsed = true; });
       }
       saveCollapsedWorkspaces();
+      const savePromise = persistWorkspaceCategories(cats);
       renderConversationLists();
+      await savePromise;
     };
   }
   if ($('btnSidebarNewDirect')) {
@@ -9875,8 +10158,197 @@ function bindEvents() {
       else collapsedWorkspaces.add(key);
       saveCollapsedWorkspaces();
       renderConversationLists();
+      return;
+    }
+    if (e.target.closest('#btnConfirmWsCatCreate')) {
+      e.stopPropagation();
+      await createWorkspaceCategory($('wsCatCreateInput')?.value);
+      return;
+    }
+    if (e.target.closest('#btnCancelWsCatCreate')) {
+      e.stopPropagation();
+      creatingWsCategory = false;
+      renderConversationLists();
+      return;
+    }
+    const renameCatBtn = e.target.closest('[data-ws-cat-rename]');
+    if (renameCatBtn) {
+      e.stopPropagation();
+      const catId = renameCatBtn.dataset.wsCatRename;
+      const cats = getNormalizedWorkspaceCategories();
+      const cat = cats.find((c) => c.id === catId);
+      const head = renameCatBtn.closest('.ws-cat-head');
+      const nameEl = head?.querySelector('.ws-cat-name');
+      if (!cat || cat.isDefault || !nameEl) return;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'ws-cat-rename-input';
+      inp.value = cat.name;
+      inp.maxLength = 30;
+      nameEl.replaceWith(inp);
+      inp.focus();
+      inp.select();
+      let done = false;
+      const finish = async (save) => {
+        if (done) return;
+        done = true;
+        if (save && inp.value.trim() && inp.value.trim() !== cat.name) {
+          await renameWorkspaceCategory(catId, inp.value.trim());
+        } else {
+          renderConversationLists();
+        }
+      };
+      inp.onclick = (ev) => ev.stopPropagation();
+      inp.onkeydown = (ev) => {
+        if (isImeKey(ev)) return;
+        if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+        else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+      };
+      inp.onblur = () => finish(true);
+      return;
+    }
+    const delCatBtn = e.target.closest('[data-ws-cat-del]');
+    if (delCatBtn) {
+      e.stopPropagation();
+      await deleteWorkspaceCategory(delCatBtn.dataset.wsCatDel);
+      return;
+    }
+    const toggleCatBtn = e.target.closest('[data-ws-cat-toggle]');
+    if (toggleCatBtn && !e.target.closest('.ws-cat-rename-input')) {
+      await toggleWorkspaceCategoryCollapsed(toggleCatBtn.dataset.wsCatToggle);
     }
   };
+  $('convScroll').addEventListener('keydown', async (e) => {
+    const createInp = e.target.closest('#wsCatCreateInput');
+    if (!createInp || isImeKey(e)) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      await createWorkspaceCategory(createInp.value);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      creatingWsCategory = false;
+      renderConversationLists();
+    }
+  });
+  const treeElForDnd = $('workspacesTree');
+  if (treeElForDnd) {
+    const clearDragIndicators = () => {
+      treeElForDnd.querySelectorAll('.is-dragging, .drag-over-before, .drag-over-after, .drag-over-into')
+        .forEach((el) => el.classList.remove('is-dragging', 'drag-over-before', 'drag-over-after', 'drag-over-into'));
+    };
+    const parseDragPayload = (e) => {
+      if (wsDragState) return wsDragState;
+      try {
+        const raw = e.dataTransfer?.getData('text/plain');
+        if (raw && raw.startsWith('{')) return JSON.parse(raw);
+      } catch {}
+      return null;
+    };
+    treeElForDnd.addEventListener('dragstart', (e) => {
+      if (e.target.closest('button, input, .conv-item')) {
+        e.preventDefault();
+        return;
+      }
+      const wsGroup = e.target.closest('.ws-folder-group');
+      if (wsGroup) {
+        wsDragState = { kind: 'workspace', wsPath: wsGroup.dataset.wsGroup, catId: wsGroup.dataset.wsCatId };
+        wsGroup.classList.add('is-dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', JSON.stringify(wsDragState));
+        }
+        return;
+      }
+      const catHead = e.target.closest('.ws-cat-head[data-ws-cat-drag]');
+      if (catHead) {
+        wsDragState = { kind: 'category', catId: catHead.dataset.wsCatDrag };
+        catHead.closest('.ws-cat-group')?.classList.add('is-dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', JSON.stringify(wsDragState));
+        }
+      }
+    });
+    treeElForDnd.addEventListener('dragover', (e) => {
+      const drag = parseDragPayload(e);
+      if (!drag) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      treeElForDnd.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-into')
+        .forEach((el) => el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-into'));
+
+      if (drag.kind === 'category') {
+        const targetCat = e.target.closest('.ws-cat-group');
+        if (targetCat && targetCat.dataset.wsCatId !== drag.catId) {
+          const rect = targetCat.getBoundingClientRect();
+          const after = e.clientY >= rect.top + rect.height / 2;
+          targetCat.classList.add(after ? 'drag-over-after' : 'drag-over-before');
+        }
+        return;
+      }
+
+      if (drag.kind === 'workspace') {
+        const targetWs = e.target.closest('.ws-folder-group');
+        if (targetWs && targetWs.dataset.wsGroup?.toLowerCase() !== drag.wsPath?.toLowerCase()) {
+          const rect = targetWs.getBoundingClientRect();
+          const after = e.clientY >= rect.top + rect.height / 2;
+          targetWs.classList.add(after ? 'drag-over-after' : 'drag-over-before');
+          return;
+        }
+        const targetCatGroup = e.target.closest('.ws-cat-group');
+        if (targetCatGroup) {
+          targetCatGroup.classList.add('drag-over-into');
+        }
+      }
+    });
+    treeElForDnd.addEventListener('dragleave', (e) => {
+      if (!treeElForDnd.contains(e.relatedTarget)) {
+        treeElForDnd.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-into')
+          .forEach((el) => el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-into'));
+      }
+    });
+    treeElForDnd.addEventListener('drop', async (e) => {
+      const drag = parseDragPayload(e);
+      if (!drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (drag.kind === 'category') {
+        const targetCat = e.target.closest('.ws-cat-group');
+        const targetId = targetCat?.dataset?.wsCatId;
+        const after = targetCat ? (e.clientY >= targetCat.getBoundingClientRect().top + targetCat.getBoundingClientRect().height / 2) : false;
+        clearDragIndicators();
+        wsDragState = null;
+        if (targetId && targetId !== drag.catId) {
+          await reorderWorkspaceCategory(drag.catId, targetId, after);
+        }
+        return;
+      }
+
+      if (drag.kind === 'workspace') {
+        const targetWs = e.target.closest('.ws-folder-group');
+        const targetCatGroup = e.target.closest('.ws-cat-group');
+        let placeAfter = false;
+        let anchorWsPath = null;
+        let targetCatId = targetCatGroup?.dataset?.wsCatId || null;
+        if (targetWs && targetWs.dataset.wsGroup?.toLowerCase() !== drag.wsPath?.toLowerCase()) {
+          const rect = targetWs.getBoundingClientRect();
+          placeAfter = e.clientY >= rect.top + rect.height / 2;
+          anchorWsPath = targetWs.dataset.wsGroup;
+          targetCatId = targetWs.dataset.wsCatId || targetCatId;
+        }
+        clearDragIndicators();
+        wsDragState = null;
+        if (targetCatId && drag.wsPath) {
+          await moveWorkspaceToCategory(drag.wsPath, targetCatId, anchorWsPath, placeAfter);
+        }
+      }
+    });
+    treeElForDnd.addEventListener('dragend', () => {
+      clearDragIndicators();
+      wsDragState = null;
+    });
+  }
   $('convScroll').addEventListener('dblclick', (e) => {
     const titleEl = e.target.closest('.conv-item-title');
     const item = e.target.closest('[data-conv-id]');

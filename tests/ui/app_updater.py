@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.1.42"
+    assert corner.inner_text() == "v0.1.43"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
@@ -173,7 +173,7 @@ def install_update_api_stub(page: Page, check: dict, downloading: dict | None = 
 
 def available_update(version: str = "0.4.0") -> dict:
     return {
-        "currentVersion": "0.1.42",
+        "currentVersion": "0.1.43",
         "status": "available",
         "latestVersion": version,
         "releaseNotes": "- test: 内部记录\n- chore: 内部记录\n- feat: 可读的旧版更新",
@@ -377,16 +377,16 @@ def main() -> None:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="msedge")
         for test in tests:
-            page = browser.new_page()
-            page.set_default_timeout(4000)
+            context = browser.new_context()
+            context.set_default_timeout(4000)
             try:
-                test(page)
+                test(context.new_page())
                 print(f"PASS {test.__name__}")
             except Exception as error:
                 failures.append(test.__name__)
                 print(f"FAIL {test.__name__}: {error}")
             finally:
-                page.close()
+                context.close()
         browser.close()
     if failures:
         raise AssertionError("Failed: " + ", ".join(failures))

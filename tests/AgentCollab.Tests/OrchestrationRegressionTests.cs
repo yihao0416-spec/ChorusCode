@@ -870,7 +870,10 @@ public class OrchestrationRegressionTests
                 await Task.Yield();
                 if (request.MemberId == "member")
                 {
-                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "安排给 @coder 落地\n<<<NEXT: @coder>>>");
+                    var text = request.Prompt.Contains("最终总结交付")
+                        ? "已汇总交付。\n<<<DONE>>>"
+                        : "安排给 @coder 落地\n<<<NEXT: @coder>>>";
+                    yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: text);
                 }
                 else
                 {
@@ -890,14 +893,15 @@ public class OrchestrationRegressionTests
             await orch.RetryAgentMessageAsync(room.Id, failed.Id);
             await WaitUntilAsync(() => !orch.IsRunning(room.Id));
 
-            Assert.Equal(["member", "coder-member"], calls);
+            Assert.Equal(["member", "coder-member", "member"], calls);
             var msgs = db.GetMessages(room.Id);
             Assert.Contains(msgs, m => m.Status == MessageStatuses.Completed && m.Content.Contains("<<<NEXT: @coder>>>"));
             Assert.Contains(msgs, m => m.Status == MessageStatuses.Completed && m.SenderAgentId == "coder" && m.Content.Contains("已完成实现"));
+            Assert.Contains(msgs, m => m.Status == MessageStatuses.Completed && m.Content.Contains("已汇总交付"));
 
             var progress = db.GetRunProgress(room.Id);
             Assert.NotNull(progress);
-            Assert.Equal("completed", progress.Reason);
+            Assert.Equal("done", progress.Reason);
             Assert.Empty(progress.Stages);
         }
         finally { TryDelete(root); }
@@ -1015,7 +1019,7 @@ public class OrchestrationRegressionTests
             orch.ResumeRun(room.Id, gated.TriggerId, mode: "continue");
             await WaitUntilAsync(() => !orch.IsRunning(room.Id));
 
-            Assert.Equal(["lead", "arch", "coder"], calls);
+            Assert.Equal(["lead", "arch", "coder", "lead"], calls);
             var finished = db.GetRunProgress(room.Id);
             Assert.Equal("done", finished!.Reason);
             Assert.Empty(finished.Stages);
@@ -1045,7 +1049,7 @@ public class OrchestrationRegressionTests
                 await Task.Yield();
                 string text = request.MemberId switch
                 {
-                    "lead" => capturedPrompts.Any(p => p.Prompt.Contains("跳过剩余接力步骤"))
+                    "lead" => request.Prompt.Contains("跳过剩余接力步骤") || request.Prompt.Contains("最终总结交付")
                         ? "已汇总收口\n<<<DONE>>>"
                         : "<<<NEXT: @coder>>>",
                     "coder" => "<<<NEXT: @reviewer>>>",
@@ -1083,6 +1087,65 @@ public class OrchestrationRegressionTests
             await WaitUntilAsync(() => !orch.IsRunning(room.Id));
             Assert.Equal("done", db.GetRunProgress(room.Id)!.Reason);
             Assert.Contains(capturedPrompts, p => p.MemberId == "lead" && p.Prompt.Contains("跳过剩余接力步骤"));
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task ModeratorAutoSummarizesAfterReviewerCompletes_EvenWhenReviewerWritesDoneAndAtHopLimit()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-mod-summary-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 2; // Hop 0=lead, Hop 1=coder, Hop 2=reviewer -> exempt +1 hop 3=lead summary!
+            db.UpdateConversation(room);
+
+            db.UpsertMember(new ConversationMember { Id = "lead", ConversationId = room.Id, AgentId = "agent", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true, SortOrder = 0 });
+            db.UpsertMember(new ConversationMember { Id = "coder", ConversationId = room.Id, AgentId = "agent", RoleKey = "coder", DisplayName = "代码实现", MemberHandle = "coder", SortOrder = 1 });
+            db.UpsertMember(new ConversationMember { Id = "rev", ConversationId = room.Id, AgentId = "agent", RoleKey = "reviewer", DisplayName = "代码审查", MemberHandle = "reviewer", SortOrder = 2 });
+
+            var calls = new List<(string MemberId, int Hop, string Prompt)>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                var step = calls.Count;
+                calls.Add((request.MemberId!, step, request.Prompt));
+                await Task.Yield();
+                string text = request.MemberId switch
+                {
+                    "lead" => request.Prompt.Contains("最终总结交付")
+                        ? "已汇总改动与审查结论，交付完成。\n<<<DONE>>>"
+                        : "请实现功能\n<<<NEXT: @coder>>>",
+                    "coder" => "代码已完成\n<<<NEXT: @reviewer>>>",
+                    _ => "代码审查通过，未发现阻塞问题。\n<<<DONE>>>"
+                };
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: text);
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            await orch.HandleUserMessageAsync(room.Id, "实现并审查模块");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+
+            Assert.Equal(["lead", "coder", "rev", "lead"], calls.Select(c => c.MemberId).ToArray());
+            Assert.Contains("最终总结交付", calls[^1].Prompt);
+            var msgs = db.GetMessages(room.Id).Where(m => m.SenderType == "agent").ToList();
+            Assert.Equal(4, msgs.Count);
+            Assert.Contains("已汇总改动与审查结论", msgs[^1].Content);
+            Assert.Equal(3, msgs[^1].HopDepth);
+
+            var progress = db.GetRunProgress(room.Id);
+            Assert.NotNull(progress);
+            Assert.Equal("done", progress!.Reason);
+            Assert.Empty(progress.Stages);
         }
         finally { TryDelete(root); }
     }

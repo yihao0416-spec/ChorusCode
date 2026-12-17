@@ -847,7 +847,7 @@ public sealed partial class GroupChatOrchestrator
                 pending.Stages.FirstOrDefault()?.Contains(member.Id) == true)
             {
                 RefreshConversationRelaySettings(conv);
-                advance = TrackStage(conv, members, pending, AutoHopLimits.Allows(conv.MaxAutoHops, pending.Hop + 1));
+                advance = TrackStage(conv, members, pending, returnToModerator: conv.GroupMode == GroupModes.Moderator);
             }
             var reply = await RunMemberTurnAsync(conv, members, member, hopDepth, triggerId, cts.Token, useAlternate, advance);
             completedNormally = reply?.Status == MessageStatuses.Completed && !cts.IsCancellationRequested;
@@ -1587,13 +1587,21 @@ public sealed partial class GroupChatOrchestrator
             finished[id] = (messageId, GroupChatRouter.ResolveFollowUpPlan(conv, members, id, text, 0));
             var remaining = current.Where(member => !finished.ContainsKey(member)).ToList();
             var completed = current.Where(finished.ContainsKey).ToList();
-            var explicitlyDone = completed.Any(member => finished[member].Plan.ExplicitlyDone);
+            var currentHasModerator = current.Contains(moderator.Id, StringComparer.OrdinalIgnoreCase);
+            var moderatorParticipated = currentHasModerator || start.Replied.Contains(moderator.Id, StringComparer.OrdinalIgnoreCase);
+            var rawExplicitlyDone = completed.Any(member => finished[member].Plan.ExplicitlyDone);
+            var explicitlyDone = rawExplicitlyDone && (!moderated || currentHasModerator || !moderatorParticipated);
             var next = completed.SelectMany(member => finished[member].Plan.Stages)
                 .Select(stage => stage.Select(m => m.Id).Distinct().ToList()).ToList();
             if (!moderated && next.Count > 1 && next.All(stage => stage.Count == 1) && completed.Count > 1)
                 next = [next.SelectMany(stage => stage).Distinct().ToList()];
+            var pendingModeratorSummary = start.PendingModeratorSummary && !currentHasModerator;
             if (remaining.Count == 0 && !explicitlyDone && next.Count == 0 && start.Stages.Count == 1 &&
-                moderated && returnToModerator && !current.Contains(moderator.Id)) next.Add([moderator.Id]);
+                moderated && returnToModerator && moderatorParticipated && !currentHasModerator)
+            {
+                next.Add([moderator.Id]);
+                pendingModeratorSummary = true;
+            }
             if (!explicitlyDone || next.Count > 0) next.AddRange(start.Stages.Skip(1));
             if (remaining.Count > 0) next.Insert(0, remaining);
 
@@ -1622,7 +1630,8 @@ public sealed partial class GroupChatOrchestrator
                 Sequential = remaining.Count > 0 && start.Sequential,
                 Hop = start.Hop + (remaining.Count == 0 ? 1 : 0),
                 ReworkCount = reworkCount,
-                LastWorkStage = lastWorkStage
+                LastWorkStage = lastWorkStage,
+                PendingModeratorSummary = pendingModeratorSummary
             };
         };
     }
@@ -1660,7 +1669,11 @@ public sealed partial class GroupChatOrchestrator
                 return false;
             }
             RefreshConversationRelaySettings(conv);
-            if (!AutoHopLimits.Allows(conv.MaxAutoHops, progress.Hop - initialHop))
+            var isModeratorFinalSummary = moderated && progress.PendingModeratorSummary &&
+                progress.Stages[0].Count == 1 &&
+                progress.Stages[0][0].Equals(moderator.Id, StringComparison.OrdinalIgnoreCase) &&
+                AutoHopLimits.Allows(conv.MaxAutoHops, progress.Hop - initialHop - 1);
+            if (!AutoHopLimits.Allows(conv.MaxAutoHops, progress.Hop - initialHop) && !isModeratorFinalSummary)
             {
                 SaveProgress(conv.Id, progress with { Reason = "limit", Detail = null });
                 return false;
@@ -1699,11 +1712,15 @@ public sealed partial class GroupChatOrchestrator
 
             progress = progress with { Reason = "running", Detail = null };
             SaveProgress(conv.Id, progress);
-            var advance = TrackStage(conv, members, progress, resume == null && AutoHopLimits.Allows(conv.MaxAutoHops, progress.Hop - initialHop + 1));
+            var advance = TrackStage(conv, members, progress, returnToModerator: moderated);
             var parent = progress.ParentId;
             var results = new List<(string MemberId, ChatMessage? Reply)>();
             var activeProgressSnapshot = progress;
-            var waveDirective = wavesExecuted == 0 ? extraDirective : null;
+            var waveDirective = wavesExecuted == 0 && !string.IsNullOrWhiteSpace(extraDirective)
+                ? extraDirective
+                : (activeProgressSnapshot.PendingModeratorSummary && current.Contains(moderator.Id, StringComparer.OrdinalIgnoreCase)
+                    ? "- 各阶段成员已完成本轮执行与审查验证。请你作为主持人向用户做清晰简洁的最终总结交付（概括主要改动、审查/验证结论与任何注意事项），并在回复末尾写 `<<<DONE>>>` 结束本轮协作。"
+                    : null);
 
             async Task<(string MemberId, ChatMessage? Reply)> Turn(string id, long parentId)
             {
@@ -2185,9 +2202,17 @@ public sealed partial class GroupChatOrchestrator
                         .Select(g => $"{TeamRoleCatalog.StageLabelFor(g.Key)}({string.Join(", ", g.Select(x => $"@{x.EffectiveHandle}"))})");
                     sb.AppendLine($"- 当前可调度阶段：{string.Join(" → ", stageFlow)}");
                 }
-                sb.AppendLine($"- 若只需交由下一位成员执行，请在正文中用角色名/反引号提及他人，仅在回复末尾单独写 `<<<NEXT: @handle>>>`（例如先写 `<<<NEXT: {nextHandle}>>>`{prematureReviewHint}）。");
+                sb.AppendLine($"- 若需交由下一位成员执行，请在正文中用角色名/反引号提及他人，仅在回复末尾单独写 `<<<NEXT: @handle>>>`（例如先写 `<<<NEXT: {nextHandle}>>>`{prematureReviewHint}）。");
                 sb.AppendLine($"- 若确需多个同类角色并行，用 `<<<PARALLEL: {parallelExample}>>>`；若需严格按顺序接力（如先开发后验证），用 `<<<PIPELINE: {pipelineExample}>>>`。");
-                sb.AppendLine("- 若任务已最终收口无需继续接力，请在末尾写 `<<<DONE>>>` 或不要点名任何人。");
+                if (conv.GroupMode == GroupModes.Moderator && !self.IsModerator)
+                {
+                    var modHandle = (members.FirstOrDefault(m => m.IsModerator) ?? members[0]).EffectiveHandle;
+                    sb.AppendLine($"- 主持人调度模式下仅由主持人统一汇总收口；当你完成本阶段职责且无需转交其他成员时，请在末尾写 `<<<NEXT: @{modHandle}>>>` 向主持人汇报（请勿直接写 `<<<DONE>>>`）。");
+                }
+                else
+                {
+                    sb.AppendLine("- 若任务已最终收口无需继续接力，请在末尾写 `<<<DONE>>>` 或不要点名任何人。");
+                }
                 sb.AppendLine("- 若需派发独立后台子任务（可带独立 git worktree），可输出：`<<<DELEGATE agent=\"handle\" title=\"任务标题\" worktree=\"false\">>>任务详情<<<END_DELEGATE>>>`。");
                 if (maxAutoHops > 0)
                 {

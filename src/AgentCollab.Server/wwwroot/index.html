@@ -85,7 +85,10 @@
         <div id="workspacesSection">
           <div class="section-header">
             <span>工作区 (<span id="sidebarWsCount">0</span>)</span>
-            <button id="btnToggleAllWorkspaces" class="text-btn" type="button" title="展开或折叠全部工作区">折叠全部</button>
+            <div class="section-header-actions">
+              <button id="btnAddWsCategory" class="text-btn" type="button" title="新建工作区分类">+ 分类</button>
+              <button id="btnToggleAllWorkspaces" class="text-btn" type="button" title="展开或折叠全部工作区">折叠全部</button>
+            </div>
           </div>
           <div id="workspacesTree" class="workspaces-tree"></div>
         </div>
@@ -1099,7 +1102,7 @@
               <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
               <div>
                 <div style="font-size:16px;font-weight:600;">ChorusCode</div>
-                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.42 · 多智能体协同与群聊桌面工作台</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.43 · 多智能体协同与群聊桌面工作台</div>
               </div>
             </div>
             <div class="update-card" id="updateCard">
@@ -1459,7 +1462,7 @@
       <div class="modal-body"><div id="inboxList"></div></div>
     </div>
   </div>
-  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.42</button>
+  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.43</button>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

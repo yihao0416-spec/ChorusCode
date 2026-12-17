@@ -101,7 +101,8 @@ public sealed record RunProgress(
     int ReworkCount = 0,
     string? Detail = null,
     int LastWorkStage = -1,
-    bool StageGateApproved = false);
+    bool StageGateApproved = false,
+    bool PendingModeratorSummary = false);
 
 public sealed record UploadImageRequest(
     string DataUrl,

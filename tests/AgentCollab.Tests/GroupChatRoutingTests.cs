@@ -314,4 +314,24 @@ public class GroupChatRoutingTests
         Assert.Empty(unknown.Stages);
         Assert.Equal(["ghost"], unknown.UnresolvedTokens);
     }
+
+    [Fact]
+    public void BuildMemberPrompt_InstructsNonModeratorToReportToModeratorInsteadOfDone()
+    {
+        var members = new List<ConversationMember>
+        {
+            new() { Id = "m_lead", AgentId = "agy", AgentName = "AGY", AgentHandle = "agy", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true },
+            new() { Id = "m_rev", AgentId = "codex", AgentName = "Codex", AgentHandle = "codex", RoleKey = "reviewer", DisplayName = "代码审查", MemberHandle = "reviewer" }
+        };
+        var conv = new Conversation { Id = "c1", Kind = ConversationKinds.Group, GroupMode = GroupModes.Moderator, MaxAutoHops = 5 };
+        var msg = new ChatMessage { Id = 1, SenderType = "user", Content = "开始审查" };
+
+        var reviewerPrompt = GroupChatOrchestrator.BuildMemberPrompt(conv, members, members[1], [msg], freshSession: true);
+        Assert.Contains("<<<NEXT: @lead>>>", reviewerPrompt);
+        Assert.Contains("请勿直接写 `<<<DONE>>>`", reviewerPrompt);
+
+        var leadPrompt = GroupChatOrchestrator.BuildMemberPrompt(conv, members, members[0], [msg], freshSession: true);
+        Assert.DoesNotContain("请勿直接写 `<<<DONE>>>`", leadPrompt);
+        Assert.Contains("<<<DONE>>>", leadPrompt);
+    }
 }

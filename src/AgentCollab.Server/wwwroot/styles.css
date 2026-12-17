@@ -4233,6 +4233,132 @@ body.compact-messages .msg-body {
   gap: 6px;
 }
 
+.section-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ws-cat-create-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(129, 140, 248, 0.35);
+  background: rgba(99, 102, 241, 0.08);
+  margin-bottom: 4px;
+}
+.ws-cat-create-row .input-compact {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 3px 6px;
+}
+
+.ws-cat-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0 4px;
+  position: relative;
+}
+.ws-cat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-muted);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.ws-cat-head:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+}
+.ws-cat-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+.ws-cat-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-cat-chevron {
+  font-size: 10px;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+.ws-cat-group.collapsed .ws-cat-chevron {
+  transform: rotate(-90deg);
+}
+.ws-cat-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  flex-shrink: 0;
+}
+.ws-cat-head:hover .ws-cat-actions,
+.ws-cat-group:focus-within .ws-cat-actions {
+  opacity: 1;
+}
+.ws-cat-rename-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-bright);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  outline: none;
+}
+.ws-cat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 6px;
+}
+.ws-cat-group.collapsed .ws-cat-body {
+  display: none;
+}
+.ws-cat-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px dashed rgba(255, 255, 255, 0.08);
+  text-align: center;
+}
+
+.is-dragging {
+  opacity: 0.45;
+}
+.ws-cat-group.drag-over-into {
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.1);
+  outline: 1px dashed rgba(129, 140, 248, 0.75);
+}
+.drag-over-before {
+  box-shadow: inset 0 2px 0 0 var(--accent-bright);
+}
+.drag-over-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent-bright);
+}
+
 .conv-kind-badge {
   font-size: 10px;
   color: #a5b4fc;

@@ -113,6 +113,18 @@ public static class ReasoningEfforts
     }
 }
 
+public sealed class WorkspaceCategory
+{
+    public const string DefaultId = "default_projects";
+    public const string DefaultName = "项目";
+
+    public string Id { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public bool IsDefault { get; set; }
+    public bool Collapsed { get; set; }
+    public List<string> WorkspacePaths { get; set; } = [];
+}
+
 public sealed class AppSettings
 {
     public string CloseAction { get; set; } = CloseActions.Ask;
@@ -135,6 +147,7 @@ public sealed class AppSettings
     public bool AutoInjectProjectRules { get; set; } = true;
     public int UpdateCheckIntervalSeconds { get; set; } = 3600;
     public List<string> QuickChatAgentIds { get; set; } = [];
+    public List<WorkspaceCategory> WorkspaceCategories { get; set; } = [];
 
     public AppSettings Normalized() => new()
     {
@@ -162,7 +175,8 @@ public sealed class AppSettings
         NotifyOnTurnComplete = NotifyOnTurnComplete,
         AutoInjectProjectRules = AutoInjectProjectRules,
         UpdateCheckIntervalSeconds = UpdateCheckIntervalSeconds <= 0 ? 0 : Math.Clamp(UpdateCheckIntervalSeconds, 5, 604800),
-        QuickChatAgentIds = (QuickChatAgentIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+        QuickChatAgentIds = (QuickChatAgentIds ?? []).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+        WorkspaceCategories = NormalizeWorkspaceCategories(WorkspaceCategories)
     };
 
     public AppSettings WithRecordedWorkspace(string? path)
@@ -178,7 +192,70 @@ public sealed class AppSettings
         }
         var copy = Normalized();
         copy.RecentWorkspaces = next.Take(12).ToList();
+        var alreadyCategorized = copy.WorkspaceCategories.Any(c =>
+            c.WorkspacePaths.Any(p => string.Equals(p, clean, StringComparison.OrdinalIgnoreCase)));
+        if (!alreadyCategorized)
+        {
+            var defCat = copy.WorkspaceCategories.FirstOrDefault(c => c.IsDefault)
+                ?? copy.WorkspaceCategories.FirstOrDefault();
+            defCat?.WorkspacePaths.Add(clean);
+        }
         return copy;
+    }
+
+    private static List<WorkspaceCategory> NormalizeWorkspaceCategories(List<WorkspaceCategory>? raw)
+    {
+        var result = new List<WorkspaceCategory>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hasDefault = false;
+
+        if (raw is not null)
+        {
+            foreach (var item in raw)
+            {
+                if (item is null) continue;
+                var isDefault = item.IsDefault || string.Equals(item.Id?.Trim(), WorkspaceCategory.DefaultId, StringComparison.OrdinalIgnoreCase);
+                var id = isDefault
+                    ? WorkspaceCategory.DefaultId
+                    : (string.IsNullOrWhiteSpace(item.Id) ? $"cat_{Guid.NewGuid():N}"[..12] : item.Id.Trim());
+                var name = isDefault ? WorkspaceCategory.DefaultName : (item.Name ?? string.Empty).Trim();
+                if (!isDefault && string.IsNullOrEmpty(name)) continue;
+                if (!seenIds.Add(id)) continue;
+                if (isDefault) hasDefault = true;
+
+                var paths = new List<string>();
+                foreach (var p in item.WorkspacePaths ?? [])
+                {
+                    var cleanPath = (p ?? string.Empty).Trim();
+                    if (cleanPath.Length > 0 && seenPaths.Add(cleanPath))
+                        paths.Add(cleanPath);
+                }
+
+                result.Add(new WorkspaceCategory
+                {
+                    Id = id,
+                    Name = name,
+                    IsDefault = isDefault,
+                    Collapsed = item.Collapsed,
+                    WorkspacePaths = paths
+                });
+            }
+        }
+
+        if (!hasDefault)
+        {
+            result.Add(new WorkspaceCategory
+            {
+                Id = WorkspaceCategory.DefaultId,
+                Name = WorkspaceCategory.DefaultName,
+                IsDefault = true,
+                Collapsed = false,
+                WorkspacePaths = []
+            });
+        }
+
+        return result;
     }
 
     private static Dictionary<string, string> NormalizeModelDefaultEfforts(Dictionary<string, string>? raw)
