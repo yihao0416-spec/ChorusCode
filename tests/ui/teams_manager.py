@@ -370,12 +370,118 @@ def verify_builtin_role_catalog_dropdown_and_prompts(page: Page) -> None:
     assert collected[3]["handle"] == "qa"
 
 
+def verify_relay_control_bar_and_stage_approval_toggle(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate(
+        """() => {
+          state.activeId = 'conv_relay_ui';
+          state.isRunning = false;
+          state.detail = {
+            conversation: {
+              id: 'conv_relay_ui',
+              title: '接力控制条验证',
+              kind: 'group',
+              groupMode: 'moderator',
+              maxAutoHops: 3,
+              requireStageApproval: false,
+              workspacePath: 'C:/fixture'
+            },
+            members: [
+              { id: 'm1', agentId: 'agy', agentName: 'AGY', agentHandle: 'agy', effectiveName: '主持分工', effectiveHandle: 'lead', isModerator: true, agentEnabled: true, agentInstalled: true },
+              { id: 'm2', agentId: 'codex', agentName: 'Codex', agentHandle: 'codex', effectiveName: '前端开发', effectiveHandle: 'frontend', isModerator: false, agentEnabled: true, agentInstalled: true },
+              { id: 'm3', agentId: 'codex', agentName: 'Codex', agentHandle: 'codex', effectiveName: '代码审查', effectiveHandle: 'reviewer', isModerator: false, agentEnabled: true, agentInstalled: true }
+            ],
+            messages: [], tasks: [], checkpoints: [], pendingApprovals: [],
+            queuedMessages: [],
+            progress: {
+              triggerId: 42,
+              parentId: 45,
+              hop: 3,
+              reason: 'limit',
+              replied: ['m1', 'm2'],
+              stages: [['m3'], ['m1']],
+              sequential: false,
+              reworkCount: 0,
+              detail: null
+            }
+          };
+          const prevApi = api;
+          api = async (url, options = {}) => {
+            if (url.startsWith('/api/conversations/conv_relay_ui/resume')) {
+              window.fixtureCalls.push({ url, method: options.method || 'POST' });
+              const isAdd = url.includes('mode=add_hops');
+              return { ok: true, maxAutoHops: isAdd ? 6 : 3 };
+            }
+            if (url === '/api/conversations/conv_relay_ui' && options.method === 'PATCH') {
+              const body = JSON.parse(options.body);
+              Object.assign(state.detail.conversation, body);
+              window.fixtureCalls.push({ url, method: 'PATCH', body });
+              return state.detail.conversation;
+            }
+            return prevApi(url, options);
+          };
+          renderActiveConversation();
+        }"""
+    )
+
+    bar = page.locator("#remainingSteps")
+    expect(bar).to_be_visible()
+    expect(bar).to_contain_text("已达接力上限")
+    expect(bar).to_contain_text("下一棒：代码审查 (@reviewer)")
+    expect(bar).to_contain_text("后续 1 阶段")
+    expect(bar.locator('[data-resume-mode="step"]')).to_be_visible()
+    expect(bar.locator('[data-resume-mode="add_hops"]')).to_be_visible()
+    expect(bar.locator('[data-resume-mode="continue"]')).to_be_visible()
+    expect(bar.locator('[data-resume-mode="summarize"]')).to_be_visible()
+
+    bar.locator('[data-resume-mode="add_hops"]').click()
+    add_call = page.evaluate("window.fixtureCalls.find(c => c.url.includes('mode=add_hops'))")
+    assert add_call and "extraHops=3" in add_call["url"], add_call
+    assert page.evaluate("state.detail.conversation.maxAutoHops") == 6
+
+    # Rework limit state
+    page.evaluate(
+        """() => {
+          state.detail.progress = {
+            triggerId: 42, parentId: 45, hop: 4, reason: 'rework_limit',
+            replied: ['m1', 'm2', 'm3'], stages: [['m2']],
+            reworkCount: 3, detail: '检测到连续返工打回已超上限（2 次）'
+          };
+          renderActiveConversation();
+        }"""
+    )
+    expect(bar).to_contain_text("连续返工熔断")
+    expect(bar).to_contain_text("检测到连续返工打回已超上限（2 次）")
+
+    # Stage approval gate state & banner toggle
+    page.evaluate(
+        """() => {
+          state.detail.progress = {
+            triggerId: 42, parentId: 45, hop: 1, reason: 'stage_approval',
+            replied: ['m1'], stages: [['m2']],
+            detail: '前置规划/设计阶段已完成，等待你确认后再进入开发实现阶段。'
+          };
+          renderActiveConversation();
+        }"""
+    )
+    expect(bar).to_contain_text("等待阶段确认")
+    expect(bar.locator('[data-resume-mode="continue"]')).to_have_text("✓ 批准并开始开发")
+    expect(bar.locator('[data-resume-mode="step"]')).to_have_count(0)
+
+    gate_btn = page.locator("#groupBannerStageGateBtn")
+    expect(gate_btn).to_have_text("🚦 阶段确认: 关")
+    gate_btn.click()
+    expect(gate_btn).to_have_text("🚦 阶段确认: 开")
+    assert page.evaluate("state.detail.conversation.requireStageApproval") is True
+
+
 def main() -> None:
     tests = [
         verify_teams_modal_layout_and_scroll,
         verify_full_stack_draft_mode,
         verify_duplicate_team_ux,
         verify_builtin_role_catalog_dropdown_and_prompts,
+        verify_relay_control_bar_and_stage_approval_toggle,
     ]
     failures = []
     with sync_playwright() as playwright:

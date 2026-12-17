@@ -256,7 +256,8 @@ public static class ServerHost
                 UseWorktree: req.UseWorktree,
                 Roles: NormalizePresetRoles(req.Roles),
                 IsCustom: true,
-                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops)
+                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops),
+                RequireStageApproval: req.RequireStageApproval ?? false
             );
             return Results.Ok(db.UpsertCustomPreset(preset));
         });
@@ -273,7 +274,8 @@ public static class ServerHost
                 UseWorktree: req.UseWorktree,
                 Roles: NormalizePresetRoles(req.Roles),
                 IsCustom: !IsBuiltInTeamId(id),
-                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops)
+                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops),
+                RequireStageApproval: req.RequireStageApproval ?? false
             );
             db.UpsertCustomPreset(preset);
             var updated = GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
@@ -325,7 +327,7 @@ public static class ServerHost
                 roles.Add(new CreateMemberInput(usableAgents[0].Id, IsModerator: true, DisplayName: usableAgents[0].Name));
 
             return await CreateRoomAsync(db, git, title, ConversationKinds.Group, team.GroupMode,
-                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles, team);
+                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles, team, team.RequireStageApproval);
         });
 
         app.MapDelete("/api/presets/{id}", (string id, AppDatabase db) =>
@@ -816,7 +818,9 @@ public static class ServerHost
             var maxHops = req.MaxAutoHops ?? (kind == ConversationKinds.Group ? db.GetAppSettings().DefaultMaxAutoHops : 3);
             var team = kind == ConversationKinds.Group && req.TeamId != null
                 ? GetMergedTeams(db).FirstOrDefault(t => t.Id == req.TeamId) : null;
-            return await CreateRoomAsync(db, git, title, kind, mode, maxHops, workspace, req.UseWorktree, req.Members ?? [], team);
+            var requireStageApproval = req.RequireStageApproval
+                ?? (kind == ConversationKinds.Group && (team?.RequireStageApproval ?? db.GetAppSettings().DefaultRequireStageApproval));
+            return await CreateRoomAsync(db, git, title, kind, mode, maxHops, workspace, req.UseWorktree, req.Members ?? [], team, requireStageApproval);
         });
 
         ConversationDetailDto? Detail(string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch)
@@ -842,6 +846,7 @@ public static class ServerHost
             if (!string.IsNullOrWhiteSpace(req.Title)) conv.Title = req.Title.Trim();
             if (GroupModes.IsValid(req.GroupMode)) conv.GroupMode = req.GroupMode!;
             if (req.MaxAutoHops.HasValue) conv.MaxAutoHops = AutoHopLimits.Normalize(req.MaxAutoHops.Value);
+            if (req.RequireStageApproval.HasValue) conv.RequireStageApproval = req.RequireStageApproval.Value;
             if (!string.IsNullOrWhiteSpace(req.WorkspacePath))
             {
                 var nextWs = WorkspacePath.Require(req.WorkspacePath);
@@ -1256,9 +1261,14 @@ public static class ServerHost
         app.MapPost("/api/approvals/{approvalId}/resolve", (string approvalId, ResolveApprovalRequest req, ApprovalService approvals) =>
             approvals.ResolveApproval(approvalId, req.Approved) ? Results.Ok(new { resolved = true }) : Results.NotFound());
 
-        app.MapPost("/api/conversations/{id}/resume", (string id, long triggerId, GroupChatOrchestrator orch) =>
+        app.MapPost("/api/conversations/{id}/resume", (string id, long triggerId, string? mode, int? extraHops, AppDatabase db, GroupChatOrchestrator orch) =>
         {
-            try { orch.ResumeRun(id, triggerId); return Results.Ok(new { ok = true }); }
+            try
+            {
+                orch.ResumeRun(id, triggerId, mode, extraHops ?? 3);
+                var conv = db.GetConversation(id);
+                return Results.Ok(new { ok = true, maxAutoHops = conv?.MaxAutoHops });
+            }
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
 
@@ -1585,7 +1595,7 @@ public static class ServerHost
     }
 
     private static async Task<IResult> CreateRoomAsync(AppDatabase db, GitWorktreeService git, string title,
-        string kind, string groupMode, int maxHops, string workspace, bool useWorktree, IReadOnlyList<CreateMemberInput> roles, TeamPreset? team = null)
+        string kind, string groupMode, int maxHops, string workspace, bool useWorktree, IReadOnlyList<CreateMemberInput> roles, TeamPreset? team = null, bool requireStageApproval = false)
     {
         var now = DateTimeOffset.UtcNow.ToString("O");
         var conv = new Conversation
@@ -1595,6 +1605,7 @@ public static class ServerHost
             Kind = kind,
             GroupMode = GroupModes.IsValid(groupMode) ? groupMode : GroupModes.Mention,
             MaxAutoHops = AutoHopLimits.Normalize(maxHops),
+            RequireStageApproval = kind == ConversationKinds.Group && requireStageApproval,
             WorkspacePath = workspace,
             CreatedAt = now,
             UpdatedAt = now

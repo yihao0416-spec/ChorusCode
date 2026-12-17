@@ -903,6 +903,190 @@ public class OrchestrationRegressionTests
         finally { TryDelete(root); }
     }
 
+    [Fact]
+    public async Task ReworkCircuitBreaker_TripsAfterConfiguredReworkLoops()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-rework-breaker-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 20;
+            db.UpdateConversation(room);
+            var settings = db.GetAppSettings();
+            settings.MaxReworkLoops = 1;
+            db.SaveAppSettings(settings);
+
+            db.UpsertMember(new ConversationMember { Id = "lead", ConversationId = room.Id, AgentId = "agent", RoleKey = "lead", DisplayName = "主持", MemberHandle = "lead", IsModerator = true, SortOrder = 0 });
+            db.UpsertMember(new ConversationMember { Id = "coder", ConversationId = room.Id, AgentId = "agent", RoleKey = "coder", DisplayName = "实现", MemberHandle = "coder", SortOrder = 1 });
+            db.UpsertMember(new ConversationMember { Id = "rev", ConversationId = room.Id, AgentId = "agent", RoleKey = "reviewer", DisplayName = "审查", MemberHandle = "reviewer", SortOrder = 2 });
+
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                await Task.Yield();
+                string text = request.MemberId switch
+                {
+                    "lead" => "<<<NEXT: @coder>>>",
+                    "coder" => "<<<NEXT: @reviewer>>>",
+                    _ => "有问题需修改\n<<<NEXT: @coder>>>"
+                };
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: text);
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            await orch.HandleUserMessageAsync(room.Id, "start");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+
+            var progress = db.GetRunProgress(room.Id);
+            Assert.NotNull(progress);
+            Assert.Equal("rework_limit", progress!.Reason);
+            Assert.Equal(2, progress.ReworkCount);
+            Assert.Contains("返工", progress.Detail);
+
+            // Resuming grants a fresh rework budget without tripping immediately on wave 0
+            orch.ResumeRun(room.Id, progress.TriggerId, mode: "step");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var afterStep = db.GetRunProgress(room.Id);
+            Assert.NotNull(afterStep);
+            Assert.Equal("limit", afterStep!.Reason);
+            Assert.Contains("单步放行", afterStep.Detail);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task StageApprovalGate_PausesBeforeStage2CodingAndContinuesAfterApproval()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-stage-gate-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 6;
+            room.RequireStageApproval = true;
+            db.UpdateConversation(room);
+
+            db.UpsertMember(new ConversationMember { Id = "lead", ConversationId = room.Id, AgentId = "agent", RoleKey = "lead", DisplayName = "主持", MemberHandle = "lead", IsModerator = true, SortOrder = 0 });
+            db.UpsertMember(new ConversationMember { Id = "arch", ConversationId = room.Id, AgentId = "agent", RoleKey = "architect", DisplayName = "架构", MemberHandle = "architect", SortOrder = 1 });
+            db.UpsertMember(new ConversationMember { Id = "coder", ConversationId = room.Id, AgentId = "agent", RoleKey = "coder", DisplayName = "实现", MemberHandle = "coder", SortOrder = 2 });
+
+            var calls = new List<string>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                calls.Add(request.MemberId!);
+                await Task.Yield();
+                string text = request.MemberId switch
+                {
+                    "lead" => calls.Count == 1 ? "先调研方案\n<<<NEXT: @architect>>>" : "汇总完成\n<<<DONE>>>",
+                    "arch" => "方案已出\n<<<NEXT: @coder>>>",
+                    _ => "编码已完成\n<<<DONE>>>"
+                };
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: text);
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            await orch.HandleUserMessageAsync(room.Id, "design and implement");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+
+            // Architect ran (stage 1), paused right before Coder (stage 2)
+            Assert.Equal(["lead", "arch"], calls);
+            var gated = db.GetRunProgress(room.Id);
+            Assert.NotNull(gated);
+            Assert.Equal("stage_approval", gated!.Reason);
+            Assert.Single(gated.Stages);
+            Assert.Equal(["coder"], gated.Stages[0]);
+
+            orch.ResumeRun(room.Id, gated.TriggerId, mode: "continue");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+
+            Assert.Equal(["lead", "arch", "coder"], calls);
+            var finished = db.GetRunProgress(room.Id);
+            Assert.Equal("done", finished!.Reason);
+            Assert.Empty(finished.Stages);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task ResumeRun_SupportsAddHopsAndSummarizeModes()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-resume-modes-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.GroupMode = GroupModes.Moderator;
+            room.MaxAutoHops = 1;
+            db.UpdateConversation(room);
+
+            db.UpsertMember(new ConversationMember { Id = "lead", ConversationId = room.Id, AgentId = "agent", RoleKey = "lead", DisplayName = "主持", MemberHandle = "lead", IsModerator = true, SortOrder = 0 });
+            db.UpsertMember(new ConversationMember { Id = "coder", ConversationId = room.Id, AgentId = "agent", RoleKey = "coder", DisplayName = "实现", MemberHandle = "coder", SortOrder = 1 });
+            db.UpsertMember(new ConversationMember { Id = "rev", ConversationId = room.Id, AgentId = "agent", RoleKey = "reviewer", DisplayName = "审查", MemberHandle = "reviewer", SortOrder = 2 });
+
+            var capturedPrompts = new List<(string MemberId, string Prompt)>();
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                capturedPrompts.Add((request.MemberId!, request.Prompt));
+                await Task.Yield();
+                string text = request.MemberId switch
+                {
+                    "lead" => capturedPrompts.Any(p => p.Prompt.Contains("跳过剩余接力步骤"))
+                        ? "已汇总收口\n<<<DONE>>>"
+                        : "<<<NEXT: @coder>>>",
+                    "coder" => "<<<NEXT: @reviewer>>>",
+                    _ => "继续核对\n<<<DONE>>>"
+                };
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: text);
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+
+            var driver = new CallbackDriver(Reply);
+            var bus = new EventBus();
+            var approvals = new ApprovalService(bus);
+            using var acp = new AcpAgentDriver(approvals);
+            var git = new GitWorktreeService(root);
+            var orch = new GroupChatOrchestrator(db, bus, new DelegationService(db, bus, git, [driver]), git,
+                new WorkspaceToolService(root), approvals, acp, [driver]);
+
+            // Start: lead (hop 0) -> coder (hop 1) -> hits limit before rev (hop 2 > 1)
+            await orch.HandleUserMessageAsync(room.Id, "go");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var limited = db.GetRunProgress(room.Id)!;
+            Assert.Equal("limit", limited.Reason);
+            Assert.Equal(["rev"], limited.Stages[0]);
+
+            // Test add_hops (+3) updates DB MaxAutoHops from 1 -> 4 and runs remaining reviewer
+            orch.ResumeRun(room.Id, limited.TriggerId, mode: "add_hops", extraHops: 3);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Equal(4, db.GetConversation(room.Id)!.MaxAutoHops);
+            Assert.Equal("done", db.GetRunProgress(room.Id)!.Reason);
+
+            // Test summarize mode on a synthetic pending progress
+            var trigger = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "another" });
+            db.SaveRunProgress(room.Id, new RunProgress(trigger.Id, trigger.Id, 2, "limit", ["lead", "coder"], [["rev"]]));
+            orch.ResumeRun(room.Id, trigger.Id, mode: "summarize");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Equal("done", db.GetRunProgress(room.Id)!.Reason);
+            Assert.Contains(capturedPrompts, p => p.MemberId == "lead" && p.Prompt.Contains("跳过剩余接力步骤"));
+        }
+        finally { TryDelete(root); }
+    }
+
     private sealed class CallbackDriver(Func<AgentRunRequest, IAsyncEnumerable<AgentStreamEvent>> handler) : IAgentDriver
     {
         public AgentDriverType DriverType => AgentDriverType.Claude;

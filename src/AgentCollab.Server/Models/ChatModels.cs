@@ -60,6 +60,7 @@ public sealed class Conversation
     public string Kind { get; set; } = ConversationKinds.Group;
     public string GroupMode { get; set; } = GroupModes.Mention;
     public int MaxAutoHops { get; set; } = 3;
+    public bool RequireStageApproval { get; set; }
     public string WorkspacePath { get; set; } = string.Empty;
     public string WorktreePath { get; set; } = string.Empty;
     public string BranchName { get; set; } = string.Empty;
@@ -210,7 +211,8 @@ public sealed record TeamPreset(
     bool IsCustom = false,
     int MaxAutoHops = 3,
     bool IsBuiltIn = false,
-    bool IsOverridden = false
+    bool IsOverridden = false,
+    bool RequireStageApproval = false
 );
 
 public sealed class PromptRecipe

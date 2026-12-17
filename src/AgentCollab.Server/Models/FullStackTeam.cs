@@ -24,7 +24,7 @@ internal static class FullStackTeam
         Backend,
         TeamRoleCatalog.CreatePresetRole("reviewer"),
         TeamRoleCatalog.CreatePresetRole("qa")
-    ], MaxAutoHops: 3, IsBuiltIn: true);
+    ], MaxAutoHops: 6, IsBuiltIn: true);
 
     internal static TeamPreset? UpgradeLegacy(TeamPreset saved)
     {

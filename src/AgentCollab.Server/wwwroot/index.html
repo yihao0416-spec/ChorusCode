@@ -264,6 +264,7 @@
                 <span class="pill-caret">▾</span>
               </button>
               <button id="groupBannerWtBtn" class="wt-pill-btn" type="button" title="切换是否使用 Git Worktree 隔离分支">💻 本地目录</button>
+              <button id="groupBannerStageGateBtn" class="wt-pill-btn" type="button" title="开启后在进入编码开发阶段前自动暂停，等待人工确认后继续">🚦 阶段确认: 关</button>
               <span id="groupWsLockHint" class="ws-lock-hint" hidden>🔒 已锁定</span>
               <span id="groupBannerMeta" class="group-banner-meta"></span>
               <span id="groupActiveNames" class="group-banner-meta"></span>
@@ -555,6 +556,10 @@
           </select>
           <label class="field-label" for="createMaxHops">自动接力上限</label>
           <select id="createMaxHops" class="select-full" title="自动接力上限" data-hop-limit></select>
+          <label class="checkbox-row" style="margin-top:6px;">
+            <input id="createStageApproval" type="checkbox" />
+            <span>进入开发阶段前暂停确认（规划/架构完成后人工放行）</span>
+          </label>
         </div>
 
         <label class="checkbox-row" style="margin-top:6px;">
@@ -1063,6 +1068,23 @@
             <label class="field-label">默认自动接力最大轮数</label>
             <select id="settingDefaultHops" class="select-full" style="margin-bottom:12px;" title="默认自动接力最大轮数" data-hop-limit></select>
 
+            <label class="field-label" for="settingMaxReworkLoops">连续返工打回熔断上限</label>
+            <select id="settingMaxReworkLoops" class="select-full" style="margin-bottom:12px;" title="限制审查/测试打回返工的最大次数，防止死循环">
+              <option value="1">1 次返工后暂停确认</option>
+              <option value="2">2 次返工后暂停确认（推荐）</option>
+              <option value="3">3 次返工后暂停确认</option>
+              <option value="5">5 次返工后暂停确认</option>
+              <option value="0">不限制（关闭返工熔断）</option>
+            </select>
+
+            <label class="setting-toggle-row" style="margin-bottom:10px;">
+              <div>
+                <div class="rc-title">新建群聊默认开启「关键阶段前暂停确认」</div>
+                <div class="rc-desc">在规划/架构阶段完成、即将进入编码实现阶段前暂停，确认后再放行开发。</div>
+              </div>
+              <input id="settingDefaultStageApproval" type="checkbox" />
+            </label>
+
             <label class="setting-toggle-row">
               <div>
                 <div class="rc-title">新建会话默认开启 Git Worktree 隔离</div>
@@ -1077,7 +1099,7 @@
               <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
               <div>
                 <div style="font-size:16px;font-weight:600;">ChorusCode</div>
-                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.4 · 多智能体协同与群聊桌面工作台</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.41 · 多智能体协同与群聊桌面工作台</div>
               </div>
             </div>
             <div class="update-card" id="updateCard">
@@ -1205,6 +1227,10 @@
               <label class="checkbox-row" style="margin-top:6px;">
                 <input id="teamEditWorktree" type="checkbox" />
                 <span>使用此团队开启群聊时默认创建独立 Git Worktree 分支</span>
+              </label>
+              <label class="checkbox-row" style="margin-top:6px;">
+                <input id="teamEditStageApproval" type="checkbox" />
+                <span>进入开发阶段前暂停确认（规划/架构完成后人工放行）</span>
               </label>
               <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
                 <span class="field-label" style="margin:0;">配置角色成员（可重复选同一智能体，配相同或不同模型）</span>
@@ -1433,7 +1459,7 @@
       <div class="modal-body"><div id="inboxList"></div></div>
     </div>
   </div>
-  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.4</button>
+  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.41</button>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

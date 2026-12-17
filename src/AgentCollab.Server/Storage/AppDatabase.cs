@@ -73,6 +73,7 @@ public sealed partial class AppDatabase
                     kind TEXT NOT NULL,
                     group_mode TEXT NOT NULL DEFAULT 'mention',
                     max_auto_hops INTEGER NOT NULL DEFAULT 3,
+                    require_stage_approval INTEGER NOT NULL DEFAULT 0,
                     workspace_path TEXT NOT NULL DEFAULT '',
                     worktree_path TEXT NOT NULL DEFAULT '',
                     branch_name TEXT NOT NULL DEFAULT '',
@@ -190,6 +191,7 @@ public sealed partial class AppDatabase
                     group_mode TEXT NOT NULL DEFAULT 'mention',
                     use_worktree INTEGER NOT NULL DEFAULT 0,
                     roles_json TEXT NOT NULL DEFAULT '[]',
+                    require_stage_approval INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
                 """;
@@ -219,6 +221,8 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "conversation_members", "member_handle", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "conversation_members", "role_key", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "custom_presets", "max_auto_hops", "INTEGER NOT NULL DEFAULT 3");
+            EnsureColumnExists(conn, "custom_presets", "require_stage_approval", "INTEGER NOT NULL DEFAULT 0");
+            EnsureColumnExists(conn, "conversations", "require_stage_approval", "INTEGER NOT NULL DEFAULT 0");
             MigrateDropConversationMembersUniqueConstraint(conn);
             MigrateCustomPresetIds(conn);
             MigrateFullStackPreset(conn);
@@ -566,7 +570,7 @@ public sealed partial class AppDatabase
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, title, kind, group_mode, max_auto_hops, workspace_path, worktree_path, branch_name, created_at, updated_at
+            SELECT id, title, kind, group_mode, max_auto_hops, workspace_path, worktree_path, branch_name, created_at, updated_at, require_stage_approval
             FROM conversations
             ORDER BY updated_at DESC;
             """;
@@ -584,7 +588,7 @@ public sealed partial class AppDatabase
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            SELECT id, title, kind, group_mode, max_auto_hops, workspace_path, worktree_path, branch_name, created_at, updated_at
+            SELECT id, title, kind, group_mode, max_auto_hops, workspace_path, worktree_path, branch_name, created_at, updated_at, require_stage_approval
             FROM conversations WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", id);
@@ -632,9 +636,9 @@ public sealed partial class AppDatabase
         cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO conversations (
-                id, title, kind, group_mode, max_auto_hops, workspace_path, worktree_path, branch_name, created_at, updated_at
+                id, title, kind, group_mode, max_auto_hops, require_stage_approval, workspace_path, worktree_path, branch_name, created_at, updated_at
             ) VALUES (
-                $id, $title, $kind, $groupMode, $maxAutoHops, $workspacePath, $worktreePath, $branchName, $createdAt, $updatedAt
+                $id, $title, $kind, $groupMode, $maxAutoHops, $requireStageApproval, $workspacePath, $worktreePath, $branchName, $createdAt, $updatedAt
             );
             """;
         cmd.Parameters.AddWithValue("$id", conv.Id);
@@ -642,6 +646,7 @@ public sealed partial class AppDatabase
         cmd.Parameters.AddWithValue("$kind", conv.Kind);
         cmd.Parameters.AddWithValue("$groupMode", conv.GroupMode);
         cmd.Parameters.AddWithValue("$maxAutoHops", conv.MaxAutoHops);
+        cmd.Parameters.AddWithValue("$requireStageApproval", conv.RequireStageApproval ? 1 : 0);
         cmd.Parameters.AddWithValue("$workspacePath", conv.WorkspacePath);
         cmd.Parameters.AddWithValue("$worktreePath", conv.WorktreePath);
         cmd.Parameters.AddWithValue("$branchName", conv.BranchName);
@@ -661,6 +666,7 @@ public sealed partial class AppDatabase
                     title = $title,
                     group_mode = $groupMode,
                     max_auto_hops = $maxAutoHops,
+                    require_stage_approval = $requireStageApproval,
                     workspace_path = $workspacePath,
                     worktree_path = $worktreePath,
                     branch_name = $branchName,
@@ -671,6 +677,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$title", conv.Title);
             cmd.Parameters.AddWithValue("$groupMode", conv.GroupMode);
             cmd.Parameters.AddWithValue("$maxAutoHops", conv.MaxAutoHops);
+            cmd.Parameters.AddWithValue("$requireStageApproval", conv.RequireStageApproval ? 1 : 0);
             cmd.Parameters.AddWithValue("$workspacePath", conv.WorkspacePath);
             cmd.Parameters.AddWithValue("$worktreePath", conv.WorktreePath);
             cmd.Parameters.AddWithValue("$branchName", conv.BranchName);
@@ -715,7 +722,8 @@ public sealed partial class AppDatabase
         WorktreePath = r.GetString(6),
         BranchName = r.GetString(7),
         CreatedAt = r.GetString(8),
-        UpdatedAt = r.GetString(9)
+        UpdatedAt = r.GetString(9),
+        RequireStageApproval = r.GetInt32(10) != 0
     };
 
     // ---- Members ----
@@ -1799,7 +1807,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = "SELECT 1 FROM app_settings WHERE key = $migration;";
         if (cmd.ExecuteScalar() is not null) return;
 
-        cmd.CommandText = "SELECT id, name, description, group_mode, use_worktree, roles_json, max_auto_hops FROM custom_presets WHERE id = $id COLLATE NOCASE;";
+        cmd.CommandText = "SELECT id, name, description, group_mode, use_worktree, roles_json, max_auto_hops, require_stage_approval FROM custom_presets WHERE id = $id COLLATE NOCASE;";
         cmd.Parameters.AddWithValue("$id", FullStackTeam.Id);
         TeamPreset? saved;
         using (var reader = cmd.ExecuteReader())
@@ -1816,7 +1824,7 @@ public sealed partial class AppDatabase
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id, name, description, group_mode, use_worktree, roles_json, max_auto_hops FROM custom_presets ORDER BY created_at DESC;";
+        cmd.CommandText = "SELECT id, name, description, group_mode, use_worktree, roles_json, max_auto_hops, require_stage_approval FROM custom_presets ORDER BY created_at DESC;";
         using var r = cmd.ExecuteReader();
         var list = new List<TeamPreset>();
         while (r.Read()) list.Add(ReadCustomPreset(r));
@@ -1842,7 +1850,8 @@ public sealed partial class AppDatabase
             UseWorktree: r.GetInt32(4) != 0,
             Roles: roles,
             IsCustom: true,
-            MaxAutoHops: AutoHopLimits.Normalize(r.GetInt32(6))
+            MaxAutoHops: AutoHopLimits.Normalize(r.GetInt32(6)),
+            RequireStageApproval: r.GetInt32(7) != 0
         );
     }
 
@@ -1893,15 +1902,16 @@ public sealed partial class AppDatabase
         using var cmd = conn.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            INSERT INTO custom_presets (id, name, description, group_mode, use_worktree, roles_json, max_auto_hops, created_at)
-            VALUES ($id, $name, $desc, $mode, $wt, $roles, $hops, $createdAt)
+            INSERT INTO custom_presets (id, name, description, group_mode, use_worktree, roles_json, max_auto_hops, require_stage_approval, created_at)
+            VALUES ($id, $name, $desc, $mode, $wt, $roles, $hops, $stageGate, $createdAt)
             ON CONFLICT DO UPDATE SET
                 name = excluded.name,
                 description = excluded.description,
                 group_mode = excluded.group_mode,
                 use_worktree = excluded.use_worktree,
                 roles_json = excluded.roles_json,
-                max_auto_hops = excluded.max_auto_hops;
+                max_auto_hops = excluded.max_auto_hops,
+                require_stage_approval = excluded.require_stage_approval;
             """;
         cmd.Parameters.AddWithValue("$id", saved.Id);
         cmd.Parameters.AddWithValue("$name", saved.Name.Trim());
@@ -1910,6 +1920,7 @@ public sealed partial class AppDatabase
         cmd.Parameters.AddWithValue("$wt", saved.UseWorktree ? 1 : 0);
         cmd.Parameters.AddWithValue("$roles", rolesJson);
         cmd.Parameters.AddWithValue("$hops", saved.MaxAutoHops);
+        cmd.Parameters.AddWithValue("$stageGate", saved.RequireStageApproval ? 1 : 0);
         cmd.Parameters.AddWithValue("$createdAt", DateTimeOffset.UtcNow.ToString("O"));
         cmd.ExecuteNonQuery();
         return saved;

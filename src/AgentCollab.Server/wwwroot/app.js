@@ -149,6 +149,8 @@ const state = {
     startupView: 'new',
     defaultGroupMode: 'mention',
     defaultMaxAutoHops: 3,
+    maxReworkLoops: 2,
+    defaultRequireStageApproval: false,
     defaultUseWorktree: false,
     accentGlow: true,
     compactMessages: false,
@@ -175,7 +177,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.4' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.41' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -3728,7 +3730,7 @@ function openCascadingModelPicker(cfg) {
   pop.style.top = `${top}px`;
 }
 
-function renderGroupRoomChrome({ title, groupMode, maxAutoHops, workspacePath, useWorktree, branchName, members, isDraft }) {
+function renderGroupRoomChrome({ title, groupMode, maxAutoHops, requireStageApproval, workspacePath, useWorktree, branchName, members, isDraft }) {
   const isLocked = isDraft ? false : isCurrentRoomWorkspaceLocked();
   if ($('groupBannerWsLabel')) $('groupBannerWsLabel').textContent = basename(workspacePath);
   if ($('groupBannerWsBtn')) {
@@ -3751,6 +3753,15 @@ function renderGroupRoomChrome({ title, groupMode, maxAutoHops, workspacePath, u
     btn.title = isDraft
       ? '点击切换是否基于 Git Worktree 独立分支开启此群聊'
       : (activeWt ? `当前运行在独立分支 ${branchName || 'Worktree'}` : '当前群聊运行在主工作区目录');
+  }
+  if ($('groupBannerStageGateBtn')) {
+    const gateBtn = $('groupBannerStageGateBtn');
+    const gateOn = !!(requireStageApproval ?? (isDraft ? state.draftRoom?.requireStageApproval : state.detail?.conversation?.requireStageApproval));
+    gateBtn.classList.toggle('active', gateOn);
+    gateBtn.textContent = gateOn ? '🚦 阶段确认: 开' : '🚦 阶段确认: 关';
+    gateBtn.title = gateOn
+      ? '已开启：规划/设计完成进入开发阶段前会暂停等待你的确认（点击可关闭）'
+      : '未开启：点击开启后会在进入编码开发阶段前暂停等待你的确认';
   }
   $('groupModeSelect').value = groupMode || 'mention';
   syncCustomSelect($('groupModeSelect'));
@@ -3841,6 +3852,7 @@ function renderDraftRoom() {
       title: draft.title,
       groupMode: draft.groupMode,
       maxAutoHops: draft.maxAutoHops,
+      requireStageApproval: !!draft.requireStageApproval,
       workspacePath: draft.workspacePath,
       useWorktree: draft.useWorktree,
       branchName: '',
@@ -3919,6 +3931,7 @@ function renderActiveConversation() {
       title: c.title,
       groupMode: c.groupMode,
       maxAutoHops: c.maxAutoHops,
+      requireStageApproval: !!c.requireStageApproval,
       workspacePath: c.workspacePath,
       useWorktree: !!c.worktreePath,
       branchName: c.branchName,
@@ -4789,20 +4802,88 @@ function getQueuedMessages() {
 function renderRemainingSteps() {
   const el = $('remainingSteps');
   const progress = state.detail?.progress;
-  const ids = progress?.stages?.flat() || [];
+  const stages = Array.isArray(progress?.stages) ? progress.stages : [];
+  const ids = stages.flat();
   el.hidden = !state.activeId || state.isRunning || !ids.length || state.detail?.conversation.kind !== 'group';
-  if (el.hidden) return;
-  const names = ids.map(id => state.detail.members.find(m => m.id === id)?.effectiveName || '已移除成员');
-  const reason = {limit:'已达轮次上限', failed:'执行失败', cancelled:'已取消', interrupted:'上次运行中断'}[progress.reason] || '已暂停';
-  const label = `${reason} · ${progress.replied.length} 位已回复，${ids.length} 项待执行 · ${names.join('、')}`;
-  el.innerHTML = `<div class="queued-strip-head"><span>${escapeHtml(label)}</span><button class="btn btn-primary btn-xs" type="button">继续剩余步骤</button></div>`;
-  const room = state.activeId;
-  el.querySelector('button').onclick = async e => {
-    const button = e.currentTarget;
-    button.disabled = true;
-    try { await api(`/api/conversations/${room}/resume?triggerId=${progress.triggerId}`, { method:'POST' }); }
-    finally { button.disabled = false; }
+  if (el.hidden) {
+    el.innerHTML = '';
+    return;
+  }
+
+  const members = state.detail?.members || [];
+  const firstStageIds = Array.isArray(stages[0]) ? stages[0] : ids;
+  const nextNames = firstStageIds.map((id) => {
+    const m = members.find((x) => x.id === id);
+    if (!m) return '已移除成员';
+    const handle = m.effectiveHandle || m.memberHandle || m.agentHandle;
+    return handle ? `${m.effectiveName} (@${handle})` : m.effectiveName;
+  });
+  const reasonMap = {
+    limit: { label: '⏸ 已达接力上限', cls: 'is-warn' },
+    rework_limit: { label: '🔁 连续返工熔断', cls: 'is-warn' },
+    stage_approval: { label: '🚦 等待阶段确认', cls: 'is-gate' },
+    failed: { label: '⚠ 执行失败', cls: 'is-warn' },
+    cancelled: { label: '⏹ 已取消', cls: '' },
+    interrupted: { label: '⚡ 上次运行中断', cls: 'is-warn' },
+    paused: { label: '⏸ 已暂停', cls: '' }
   };
+  const reasonMeta = reasonMap[progress.reason] || { label: '⏸ 已暂停', cls: '' };
+  const repliedCount = Array.isArray(progress.replied) ? progress.replied.length : 0;
+  const extraStages = Math.max(0, stages.length - 1);
+  const summaryParts = [
+    `${repliedCount} 位已回复`,
+    `下一棒：${nextNames.join('、')}`,
+    ...(extraStages > 0 ? [`后续 ${extraStages} 阶段`] : [])
+  ];
+  const mod = members.find((m) => m.isModerator && m.agentEnabled && m.agentInstalled)
+    || members.find((m) => m.agentEnabled && m.agentInstalled);
+  const canSummarize = !!mod && !(firstStageIds.length === 1 && firstStageIds[0] === mod.id);
+  const canAddHops = progress.reason === 'limit' && Number(state.detail?.conversation?.maxAutoHops) > 0;
+
+  let buttonsHtml = '';
+  if (progress.reason === 'stage_approval') {
+    buttonsHtml =
+      `<button class="btn btn-primary btn-xs" data-resume-mode="continue" type="button">✓ 批准并开始开发</button>` +
+      (canSummarize ? `<button class="btn btn-ghost btn-xs" data-resume-mode="summarize" type="button">跳过并让主持总结</button>` : '');
+  } else {
+    buttonsHtml =
+      `<button class="btn btn-secondary btn-xs" data-resume-mode="step" type="button">再放行 1 轮</button>` +
+      (canAddHops ? `<button class="btn btn-secondary btn-xs" data-resume-mode="add_hops" type="button">加 3 轮继续</button>` : '') +
+      `<button class="btn btn-primary btn-xs" data-resume-mode="continue" type="button">继续剩余步骤</button>` +
+      (canSummarize ? `<button class="btn btn-ghost btn-xs" data-resume-mode="summarize" type="button">跳过并让主持总结</button>` : '');
+  }
+
+  el.innerHTML =
+    `<div class="relay-control-bar">` +
+      `<div class="relay-control-meta">` +
+        `<span class="relay-reason-pill ${reasonMeta.cls}">${escapeHtml(reasonMeta.label)}</span>` +
+        `<span class="relay-summary-text">${escapeHtml(summaryParts.join(' · '))}</span>` +
+      `</div>` +
+      (progress.detail ? `<div class="relay-control-detail">${escapeHtml(progress.detail)}</div>` : '') +
+      `<div class="relay-control-actions">${buttonsHtml}</div>` +
+    `</div>`;
+
+  const room = state.activeId;
+  const allBtns = [...el.querySelectorAll('[data-resume-mode]')];
+  allBtns.forEach((btn) => {
+    btn.onclick = async () => {
+      const mode = btn.dataset.resumeMode || 'continue';
+      allBtns.forEach((b) => { b.disabled = true; });
+      try {
+        const extraParam = mode === 'add_hops' ? '&extraHops=3' : '';
+        const res = await api(`/api/conversations/${room}/resume?triggerId=${progress.triggerId}&mode=${encodeURIComponent(mode)}${extraParam}`, { method: 'POST' });
+        if (typeof res?.maxAutoHops === 'number' && state.detail?.conversation) {
+          state.detail.conversation.maxAutoHops = res.maxAutoHops;
+          setHopLimitSelectValue($('maxHopsSelect'), res.maxAutoHops);
+          if ($('groupBannerMeta')) {
+            $('groupBannerMeta').textContent = `${describeHopLimit(res.maxAutoHops)} · ${members.length} 位角色`;
+          }
+        }
+      } finally {
+        allBtns.forEach((b) => { b.disabled = false; });
+      }
+    };
+  });
 }
 
 function renderQueuedMessages() {
@@ -5438,7 +5519,10 @@ function renderMembersPane() {
       title: d.conversation.title,
       groupMode: d.conversation.groupMode,
       maxAutoHops: d.conversation.maxAutoHops,
+      requireStageApproval: !!d.conversation.requireStageApproval,
       workspacePath: d.conversation.workspacePath,
+      useWorktree: !!d.conversation.worktreePath,
+      branchName: d.conversation.branchName,
       members: d.members,
       isDraft: false
     });
@@ -6264,6 +6348,7 @@ function openCreateModal(kind, preferredWorkspace = null) {
   $('createGroupMode').value = state.settings.defaultGroupMode || 'mention';
   syncCustomSelect($('createGroupMode'));
   setHopLimitSelectValue($('createMaxHops'), state.settings.defaultMaxAutoHops ?? 3);
+  if ($('createStageApproval')) $('createStageApproval').checked = !!state.settings.defaultRequireStageApproval;
   $('createUseWorktree').checked = !!(state.heroUseWorktree ?? state.settings.defaultUseWorktree);
 
   if (kind === 'group') {
@@ -6294,6 +6379,7 @@ function applyTeamPreset(presetId) {
   $('createGroupMode').value = preset.GroupMode || preset.groupMode;
   syncCustomSelect($('createGroupMode'));
   setHopLimitSelectValue($('createMaxHops'), preset.maxAutoHops ?? state.settings.defaultMaxAutoHops ?? 3);
+  if ($('createStageApproval')) $('createStageApproval').checked = !!preset.requireStageApproval;
   $('createUseWorktree').checked = !!preset.useWorktree;
 
   renderRoleSlotsInto($('createMembersPicker'), 'create', preset.roles || [], { allowAutoAgent: false });
@@ -6513,6 +6599,11 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
   $('settingDefaultMode').value = s.defaultGroupMode || 'mention';
   syncCustomSelect($('settingDefaultMode'));
   setHopLimitSelectValue($('settingDefaultHops'), s.defaultMaxAutoHops ?? 3);
+  if ($('settingMaxReworkLoops')) {
+    $('settingMaxReworkLoops').value = String(s.maxReworkLoops ?? 2);
+    syncCustomSelect($('settingMaxReworkLoops'));
+  }
+  if ($('settingDefaultStageApproval')) $('settingDefaultStageApproval').checked = !!s.defaultRequireStageApproval;
   $('settingDefaultWorktree').checked = !!s.defaultUseWorktree;
 
   renderAgentManagerList();
@@ -6952,6 +7043,8 @@ async function saveSettingsFromModal() {
     sendOnEnter: $('settingSendOnEnter').checked,
     defaultGroupMode: $('settingDefaultMode').value,
     defaultMaxAutoHops: Number($('settingDefaultHops').value),
+    maxReworkLoops: Number($('settingMaxReworkLoops')?.value ?? 2),
+    defaultRequireStageApproval: !!$('settingDefaultStageApproval')?.checked,
     defaultUseWorktree: $('settingDefaultWorktree').checked,
     updateCheckIntervalSeconds,
     quickChatAgentIds: state.settings.quickChatAgentIds || []
@@ -7143,6 +7236,7 @@ async function savePresetFromCreateModal() {
       description: `${roles.length} 位成员 · ${MODE_LABELS[$('createGroupMode').value] || '自定义'}`,
       groupMode: $('createGroupMode').value,
       maxAutoHops: Number($('createMaxHops').value),
+      requireStageApproval: !!$('createStageApproval')?.checked,
       useWorktree: $('createUseWorktree').checked,
       roles
     })
@@ -7266,6 +7360,7 @@ async function duplicateTeamPreset(teamId, triggerBtn = null) {
       description: t.description || '',
       groupMode: t.groupMode || 'mention',
       maxAutoHops: Number(t.maxAutoHops ?? 3),
+      requireStageApproval: !!t.requireStageApproval,
       useWorktree: !!t.useWorktree,
       roles
     };
@@ -7377,6 +7472,7 @@ function resetTeamEditor() {
   $('teamEditDesc').value = '';
   $('teamEditMode').value = state.settings.defaultGroupMode || 'mention';
   $('teamEditWorktree').checked = !!state.settings.defaultUseWorktree;
+  if ($('teamEditStageApproval')) $('teamEditStageApproval').checked = !!state.settings.defaultRequireStageApproval;
   syncCustomSelect($('teamEditMode'));
   setHopLimitSelectValue($('teamEditHops'), state.settings.defaultMaxAutoHops ?? 3);
   renderTeamMembersEditor([]);
@@ -7391,6 +7487,7 @@ function loadTeamIntoEditor(team, cloneAsNew = false) {
   $('teamEditDesc').value = team.description || '';
   $('teamEditMode').value = team.groupMode || 'mention';
   $('teamEditWorktree').checked = !!team.useWorktree;
+  if ($('teamEditStageApproval')) $('teamEditStageApproval').checked = !!team.requireStageApproval;
   syncCustomSelect($('teamEditMode'));
   setHopLimitSelectValue($('teamEditHops'), team.maxAutoHops ?? 3);
   renderTeamMembersEditor(team.roles || []);
@@ -7412,6 +7509,7 @@ async function saveTeamFromEditor() {
     description: $('teamEditDesc').value.trim() || `${roles.length} 个角色 · ${MODE_LABELS[$('teamEditMode').value] || '协同'}`,
     groupMode: $('teamEditMode').value,
     maxAutoHops: Number($('teamEditHops').value ?? 3),
+    requireStageApproval: !!$('teamEditStageApproval')?.checked,
     useWorktree: $('teamEditWorktree').checked,
     roles
   };
@@ -7505,6 +7603,7 @@ function openTeamDraftRoom(teamId, { fromHero = false, preferredWorkspace = null
     description: team.description || '',
     groupMode: team.groupMode || 'mention',
     maxAutoHops: team.maxAutoHops ?? 3,
+    requireStageApproval: !!team.requireStageApproval,
     workspacePath: preferredWorkspace
       ? String(preferredWorkspace).trim()
       : (fromHero
@@ -8527,6 +8626,7 @@ async function sendFromComposer(textarea, sendMode = 'auto') {
             teamId: draft.teamId,
             groupMode: draft.groupMode || 'mention',
             maxAutoHops: draft.maxAutoHops ?? 3,
+            requireStageApproval: !!draft.requireStageApproval,
             workspacePath: draft.workspacePath || state.heroWorkspace || state.settings.defaultWorkspace,
             useWorktree: !!draft.useWorktree,
             members: draft.members.map((m) => ({
@@ -8876,6 +8976,20 @@ function bindEvents() {
       if (!state.draftRoom) return;
       state.draftRoom.useWorktree = !state.draftRoom.useWorktree;
       renderDraftRoom();
+    };
+  }
+  if ($('groupBannerStageGateBtn')) {
+    $('groupBannerStageGateBtn').onclick = async () => {
+      if (state.draftRoom) {
+        state.draftRoom.requireStageApproval = !state.draftRoom.requireStageApproval;
+        state.draftRoom.customized = true;
+        renderDraftRoom();
+        return;
+      }
+      if (!state.activeId || !state.detail?.conversation) return;
+      const next = !state.detail.conversation.requireStageApproval;
+      if (!await writeRoomPart('conversation', '', { method: 'PATCH', body: JSON.stringify({ requireStageApproval: next }) })) return;
+      renderActiveConversation();
     };
   }
   if ($('workspacePopover')) {
@@ -9831,6 +9945,7 @@ function bindEvents() {
         description: '',
         groupMode: $('createGroupMode').value,
         maxAutoHops: Number($('createMaxHops').value),
+        requireStageApproval: !!$('createStageApproval')?.checked,
         workspacePath: ws,
         useWorktree: useWt,
         members
@@ -10203,6 +10318,7 @@ function bindEvents() {
             title: state.detail.conversation.title,
             groupMode: state.detail.conversation.groupMode,
             maxAutoHops: state.detail.conversation.maxAutoHops,
+            requireStageApproval: !!state.detail.conversation.requireStageApproval,
             workspacePath: state.detail.conversation.workspacePath,
             useWorktree: !!state.detail.conversation.worktreePath,
             branchName: state.detail.conversation.branchName,
@@ -10611,6 +10727,7 @@ function bindEvents() {
             title: state.draftRoom.title,
             groupMode: state.draftRoom.groupMode,
             maxAutoHops: state.draftRoom.maxAutoHops,
+            requireStageApproval: !!state.draftRoom.requireStageApproval,
             workspacePath: state.draftRoom.workspacePath,
             useWorktree: state.draftRoom.useWorktree,
             branchName: '',
@@ -10664,6 +10781,7 @@ function bindEvents() {
           title: state.detail.conversation.title,
           groupMode: state.detail.conversation.groupMode,
           maxAutoHops: state.detail.conversation.maxAutoHops,
+          requireStageApproval: !!state.detail.conversation.requireStageApproval,
           workspacePath: state.detail.conversation.workspacePath,
           useWorktree: !!state.detail.conversation.worktreePath,
           branchName: state.detail.conversation.branchName,

@@ -25,7 +25,8 @@ public sealed record CreateConversationRequest(
     string WorkspacePath,
     bool UseWorktree = false,
     List<CreateMemberInput>? Members = null,
-    string? TeamId = null
+    string? TeamId = null,
+    bool? RequireStageApproval = null
 );
 
 public sealed record CreateMemberInput(
@@ -43,7 +44,8 @@ public sealed record UpdateConversationRequest(
     string? Title,
     string? GroupMode,
     int? MaxAutoHops,
-    string? WorkspacePath
+    string? WorkspacePath,
+    bool? RequireStageApproval = null
 );
 
 public sealed record AddMemberRequest(
@@ -88,8 +90,18 @@ public sealed record QueuedMessageDto(
     string? RecipientMemberId = null
 );
 
-public sealed record RunProgress(long TriggerId, long ParentId, int Hop, string Reason,
-    List<string> Replied, List<List<string>> Stages, bool Sequential = false);
+public sealed record RunProgress(
+    long TriggerId,
+    long ParentId,
+    int Hop,
+    string Reason,
+    List<string> Replied,
+    List<List<string>> Stages,
+    bool Sequential = false,
+    int ReworkCount = 0,
+    string? Detail = null,
+    int LastWorkStage = -1,
+    bool StageGateApproved = false);
 
 public sealed record UploadImageRequest(
     string DataUrl,
@@ -373,7 +385,8 @@ public sealed record CreatePresetRequest(
     string GroupMode,
     bool UseWorktree,
     List<PresetRoleTemplate> Roles,
-    int MaxAutoHops = 3
+    int MaxAutoHops = 3,
+    bool? RequireStageApproval = null
 );
 
 public sealed record LaunchTeamRequest(

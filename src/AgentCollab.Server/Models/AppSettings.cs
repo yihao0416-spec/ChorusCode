@@ -121,6 +121,8 @@ public sealed class AppSettings
     public string StartupView { get; set; } = StartupViews.New;
     public string DefaultGroupMode { get; set; } = GroupModes.Mention;
     public int DefaultMaxAutoHops { get; set; } = 3;
+    public int MaxReworkLoops { get; set; } = 2;
+    public bool DefaultRequireStageApproval { get; set; }
     public bool DefaultUseWorktree { get; set; }
     public bool AccentGlow { get; set; } = true;
     public bool CompactMessages { get; set; }
@@ -147,6 +149,8 @@ public sealed class AppSettings
         StartupView = StartupViews.Normalize(StartupView),
         DefaultGroupMode = GroupModes.IsValid(DefaultGroupMode) ? DefaultGroupMode : GroupModes.Mention,
         DefaultMaxAutoHops = AutoHopLimits.Normalize(DefaultMaxAutoHops),
+        MaxReworkLoops = MaxReworkLoops <= 0 ? 0 : Math.Clamp(MaxReworkLoops, 1, 10),
+        DefaultRequireStageApproval = DefaultRequireStageApproval,
         DefaultUseWorktree = DefaultUseWorktree,
         AccentGlow = AccentGlow,
         CompactMessages = CompactMessages,

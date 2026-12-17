@@ -264,4 +264,54 @@ public class GroupChatRoutingTests
         Assert.Contains("<<<NEXT: @frontend>>>", prompt);
         Assert.Contains("<<<PIPELINE: @frontend -> @qa>>>", prompt);
     }
+
+    [Fact]
+    public void BuildMemberPrompt_IncludesHopProgressFinalHopWarningAndReworkWarning()
+    {
+        var members = new List<ConversationMember>
+        {
+            new() { Id = "m_lead", AgentId = "agy", AgentName = "AGY", AgentHandle = "agy", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true },
+            new() { Id = "m_coder", AgentId = "codex", AgentName = "Codex", AgentHandle = "codex", RoleKey = "coder", DisplayName = "代码实现", MemberHandle = "coder" }
+        };
+        var conv = new Conversation { Id = "c1", Kind = ConversationKinds.Group, GroupMode = GroupModes.Moderator, MaxAutoHops = 4 };
+        var msg = new ChatMessage { Id = 1, SenderType = "user", Content = "完成修复" };
+
+        var nearEndPrompt = GroupChatOrchestrator.BuildMemberPrompt(
+            conv, members, members[1], [msg], freshSession: true,
+            currentHop: 3, maxAutoHops: 4, reworkCount: 2, maxReworkLoops: 2);
+
+        Assert.Contains("第 3 / 4 轮（剩余 1 轮自动接力）", nearEndPrompt);
+        Assert.Contains("已接近本轮自动接力上限", nearEndPrompt);
+        Assert.Contains("已发生 2 / 2 次返工打回", nearEndPrompt);
+
+        var unlimitedPrompt = GroupChatOrchestrator.BuildMemberPrompt(
+            conv, members, members[1], [msg], freshSession: true,
+            currentHop: 2, maxAutoHops: AutoHopLimits.Unlimited);
+
+        Assert.Contains("第 2 轮（接力无限制）", unlimitedPrompt);
+        Assert.DoesNotContain("已接近本轮自动接力上限", unlimitedPrompt);
+    }
+
+    [Fact]
+    public void ResolveFollowUpPlan_FuzzyRecoversCoderToFrontendBackendAndReportsUnresolvedHandle()
+    {
+        var members = new List<ConversationMember>
+        {
+            new() { Id = "m_lead", AgentId = "agy", AgentHandle = "agy", RoleKey = "lead", DisplayName = "主持分工", MemberHandle = "lead", IsModerator = true, AgentEnabled = true },
+            new() { Id = "m_fe", AgentId = "codex", AgentHandle = "codex", RoleKey = "frontend", DisplayName = "前端开发", MemberHandle = "frontend", AgentEnabled = true },
+            new() { Id = "m_be", AgentId = "codex", AgentHandle = "codex", RoleKey = "backend", DisplayName = "后端开发", MemberHandle = "backend", AgentEnabled = true }
+        };
+        var conv = new Conversation { Kind = ConversationKinds.Group, GroupMode = GroupModes.Moderator, MaxAutoHops = 6 };
+
+        var recovered = GroupChatRouter.ResolveFollowUpPlan(conv, members, "m_lead", "请开始开发\n<<<NEXT: @coder>>>", 1);
+        Assert.Single(recovered.Stages);
+        Assert.Equal(["m_fe", "m_be"], recovered.Stages[0].Select(m => m.Id).ToArray());
+        Assert.NotNull(recovered.FuzzyRecoveredNotes);
+        Assert.Contains("@coder → @frontend, @backend", recovered.FuzzyRecoveredNotes![0]);
+
+        var unknown = GroupChatRouter.ResolveFollowUpPlan(conv, members, "m_lead", "<<<NEXT: @ghost>>>", 1);
+        Assert.True(unknown.UsedStructuredDirective);
+        Assert.Empty(unknown.Stages);
+        Assert.Equal(["ghost"], unknown.UnresolvedTokens);
+    }
 }

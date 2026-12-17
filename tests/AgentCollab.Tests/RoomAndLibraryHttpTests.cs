@@ -131,6 +131,43 @@ public sealed class RoomAndLibraryHttpTests : IAsyncLifetime
         Assert.Equal(new[] { "lead", "coder", "coder", "reviewer" }, reloadedMembers.Select(m => m.RoleKey));
     }
 
+    [Fact]
+    public async Task RequireStageApprovalAndMaxReworkLoops_PersistAcrossSettingsPresetAndConversation()
+    {
+        var updatedSettings = new AppSettings
+        {
+            DefaultWorkspace = _directory,
+            MaxReworkLoops = 4,
+            DefaultRequireStageApproval = true
+        };
+        using var putSettings = await _client.PutAsJsonAsync("/api/settings", updatedSettings);
+        putSettings.EnsureSuccessStatusCode();
+        var loadedSettings = await _client.GetFromJsonAsync<AppSettings>("/api/settings");
+        Assert.Equal(4, loadedSettings!.MaxReworkLoops);
+        Assert.True(loadedSettings.DefaultRequireStageApproval);
+
+        var presetReq = new CreatePresetRequest(
+            "带阶段确认的团队", "", GroupModes.Moderator, false,
+            [new PresetRoleTemplate("", "", true, "available", RoleKey: "lead")],
+            MaxAutoHops: 5,
+            RequireStageApproval: true);
+        using var postPreset = await _client.PostAsJsonAsync("/api/presets", presetReq);
+        postPreset.EnsureSuccessStatusCode();
+        var savedPreset = await postPreset.Content.ReadFromJsonAsync<TeamPreset>();
+        Assert.True(savedPreset!.RequireStageApproval);
+
+        using var launchRes = await _client.PostAsJsonAsync($"/api/teams/{savedPreset.Id}/launch", new { workspacePath = _directory });
+        launchRes.EnsureSuccessStatusCode();
+        var detail = await launchRes.Content.ReadFromJsonAsync<ConversationDetailDto>();
+        Assert.True(detail!.Conversation.RequireStageApproval);
+
+        using var patchRes = await _client.PatchAsJsonAsync($"/api/conversations/{detail.Conversation.Id}", new { requireStageApproval = false });
+        patchRes.EnsureSuccessStatusCode();
+        var patched = await patchRes.Content.ReadFromJsonAsync<Conversation>();
+        Assert.False(patched!.RequireStageApproval);
+        Assert.False(new AppDatabase(_directory).GetConversation(detail.Conversation.Id)!.RequireStageApproval);
+    }
+
     public async Task DisposeAsync()
     {
         _client.Dispose();
