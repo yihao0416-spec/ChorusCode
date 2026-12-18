@@ -117,6 +117,24 @@ public class ReasoningEffortTests
     }
 
     [Fact]
+    public void ReasoningRetryRespectsTheEffectiveModelAndItsLowestEffort()
+    {
+        var agent = new AgentConfig { Id = "claude", Driver = AgentDriverType.Claude, DefaultModel = "custom" };
+        Assert.Equal("low", ReasoningEffortResolver.LowerEffortForRetry(agent, "medium"));
+        agent.AvailableModels = [new("custom", "Custom", "catalog", SupportedEfforts: ["xhigh", "high"])];
+        Assert.Equal("high", ReasoningEffortResolver.LowerEffortForRetry(agent, "max"));
+        Assert.Null(ReasoningEffortResolver.LowerEffortForRetry(agent, "medium"));
+        Assert.Null(ReasoningEffortResolver.LowerEffortForRetry(agent, "auto"));
+        var agy = new AgentConfig
+        {
+            Id = "antigravity", Driver = AgentDriverType.StreamJson, DefaultModel = "gemini-low",
+            AvailableModels = [new("gemini-low", "Low", "agy-cli"), new("gemini-max", "Max", "agy-cli")]
+        };
+        Assert.Null(ReasoningEffortResolver.LowerEffortForRetry(agy, "auto"));
+        Assert.Equal("low", ReasoningEffortResolver.LowerEffortForRetry(agy, "max"));
+    }
+
+    [Fact]
     public void CatalogKeepsEffortLevelsWhenTheDefaultIsDiscoveredFirst()
     {
         var models = CliModelDiscoveryService.ParseCodexModelsJson("""

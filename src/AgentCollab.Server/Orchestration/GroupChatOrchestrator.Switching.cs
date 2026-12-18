@@ -268,6 +268,7 @@ public sealed partial class GroupChatOrchestrator
             var reply = attempt.Reply;
             if (reply.Status != MessageStatuses.Error || ct.IsCancellationRequested || _switching.ContainsKey(conv.Id))
                 return reply;
+            if (ReasoningRetry.IsExhausted(attempt.Diagnostic) && !attempt.CanReplay) return reply;
             var resumed = !rebuildSession && !string.IsNullOrWhiteSpace(member.ProviderSessionId);
             var expired = resumed && IsMissingSession(attempt.Diagnostic);
             var rejectedSession = IsQuWorkSessionRejection(attempt.Diagnostic);

@@ -1333,7 +1333,7 @@ public sealed partial class GroupChatOrchestrator
 
         var redaction = CredentialRedactor.For(resolvedAgent);
         var carry = new StringBuilder();
-        await foreach (var rawEvent in driver.RunTurnAsync(runReq))
+        await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(runReq))
         {
             var evt = CredentialRedactor.Redact(rawEvent, redaction);
             if (evt.Kind == AgentEventKind.TextDelta && !string.IsNullOrEmpty(evt.Text))
@@ -2039,13 +2039,13 @@ public sealed partial class GroupChatOrchestrator
         var sawToolSinceLastText = false;
         try
         {
-            await foreach (var rawEvent in driver.RunTurnAsync(runReq))
+            await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(runReq, () => _switching.ContainsKey(conv.Id)))
             {
                 var evt = CredentialRedactor.Redact(rawEvent, redaction);
                 if (evt.Kind is AgentEventKind.Error or AgentEventKind.TurnCompleted)
                 {
                     costKnown |= evt.CostUsd.HasValue;
-                    estimated = !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
+                    estimated = evt.UsageEstimated || !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
                 }
                 switch (evt.Kind)
                 {

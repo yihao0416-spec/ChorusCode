@@ -187,7 +187,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.47' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.48' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -4396,6 +4396,9 @@ function buildLiveActivityHtml(m, tools) {
     phaseCls = `phase-${cl.cat}`;
     phaseLabel = `${cl.icon} 正在${cl.verb}`;
     detail = cl.target;
+  } else if (info.phase === 'reasoning_retry') {
+    phaseLabel = '正在降低思考强度重试';
+    detail = '推理用完了输出额度，仅本轮调整';
   } else if (info.phase === 'thinking') {
     phaseCls = 'phase-thinking';
     phaseLabel = '🧠 正在深度思考';

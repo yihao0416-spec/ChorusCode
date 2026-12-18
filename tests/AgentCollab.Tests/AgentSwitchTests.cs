@@ -1405,6 +1405,146 @@ public sealed class AgentSwitchTests
         finally { TryDelete(root); }
     }
 
+    private const string EmptyReasoningError = "API Error: agent2api: an empty reply (the model answered nothing; try again) — " +
+        "cut at its length, the whole output spent on reasoning (the request's limit was 100000 tokens: raise max_tokens in the agent, or ask for less reasoning)";
+
+    [Fact]
+    public async Task EmptyReasoningReplyRetriesOnceAtLowerEffortAndKeepsSessionAndDefaults()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-reasoning-reply-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Claude Code", "claude"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA, ReasoningEffortOverride = "max" });
+            db.UpdateMemberRuntime("role", providerSessionId: "old-session");
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return requests.Count == 1 ? ClaudeRejectionEvents(EmptyReasoningError) : ReplyEvents("old-session", "recovered");
+            }));
+            await SendAndWaitAsync(orch, db, room.Id, "KEEP-TASK", () => !requests.IsEmpty);
+            var reply = Assert.Single(db.GetMessages(room.Id), m => m.SenderType == "agent");
+            Assert.Equal("recovered", reply.Content);
+            Assert.Equal(MessageStatuses.Completed, reply.Status);
+            Assert.Equal(2, requests.Count);
+            Assert.Equal("max", requests.First().ReasoningEffort);
+            Assert.Equal("medium", requests.Last().ReasoningEffort);
+            Assert.Equal(requests.First().Prompt, requests.Last().Prompt);
+            Assert.Equal("old-session", requests.Last().ProviderSessionId);
+            Assert.Equal("max", db.GetMember("role")!.ReasoningEffortOverride);
+            await SendAndWaitAsync(orch, db, room.Id, "NEXT-TURN", () => requests.Count > 2);
+            Assert.Equal("max", requests.Last().ReasoningEffort);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData("partial")]
+    [InlineData("tool")]
+    [InlineData("lowest")]
+    [InlineData("plain-error")]
+    [InlineData("exhausted-twice")]
+    public async Task EmptyReasoningReplyAvoidsUnsafeOrRepeatedRequests(string scenario)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-reasoning-guard-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Claude Code", "claude"));
+            var effort = scenario == "lowest" ? "low" : "max";
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA, ReasoningEffortOverride = effort });
+            var error = scenario == "plain-error" ? "API Error: agent2api: an empty reply (try again)" : EmptyReasoningError;
+            var attempts = 0;
+            async IAsyncEnumerable<AgentStreamEvent> Fail()
+            {
+                attempts++;
+                if (scenario == "partial") yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "partial work");
+                if (scenario == "tool")
+                {
+                    yield return new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: "edit", ToolName: "Edit");
+                    yield return new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: "edit", ToolOutput: "done");
+                }
+                await foreach (var evt in ClaudeRejectionEvents(error)) yield return evt;
+            }
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(_ => Fail()));
+            await SendAndWaitAsync(orch, db, room.Id, "work", () => attempts > 0);
+            Assert.Equal(scenario == "exhausted-twice" ? 2 : 1, attempts);
+            var last = Assert.Single(db.GetMessages(room.Id), m => m.SenderType == "agent");
+            Assert.Equal(MessageStatuses.Error, last.Status);
+            Assert.Equal(1, last.Content.Split(error).Length - 1);
+            if (scenario == "partial") Assert.Contains("partial work", last.Content);
+            if (scenario == "tool") Assert.Contains("Edit", last.ToolCallsJson);
+            if (scenario == "exhausted-twice") Assert.Contains("重试一次", last.Content);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task EmptyReasoningReplyDoesNotRestartWhenStoppedOrSwitching()
+    {
+        foreach (var cancel in new[] { false, true })
+        {
+            using var stop = new CancellationTokenSource();
+            var request = new AgentRunRequest("room", Agent(AgentA, "Claude Code", "claude"), "work", ".", null, stop.Token, ReasoningEffort: "max");
+            var calls = 0;
+            var switching = false;
+            var driver = new CallbackDriver(_ =>
+            {
+                calls++;
+                return ClaudeRejectionEvents(EmptyReasoningError);
+            });
+            var observed = new List<AgentEventKind>();
+            try
+            {
+                await foreach (var evt in driver.RunWithReasoningRetryAsync(request, () => switching))
+                {
+                    observed.Add(evt.Kind);
+                    if (evt.Kind != AgentEventKind.Phase) continue;
+                    if (cancel) stop.Cancel();
+                    else switching = true;
+                }
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            Assert.Contains(AgentEventKind.Phase, observed);
+            Assert.DoesNotContain(AgentEventKind.TurnCompleted, observed);
+            if (!cancel) Assert.Contains(AgentEventKind.Error, observed);
+            Assert.Equal(1, calls);
+        }
+    }
+
+    [Fact]
+    public async Task EmptyReasoningReplyCombinesUsageButOmitsStreamedDiagnostic()
+    {
+        var agent = Agent(AgentA, "Claude Code", "claude");
+        var request = new AgentRunRequest("room", agent, "work", ".", null, CancellationToken.None);
+        var calls = 0;
+        async IAsyncEnumerable<AgentStreamEvent> Run(AgentRunRequest turn)
+        {
+            await Task.Yield();
+            if (++calls == 1)
+            {
+                yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: "thinking");
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: EmptyReasoningError[..3]);
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: EmptyReasoningError[3..]);
+                yield return new AgentStreamEvent(AgentEventKind.Error, Text: EmptyReasoningError, InputTokens: 40, OutputTokens: 100000, CostUsd: 2);
+                yield break;
+            }
+            Assert.Equal("medium", turn.ReasoningEffort);
+            yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "answer");
+            yield return new AgentStreamEvent(AgentEventKind.TurnCompleted, InputTokens: 42, OutputTokens: 80, CostUsd: 0.5);
+        }
+        var events = new List<AgentStreamEvent>();
+        await foreach (var evt in new CallbackDriver(Run).RunWithReasoningRetryAsync(request)) events.Add(evt);
+        Assert.Equal(2, calls);
+        Assert.Equal("answer", Assert.Single(events, e => e.Kind == AgentEventKind.TextDelta).Text);
+        Assert.Single(events, e => e.Kind == AgentEventKind.Phase);
+        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.Error);
+        var terminal = Assert.Single(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Equal(82, terminal.InputTokens);
+        Assert.Equal(100080, terminal.OutputTokens);
+        Assert.Equal(2.5, terminal.CostUsd);
+    }
+
     private const string QuWorkError = "API Error: 400 agent2api: QuWork 未接受本次请求 (HTTP 400, quwork_upstream)\n\n" +
         "If other sessions work and this one keeps failing, start a new session.";
 
@@ -1453,6 +1593,51 @@ public sealed class AgentSwitchTests
         foreach (var row in new object[] { assistant, result })
             foreach (var evt in ClaudeCliDriver.ParseLine(System.Text.Json.JsonSerializer.Serialize(row), ref text, ref thinking))
                 yield return evt;
+    }
+
+    [Fact]
+    public async Task EmptyReasoningClaudeProcessLowersEffortOnSameSession()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory("chorus-reasoning-cli-").FullName;
+        try
+        {
+            var agent = Agent(AgentA, "Claude Code", "claude");
+            agent.CommandPath = Path.Combine(root, "claude.cmd");
+            var diagnostic = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                type = "result", is_error = true, result = EmptyReasoningError, session_id = "active",
+                usage = new { input_tokens = 50, output_tokens = 100000 }
+            });
+            await File.WriteAllTextAsync(Path.Combine(root, "failure.json"), diagnostic + "\r\n");
+            await File.WriteAllTextAsync(agent.CommandPath, """
+                @echo off
+                echo %*>> "%~dp0calls.txt"
+                findstr /C:"CLI-TASK" >nul || exit /b 3
+                if exist "%~dp0first" goto retry
+                echo first> "%~dp0first"
+                type "%~dp0failure.json"
+                exit /b 1
+                :retry
+                echo {"type":"result","is_error":false,"result":"done","session_id":"active","usage":{"input_tokens":51,"output_tokens":20}}
+                """);
+            var db = CreateDatabase(root, out var room, agent);
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA, ReasoningEffortOverride = "max" });
+            db.UpdateMemberRuntime("role", providerSessionId: "active");
+            var orch = CreateOrchestrator(db, root, new ClaudeCliDriver());
+            await orch.HandleUserMessageAsync(room.Id, "CLI-TASK");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id), TimeSpan.FromSeconds(25));
+            var calls = await File.ReadAllLinesAsync(Path.Combine(root, "calls.txt"));
+            Assert.Equal(2, calls.Length);
+            Assert.All(calls, call => Assert.Contains("--resume active", call));
+            Assert.Contains("--effort max", calls[0]);
+            Assert.Contains("--effort medium", calls[1]);
+            var reply = Assert.Single(db.GetMessages(room.Id), m => m.SenderType == "agent");
+            Assert.Equal("done", reply.Content);
+            Assert.Equal(101, reply.InputTokens);
+            Assert.Equal(100020, reply.OutputTokens);
+        }
+        finally { TryDelete(root); }
     }
 
     [Fact]

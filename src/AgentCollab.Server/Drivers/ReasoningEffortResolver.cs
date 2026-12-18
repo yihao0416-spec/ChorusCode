@@ -92,6 +92,25 @@ public static class ReasoningEffortResolver
         return ReasoningEfforts.Auto;
     }
 
+    internal static string? LowerEffortForRetry(AgentConfig agent, string? requestedEffort)
+    {
+        var plan = ResolveForAgent(agent, requestedEffort);
+        var current = plan.EffortFlag;
+        if (current == null && agent.BorrowedProvider == null && GenericStreamJsonDriver.IsAntigravity(agent))
+        {
+            var model = string.IsNullOrWhiteSpace(agent.DefaultModel) ? agent.CliDefaultModel : agent.DefaultModel;
+            current = SplitTrailingEffortTag(model).EmbeddedEffort;
+        }
+
+        // Auto has no known ceiling. Only try an explicit, moderate or lower setting in that case.
+        var ceiling = ReasoningEfforts.RankOf(current ?? ReasoningEfforts.High);
+        var lower = plan.SupportedLevels.Select(ReasoningEfforts.Normalize)
+            .Where(level => level != ReasoningEfforts.Auto && ReasoningEfforts.RankOf(level) < ceiling)
+            .OrderBy(ReasoningEfforts.RankOf).ToList();
+        return lower.LastOrDefault(level => ReasoningEfforts.RankOf(level) <= ReasoningEfforts.RankOf(ReasoningEfforts.Medium))
+            ?? lower.FirstOrDefault();
+    }
+
     public static ResolvedReasoningPlan ResolveForAgent(AgentConfig agent, string? requestedEffort)
     {
         var normReq = ReasoningEfforts.Normalize(requestedEffort);

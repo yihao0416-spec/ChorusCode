@@ -140,7 +140,10 @@ public sealed record AgentStreamEvent(
     double? CostUsd = null,
     int? InputTokens = null,
     int? OutputTokens = null
-);
+)
+{
+    internal bool UsageEstimated { get; init; }
+}
 
 public sealed record AgentRunRequest(
     string ConversationId,

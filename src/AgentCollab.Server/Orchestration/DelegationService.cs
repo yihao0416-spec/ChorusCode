@@ -365,7 +365,7 @@ public sealed partial class DelegationService
                 ReasoningEffort: ReasoningEffortResolver.ResolveEffectiveRequestedEffort(appSettings, agent, null)
             );
 
-            await foreach (var rawEvent in driver.RunTurnAsync(req))
+            await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(req))
             {
                 var evt = CredentialRedactor.Redact(rawEvent, redaction);
                 switch (evt.Kind)
@@ -373,6 +373,9 @@ public sealed partial class DelegationService
                     case AgentEventKind.SessionStarted when !string.IsNullOrEmpty(evt.SessionId):
                         sessionId = evt.SessionId;
                         _db.UpdateMemberRuntime(childMember.Id, providerSessionId: sessionId);
+                        break;
+                    case AgentEventKind.Phase when evt.Text == ReasoningRetry.Phase:
+                        _bus.Publish(childConv.Id, "agent_phase", new { messageId = agentMsg.Id, phase = evt.Text });
                         break;
                     case AgentEventKind.TextDelta when !string.IsNullOrEmpty(evt.Text):
                         firstTokenMs ??= sw.ElapsedMilliseconds;
@@ -413,14 +416,14 @@ public sealed partial class DelegationService
                         break;
                     case AgentEventKind.TurnCompleted:
                         costKnown = evt.CostUsd.HasValue;
-                        estimated = !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
+                        estimated = evt.UsageEstimated || !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
                         if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
                         if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
                         if (evt.OutputTokens.HasValue) outputTokens = evt.OutputTokens.Value;
                         break;
                     case AgentEventKind.Error:
                         costKnown = evt.CostUsd.HasValue;
-                        estimated = !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
+                        estimated = evt.UsageEstimated || !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
                         errText = evt.Text ?? "执行失败";
                         if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
                         if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
