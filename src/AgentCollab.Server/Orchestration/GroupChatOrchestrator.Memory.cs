@@ -953,7 +953,9 @@ public sealed partial class GroupChatOrchestrator
         if (maxChars <= 0 || string.IsNullOrEmpty(text)) return string.Empty;
         if (text.Length <= maxChars) return text;
         if (maxChars == 1) return "…";
-        return text[..(maxChars - 1)].TrimEnd() + "…";
+        var end = maxChars - 1;
+        if (char.IsHighSurrogate(text[end - 1])) end--;
+        return text[..end].TrimEnd() + "…";
     }
 
     private static string OneLineMemoryText(string? text, int maxChars)

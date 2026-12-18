@@ -1279,6 +1279,154 @@ public sealed class AgentSwitchTests
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LongHistoryKeepsCurrentInstructionPinsAndRecentWorkWithinBudget(bool newMember, bool nativeSession)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-history-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, newMember ? ConversationKinds.Group : ConversationKinds.Direct,
+                GroupModes.Mention, Agent(AgentA, "Alpha", "alpha"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            var pin = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "PIN-DECISION" });
+            db.SetPin(room.Id, pin.Id, true);
+            for (var i = 0; i < 40; i++)
+                db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Content = $"answer-{i}:" + new string('文', 4000) });
+            if (!newMember)
+                db.UpdateMemberRuntime("role", providerSessionId: nativeSession ? "session" : null,
+                    lastSeenMessageId: db.GetMessages(room.Id).Last().Id);
+
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ReplyEvents(null, "done");
+            }));
+            var instruction = "START" + new string('字', 17000) + "END-OF-INSTRUCTION";
+            await orch.HandleUserMessageAsync(room.Id, instruction, recipientMemberId: newMember ? "role" : null);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var run = Assert.Single(requests);
+            if (nativeSession) Assert.Equal(instruction, run.Prompt);
+            var prompt = nativeSession ? Assert.IsType<string>(run.FreshSessionPrompt) : run.Prompt;
+            Assert.InRange(prompt.Length, instruction.Length, instruction.Length + 14000);
+            Assert.Contains(instruction, prompt);
+            Assert.Contains("PIN-DECISION", prompt);
+            Assert.Contains("answer-39:", prompt);
+            Assert.DoesNotContain("answer-0:", prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task AttachmentPreviewsShareBudgetAndOnlyCurrentTurnIncludesContents()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-attachment-budget-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Alpha", "alpha"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ReplyEvents(null, "done");
+            }));
+            var bytes = System.Text.Encoding.UTF8.GetBytes("PREVIEW-LONG-LINE" + new string('x', 180000));
+            var ws = new WorkspaceToolService(root);
+            var first = await ws.SaveBase64FileAsync(Convert.ToBase64String(bytes), "first.txt");
+            var second = await ws.SaveBase64FileAsync(Convert.ToBase64String(bytes), "second.txt");
+            await orch.HandleUserMessageAsync(room.Id, "看附件", attachments: [first, second]);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            await SendAndWaitAsync(orch, db, room.Id, "继续", () => requests.Count == 2);
+            var initial = requests.First().Prompt;
+            Assert.InRange(initial.Length, 1, 8100);
+            Assert.Contains("PREVIEW-LONG-LINE", initial);
+            Assert.Contains(first.LocalPath, initial);
+            Assert.Contains(second.LocalPath, initial);
+            Assert.DoesNotContain("PREVIEW-LONG-LINE", requests.Last().Prompt);
+            Assert.Contains("first.txt", requests.Last().Prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData(null, 2)]
+    [InlineData("partial reply", 1)]
+    [InlineData("[错误] diagnostic in real output", 1)]
+    public async Task ContextErrorRetriesOnceWithShorterHistoryAndCompleteInstruction(string? partial, int attempts)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-context-retry-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Alpha", "alpha"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            for (var i = 0; i < 12; i++)
+                db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Content = new string('文', 3000) });
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ErrorEvents(null, "内容太长了，请精简输入或开启新对话", partial);
+            }));
+            var instruction = new string('字', 3000) + "IMPORTANT-TAIL";
+            await SendAndWaitAsync(orch, db, room.Id, instruction, () => !requests.IsEmpty);
+            Assert.Equal(attempts, requests.Count);
+            if (partial == null)
+            {
+                Assert.True(requests.Last().Prompt.Length < requests.First().Prompt.Length);
+                Assert.Contains(instruction, requests.Last().Prompt);
+            }
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task ContextErrorDoesNotSendALargerRetryWhenNoSessionOrHistoryCanBeReduced()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-context-input-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Alpha", "alpha"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ErrorEvents(null, "内容太长了，请精简输入或开启新对话");
+            }));
+            var instruction = new string('字', 30000) + "IMPORTANT-TAIL";
+            await SendAndWaitAsync(orch, db, room.Id, instruction, () => !requests.IsEmpty);
+            Assert.Equal(instruction, Assert.Single(requests).Prompt);
+            Assert.Equal(AgentFailover.Context, db.GetMessages(room.Id).Last(m => m.SenderType == "agent").FailureKind);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task CompactBoundsLongPinnedMessagesAndKeepsTheLatestWork()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-pin-budget-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Alpha", "alpha"));
+            var pin = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "PIN-DECISION" + new string('字', 80000) });
+            db.SetPin(room.Id, pin.Id, true);
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Content = "LATEST-RESULT" });
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(_ => ReplyEvents(null, "done")));
+            var compact = await orch.ExecuteSlashCommandAsync(room.Id, "/compact");
+            Assert.True(compact.Ok);
+            var digest = compact.SystemMessage!.Content;
+            Assert.InRange(digest.Length, 1, 5000);
+            Assert.Contains("PIN-DECISION", digest);
+            Assert.Contains("LATEST-RESULT", digest);
+            Assert.Equal(pin.Content, db.GetMessage(pin.Id)!.Content);
+        }
+        finally { TryDelete(root); }
+    }
+
     private static AppDatabase CreateDatabase(string root, out Conversation room, params AgentConfig[] agents) =>
         CreateDatabase(root, out room, ConversationKinds.Direct, GroupModes.Mention, agents);
 

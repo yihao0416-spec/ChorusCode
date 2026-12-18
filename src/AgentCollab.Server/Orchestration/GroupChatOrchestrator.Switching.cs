@@ -257,23 +257,24 @@ public sealed partial class GroupChatOrchestrator
         string? extraSystemDirective = null, string? temporarySummary = null)
     {
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { member.AgentId };
-        var compact = false;
+        MemberAttempt? compactAfter = null;
         var rebuildSession = false;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            var reply = await RunMemberAttemptAsync(conv, allMembers, member, hopDepth, parentMessageId, ct,
-                temporaryProvider, advance, progressSnapshot, extraSystemDirective, temporarySummary, compact, rebuildSession);
-            if (reply?.Status != MessageStatuses.Error || ct.IsCancellationRequested || _switching.ContainsKey(conv.Id))
+            var attempt = await RunMemberAttemptAsync(conv, allMembers, member, hopDepth, parentMessageId, ct,
+                temporaryProvider, advance, progressSnapshot, extraSystemDirective, temporarySummary, compactAfter, rebuildSession);
+            if (attempt == null) return null;
+            var reply = attempt.Reply;
+            if (reply.Status != MessageStatuses.Error || ct.IsCancellationRequested || _switching.ContainsKey(conv.Id))
                 return reply;
             // Never blindly repeat a turn which stopped while a tool was in flight.
             if (ParseMemoryToolCalls(reply.ToolCallsJson).Any(t => t.Status is not ("completed" or "error"))) return reply;
-            var canReplay = reply.ToolCallsJson == "[]" && reply.Content.StartsWith("[错误] ", StringComparison.Ordinal);
             var expired = !rebuildSession && !string.IsNullOrWhiteSpace(member.ProviderSessionId) && IsMissingSession(reply.Content);
-            if (canReplay && (expired || (!compact && reply.FailureKind == AgentFailover.Context)))
+            if (attempt.CanReplay && (expired || (compactAfter == null && reply.FailureKind == AgentFailover.Context)))
             {
                 rebuildSession = true;
-                compact |= !expired;
+                if (!expired) compactAfter = attempt;
                 if (!temporaryProvider)
                 {
                     _db.UpdateMemberRuntime(member.Id, clearSession: true);
@@ -307,7 +308,7 @@ public sealed partial class GroupChatOrchestrator
             member = ApplySwitch(conv, member, target, new AgentSwitchRequest(target.Id, Mode: "continue", Summary: pending?.Summary),
                 reply.Id, reply.FailureKind);
             allMembers = _db.GetMembers(conv.Id);
-            compact = false;
+            compactAfter = null;
             rebuildSession = false;
         }
     }
@@ -344,7 +345,6 @@ public sealed partial class GroupChatOrchestrator
         if (task != null)
         {
             history.RemoveAll(m => m.Id == task.Id);
-            task.Content = ClampMemoryText(task.Content, compact ? 2400 : 16000);
             history.Add(task);
             if (parent != null && parent.ConversationId == conv.Id && parent.SenderType == "agent" && parent.Id > task.Id)
             {
@@ -369,7 +369,7 @@ public sealed partial class GroupChatOrchestrator
                 .Select(a => a.LocalPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (System.Text.RegularExpressions.Match match in FileTagRegex().Matches(task.Content))
                 if (paths.Count < 10) paths.Add(match.Groups[1].Value);
-            var ext = ClampMemoryText(BuildAttachmentPromptContext(workDir, paths, files), compact ? 1000 : 8000);
+            var ext = BuildAttachmentPromptContext(workDir, paths, files, compact ? 1000 : AttachmentPromptChars);
             if (ext.Length > 0) extensions[task.Id] = ext;
         }
         var prompt = BuildMemberPrompt(conv, members, member, history, extensions, rules, freshSession: true,

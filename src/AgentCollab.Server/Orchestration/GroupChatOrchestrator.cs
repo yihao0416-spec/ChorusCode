@@ -704,18 +704,12 @@ public sealed partial class GroupChatOrchestrator
         return userMsg;
     }
 
-    private string BuildAttachmentPromptContext(string workDir, HashSet<string> filePaths, List<AttachmentRef> attachments)
+    private const int AttachmentPromptChars = 8000;
+
+    private string BuildAttachmentPromptContext(string workDir, HashSet<string> filePaths, List<AttachmentRef> attachments,
+        int maxChars = AttachmentPromptChars)
     {
         var sb = new StringBuilder();
-        foreach (var rel in filePaths)
-        {
-            var snippet = _workspaceTools.ReadFileContextSnippet(workDir, rel);
-            if (!string.IsNullOrEmpty(snippet))
-            {
-                sb.AppendLine(snippet);
-                sb.AppendLine();
-            }
-        }
         var imgs = attachments.Where(a => a.Kind == "image" && File.Exists(a.LocalPath)).ToList();
         if (imgs.Count > 0)
         {
@@ -728,10 +722,25 @@ public sealed partial class GroupChatOrchestrator
             a.Kind == "file" &&
             !string.IsNullOrWhiteSpace(a.LocalPath) &&
             Path.IsPathRooted(a.LocalPath) &&
-            File.Exists(a.LocalPath)).ToList();
+            File.Exists(a.LocalPath) && !filePaths.Contains(a.FileName) && !filePaths.Contains(a.LocalPath)).ToList();
+
+        // List every path before previews so one long line cannot hide the other files.
+        foreach (var rel in filePaths)
+            sb.AppendLine($"- 工作区文件或目录: `{rel}`");
+        foreach (var fileAtt in uploadedFiles)
+            sb.AppendLine($"- 附带文件 {fileAtt.FileName}: `{fileAtt.LocalPath}`");
+
+        var count = filePaths.Count + uploadedFiles.Count;
+        var previewChars = count == 0 ? 0 : (maxChars - sb.Length) / count;
+        if (previewChars < 100) return ClampMemoryText(sb.ToString().Trim(), maxChars);
+        foreach (var rel in filePaths)
+        {
+            var snippet = _workspaceTools.ReadFileContextSnippet(workDir, rel, maxChars: previewChars);
+            if (!string.IsNullOrEmpty(snippet))
+                sb.AppendLine(ClampMemoryText(snippet, previewChars - Environment.NewLine.Length));
+        }
         foreach (var fileAtt in uploadedFiles)
         {
-            if (filePaths.Contains(fileAtt.FileName) || filePaths.Contains(fileAtt.LocalPath)) continue;
             try
             {
                 var info = new FileInfo(fileAtt.LocalPath);
@@ -740,21 +749,19 @@ public sealed partial class GroupChatOrchestrator
                     var textContent = File.ReadAllText(fileAtt.LocalPath, Encoding.UTF8);
                     if (!textContent.Contains('\0'))
                     {
-                        var snippetLines = textContent.Split('\n').Take(220);
                         var ext = Path.GetExtension(fileAtt.FileName).TrimStart('.');
-                        sb.AppendLine($"### 附带文件 `{fileAtt.FileName}` (路径: `{fileAtt.LocalPath}`)");
-                        sb.AppendLine($"```{ext}");
-                        sb.AppendLine(string.Join("\n", snippetLines).TrimEnd());
-                        sb.AppendLine("```");
-                        sb.AppendLine();
-                        continue;
+                        var header = $"### 附带文件 `{fileAtt.FileName}`\n```{ext}\n";
+                        const string footer = "\n```\n";
+                        var remaining = previewChars - header.Length - footer.Length;
+                        if (remaining <= 0) continue;
+                        var snippet = ClampMemoryText(textContent, remaining);
+                        sb.Append(header).Append(string.Join("\n", snippet.Split('\n').Take(220)).TrimEnd()).Append(footer);
                     }
                 }
             }
             catch { }
-            sb.AppendLine($"- 附带文件 {fileAtt.FileName}: `{fileAtt.LocalPath}`");
         }
-        return sb.ToString().Trim();
+        return ClampMemoryText(sb.ToString().Trim(), maxChars);
     }
 
     public Task RetryAgentMessageAsync(string conversationId, long failedMessageId, string? agentId = null, string? model = null)
@@ -1190,11 +1197,12 @@ public sealed partial class GroupChatOrchestrator
                 var pins = _db.GetPins(conversationId);
                 var lastReset = msgs.FindLastIndex(m => m.SenderType == "system" && m.SenderName == "新会话上下文");
                 var relevant = msgs.Skip(lastReset + 1).Where(m => m.SenderType != "system").ToList();
-                var recentLines = relevant.Where(m => pins.Contains(m.Id)).Select(m => $"- 固定 · **{m.SenderName}**: {m.Content}")
+                var recentLines = relevant.Where(m => pins.Contains(m.Id)).TakeLast(NormalMemoryBudget.MaxPins)
+                    .Select(m => $"- 固定 · **{m.SenderName}**: {ClampMemoryText(m.Content, 600)}")
                     .Concat(relevant.Where(m => !pins.Contains(m.Id)).TakeLast(6)
-                    .Select(m => $"- **{m.SenderName}**: {(m.Content.Length > 160 ? m.Content[..160] + "..." : m.Content)}")).ToList();
+                    .Select(m => $"- **{m.SenderName}**: {ClampMemoryText(m.Content, 160)}")).ToList();
                 var digest = recentLines.Count > 0
-                    ? "**上下文已压缩摘要**（CLI Session 已重建，以下要点将延续到下一轮）：\n" + string.Join("\n", recentLines)
+                    ? "**上下文已压缩摘要**（CLI Session 已重建，以下要点将延续到下一轮）：\n" + JoinMemoryLines(recentLines, NormalMemoryBudget.SummaryChars)
                     : "上下文已压缩。";
                 var sys = InsertAndPublishSystem(conversationId, "上下文压缩 (/compact)", digest);
                 return (true, "已完成上下文压缩。", sys);
@@ -1850,7 +1858,9 @@ public sealed partial class GroupChatOrchestrator
         }
     }
 
-    private async Task<ChatMessage?> RunMemberAttemptAsync(
+    private sealed record MemberAttempt(ChatMessage Reply, bool CanReplay, int? FreshPromptLength);
+
+    private async Task<MemberAttempt?> RunMemberAttemptAsync(
         Conversation conv,
         IReadOnlyList<ConversationMember> allMembers,
         ConversationMember member,
@@ -1862,7 +1872,7 @@ public sealed partial class GroupChatOrchestrator
         RunProgress? progressSnapshot,
         string? extraSystemDirective,
         string? temporarySummary,
-        bool compact, bool rebuildSession)
+        MemberAttempt? compactAfter, bool rebuildSession)
     {
         var agent = _db.GetAgent(member.AgentId);
         if (agent is not null && agent.Driver == AgentDriverType.OpenAiCompatible)
@@ -1905,39 +1915,56 @@ public sealed partial class GroupChatOrchestrator
         }
 
         var pending = temporaryProvider ? null : _db.GetPendingTransfer(member.Id);
-        var transfer = pending != null || compact || temporaryProvider || rebuildSession;
-        var deltaMessages = transfer ? _db.GetMessages(conv.Id, limit: 1, newestFirst: true)
-            : _db.GetMessages(conv.Id, afterId: member.LastSeenMessageId);
-        if (deltaMessages.Count == 0)
+        var transfer = pending != null || temporaryProvider || rebuildSession;
+        var hasSession = !string.IsNullOrWhiteSpace(member.ProviderSessionId);
+        const int historyLimit = 32;
+        List<ChatMessage> deltaMessages;
+        if (transfer) deltaMessages = _db.GetMessages(conv.Id, limit: 1, newestFirst: true);
+        else if (hasSession) deltaMessages = _db.GetMessages(conv.Id, afterId: member.LastSeenMessageId, limit: historyLimit, newestFirst: true);
+        else deltaMessages = _db.GetFreshContext(conv.Id, historyLimit);
+        if (deltaMessages.Count == 0 || (!transfer && deltaMessages[^1].Id <= member.LastSeenMessageId))
             return null;
 
         var highestSeenBeforeTurn = deltaMessages[^1].Id;
         var workDir = ExecutionDirectory(conv, member);
         var appSettings = _db.GetEffectiveSettings(conv.Id);
-        var sharedRulesPrompt = !transfer && appSettings.AutoInjectProjectRules && string.IsNullOrWhiteSpace(member.ProviderSessionId)
-            ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt
-            : string.Empty;
         var reworkCount = progressSnapshot?.ReworkCount ?? 0;
-        var prompt = BuildMemberPrompt(conv, allMembers, member, deltaMessages, _promptExtensions, sharedRulesPrompt,
-            currentHop: hopDepth, maxAutoHops: conv.MaxAutoHops, reworkCount: reworkCount,
-            maxReworkLoops: appSettings.MaxReworkLoops, extraSystemDirective: extraSystemDirective);
-
+        string prompt;
         string? freshPrompt = null;
         if (transfer)
         {
             (prompt, deltaMessages) = await BuildSwitchPromptAsync(conv, allMembers, member, parentMessageId,
-                highestSeenBeforeTurn, temporarySummary ?? pending?.Summary, compact, appSettings, hopDepth, reworkCount, extraSystemDirective);
+                highestSeenBeforeTurn, temporarySummary ?? pending?.Summary, compactAfter != null, appSettings, hopDepth, reworkCount, extraSystemDirective);
+            // A native session can shed its own history. A fresh request must actually shrink.
+            if (compactAfter?.FreshPromptLength is int previousLength && prompt.Length >= previousLength)
+                return compactAfter;
             freshPrompt = prompt;
             ct.ThrowIfCancellationRequested();
         }
-        else if (string.IsNullOrWhiteSpace(member.ProviderSessionId) ? member.LastSeenMessageId > 0 : agent.Driver is AgentDriverType.Acp or AgentDriverType.Claude)
+        else
         {
-            var history = _db.GetFreshContext(conv.Id, 32);
-            var rules = appSettings.AutoInjectProjectRules ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt : "";
-            freshPrompt = BuildMemberPrompt(conv, allMembers, member, history, _promptExtensions, rules, freshSession: true,
-                currentHop: hopDepth, maxAutoHops: conv.MaxAutoHops, reworkCount: reworkCount,
-                maxReworkLoops: appSettings.MaxReworkLoops, extraSystemDirective: extraSystemDirective);
-            if (string.IsNullOrEmpty(member.ProviderSessionId)) prompt = freshPrompt;
+            var triggerId = progressSnapshot?.TriggerId ?? parentMessageId;
+            string Render(List<ChatMessage> messages, bool fresh)
+            {
+                // Long group relays can push the active instruction outside the recent window.
+                if ((fresh || triggerId > member.LastSeenMessageId) && messages.Count >= historyLimit &&
+                    messages.All(m => m.Id != triggerId) && !messages.Any(m => IsMemoryBoundary(m) && m.Id > triggerId) &&
+                    _db.GetMessage(triggerId) is { SenderType: "user" } task && task.ConversationId == conv.Id)
+                {
+                    messages.Insert(messages.FindLastIndex(m => m.Id < triggerId) + 1, task);
+                }
+                var rules = fresh && appSettings.AutoInjectProjectRules ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt : "";
+                var pins = messages.Count > 1 ? _db.GetPins(conv.Id) : null;
+                return BuildMemberPrompt(conv, allMembers, member, messages, _promptExtensions, rules, freshSession: fresh,
+                    currentHop: hopDepth, maxAutoHops: conv.MaxAutoHops, reworkCount: reworkCount,
+                    maxReworkLoops: appSettings.MaxReworkLoops, extraSystemDirective: extraSystemDirective,
+                    pinnedIds: pins, activeUserId: triggerId);
+            }
+
+            prompt = Render(deltaMessages, fresh: !hasSession);
+            if (!hasSession && member.LastSeenMessageId > 0) freshPrompt = prompt;
+            else if (hasSession && agent.Driver is AgentDriverType.Acp or AgentDriverType.Claude)
+                freshPrompt = Render(_db.GetFreshContext(conv.Id, historyLimit), fresh: true);
         }
         var effectiveAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, member.ModelOverride, _db.GetAgent, out var providerError, out var modelUsed);
         if (effectiveAgent is null || !string.IsNullOrEmpty(providerError))
@@ -2142,7 +2169,7 @@ public sealed partial class GroupChatOrchestrator
         var finalMsg = _db.GetMessage(placeholder.Id)!;
         _db.RecordUsage(finalMsg, agent, firstTokenMs, estimated, costKnown, errText);
         _bus.Publish(conv.Id, "message_completed", finalMsg);
-        return finalMsg;
+        return new MemberAttempt(finalMsg, content.Length == 0 && tools.Count == 0, hasSession ? null : prompt.Length);
     }
 
     private void FlushRedactedDelta(
@@ -2166,7 +2193,8 @@ public sealed partial class GroupChatOrchestrator
         IReadOnlyList<ChatMessage> deltaMessages,
         IReadOnlyDictionary<long, string>? promptExtensions = null,
         string? sharedRulesPrompt = null, bool freshSession = false,
-        int currentHop = 0, int maxAutoHops = 0, int reworkCount = 0, int maxReworkLoops = 0, string? extraSystemDirective = null)
+        int currentHop = 0, int maxAutoHops = 0, int reworkCount = 0, int maxReworkLoops = 0, string? extraSystemDirective = null,
+        IReadOnlySet<long>? pinnedIds = null, long? activeUserId = null)
     {
         var singleExt = deltaMessages.Count == 1 && promptExtensions is not null && promptExtensions.TryGetValue(deltaMessages[0].Id, out var sExt)
             ? sExt
@@ -2287,10 +2315,20 @@ public sealed partial class GroupChatOrchestrator
         var selfSenderName = string.IsNullOrWhiteSpace(self.DisplayName)
             ? self.AgentName
             : $"{self.DisplayName} ({self.AgentName})";
-        foreach (var m in deltaMessages)
+        var activeUser = deltaMessages.LastOrDefault(m => m.SenderType == "user" && (activeUserId == null || m.Id == activeUserId));
+        // Spend the history allowance on the latest reply, pinned decisions and then recent messages.
+        // Keep the current instruction intact and restore chronological order after selection.
+        var historyLeft = 12000;
+        var lines = new string?[deltaMessages.Count];
+        var order = Enumerable.Range(0, deltaMessages.Count).Reverse()
+            .OrderByDescending(i => i == deltaMessages.Count - 1 || pinnedIds?.Contains(deltaMessages[i].Id) == true || IsMemoryBoundary(deltaMessages[i]));
+        foreach (var index in order)
         {
+            var m = deltaMessages[index];
             if (m.SenderType == "system" && m.SenderName == "model_switch")
                 continue;
+            var current = ReferenceEquals(m, activeUser);
+            if (!current && historyLeft < 64) continue;
             var isSelfMsg = m.SenderType == "agent" &&
                 (m.SenderName == selfSenderName || (string.IsNullOrWhiteSpace(self.DisplayName) && m.SenderAgentId == self.AgentId));
             var tag = m.SenderType switch
@@ -2300,19 +2338,31 @@ public sealed partial class GroupChatOrchestrator
                 _ => isSelfMsg ? $"{m.SenderName}(你)" : m.SenderName
             };
             var cancelledTag = m.Status == MessageStatuses.Cancelled ? " [此轮在中途被用户停止]" : "";
-            sb.AppendLine($"[{tag}{cancelledTag}]: {m.Content}");
+            var prefix = $"[{tag}{cancelledTag}]: ";
+            if (current)
+            {
+                var line = prefix + m.Content;
+                if (promptExtensions != null && promptExtensions.TryGetValue(m.Id, out var ext) && !string.IsNullOrEmpty(ext))
+                    line += Environment.NewLine + ext;
+                lines[index] = line;
+                continue;
+            }
+
+            var suffix = m.SenderType == "user" ? MemoryAttachmentSuffix(m, NormalMemoryBudget, 4) : "";
             if (freshSession && m.SenderType == "agent" && !string.IsNullOrWhiteSpace(m.ToolCallsJson))
             {
                 var summaryLine = SummarizeToolCallsForContext(m.ToolCallsJson);
                 if (!string.IsNullOrEmpty(summaryLine))
-                    sb.AppendLine(summaryLine);
+                    suffix = Environment.NewLine + ClampMemoryText(summaryLine, 300);
             }
-            if (promptExtensions is not null && promptExtensions.TryGetValue(m.Id, out var ext) && !string.IsNullOrEmpty(ext))
-            {
-                sb.AppendLine(ext);
-            }
-            sb.AppendLine();
+            var available = historyLeft - 2 * Environment.NewLine.Length - prefix.Length - suffix.Length;
+            if (available < 24) continue;
+            var excerpt = ClampMemoryText(m.Content, Math.Min(available, 6000));
+            lines[index] = prefix + excerpt + suffix;
+            historyLeft -= lines[index]!.Length + 2 * Environment.NewLine.Length;
         }
+        foreach (var line in lines)
+            if (line != null) sb.AppendLine(line).AppendLine();
 
         return sb.ToString().TrimEnd();
     }
