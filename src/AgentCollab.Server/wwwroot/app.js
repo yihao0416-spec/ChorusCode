@@ -183,7 +183,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.44' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.45' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -3155,7 +3155,7 @@ function renderConversationLists() {
   const isFiltered = !!q || inboxVal !== 'all';
   const createRowHtml = creatingWsCategory
     ? `<div id="wsCatCreateRow" class="ws-cat-create-row">` +
-        `<input id="wsCatCreateInput" class="input-compact" type="text" maxlength="30" placeholder="分类名称（如：承葛 / 大项目）" />` +
+        `<input id="wsCatCreateInput" class="input-compact" type="text" maxlength="30" placeholder="分类名称" />` +
         `<button id="btnConfirmWsCatCreate" class="btn btn-primary btn-xs" type="button">确定</button>` +
         `<button id="btnCancelWsCatCreate" class="btn btn-ghost btn-xs" type="button">取消</button>` +
       `</div>`
