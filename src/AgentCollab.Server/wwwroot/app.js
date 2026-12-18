@@ -183,7 +183,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.43' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.44' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -3129,8 +3129,8 @@ function renderConversationLists() {
     const hasRunning = allChildren.some((x) => (x.conversation.id === state.activeId ? !!state.isRunning : !!x.running));
     const canRemove = allChildren.length === 0;
 
-    return `<div class="ws-folder-group ${isCollapsed ? 'collapsed' : ''} ${isCurrentWs ? 'is-current-ws' : ''}" draggable="true" data-ws-group="${escapeHtml(ws)}" data-ws-cat-id="${escapeHtml(catId)}">` +
-      `<div class="ws-folder-head" data-toggle-ws="${escapeHtml(ws)}" title="${escapeHtml(ws)}（按住可拖动排序或跨分类移动）">` +
+    return `<div class="ws-folder-group ${isCollapsed ? 'collapsed' : ''} ${isCurrentWs ? 'is-current-ws' : ''}" data-ws-group="${escapeHtml(ws)}" data-ws-cat-id="${escapeHtml(catId)}">` +
+      `<div class="ws-folder-head" draggable="true" data-toggle-ws="${escapeHtml(ws)}" title="${escapeHtml(ws)}（按住可拖动排序或跨分类移动）">` +
         `<div class="ws-folder-title-wrap">` +
           `<span class="ws-chevron">▾</span>` +
           `<svg class="ws-folder-ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.3 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>` +
@@ -10261,17 +10261,13 @@ function bindEvents() {
   });
   const treeElForDnd = $('workspacesTree');
   if (treeElForDnd) {
-    const clearDragIndicators = () => {
-      treeElForDnd.querySelectorAll('.is-dragging, .drag-over-before, .drag-over-after, .drag-over-into')
-        .forEach((el) => el.classList.remove('is-dragging', 'drag-over-before', 'drag-over-after', 'drag-over-into'));
+    const clearDropIndicators = () => {
+      treeElForDnd.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-into')
+        .forEach(el => el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-into'));
     };
-    const parseDragPayload = (e) => {
-      if (wsDragState) return wsDragState;
-      try {
-        const raw = e.dataTransfer?.getData('text/plain');
-        if (raw && raw.startsWith('{')) return JSON.parse(raw);
-      } catch {}
-      return null;
+    const clearDragIndicators = () => {
+      clearDropIndicators();
+      treeElForDnd.querySelector('.is-dragging')?.classList.remove('is-dragging');
     };
     treeElForDnd.addEventListener('dragstart', (e) => {
       if (e.target.closest('button, input, .conv-item')) {
@@ -10298,79 +10294,47 @@ function bindEvents() {
         }
       }
     });
+    // Use the same landing zone for the indicator and the actual drop. The expanded
+    // list below a title can be many screens tall and must not move its midpoint.
+    const dropTarget = (e, drag) => {
+      const category = e.target.closest('.ws-cat-group');
+      if (!category) return null;
+      const catId = category.dataset.wsCatId;
+      if (drag.kind === 'category' && catId === drag.catId) return null;
+      const group = drag.kind === 'category' ? category : e.target.closest('.ws-folder-group');
+      if (!group) return { element: category, catId, position: 'into' };
+      const path = group.dataset.wsGroup;
+      if (path && path.toLowerCase() === drag.wsPath.toLowerCase()) return null;
+      const title = group.querySelector(path ? '.ws-folder-head' : '.ws-cat-head');
+      const rect = title.getBoundingClientRect();
+      const position = e.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+      return { element: group, catId, path, position };
+    };
     treeElForDnd.addEventListener('dragover', (e) => {
-      const drag = parseDragPayload(e);
-      if (!drag) return;
+      if (!wsDragState) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-      treeElForDnd.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-into')
-        .forEach((el) => el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-into'));
-
-      if (drag.kind === 'category') {
-        const targetCat = e.target.closest('.ws-cat-group');
-        if (targetCat && targetCat.dataset.wsCatId !== drag.catId) {
-          const rect = targetCat.getBoundingClientRect();
-          const after = e.clientY >= rect.top + rect.height / 2;
-          targetCat.classList.add(after ? 'drag-over-after' : 'drag-over-before');
-        }
-        return;
-      }
-
-      if (drag.kind === 'workspace') {
-        const targetWs = e.target.closest('.ws-folder-group');
-        if (targetWs && targetWs.dataset.wsGroup?.toLowerCase() !== drag.wsPath?.toLowerCase()) {
-          const rect = targetWs.getBoundingClientRect();
-          const after = e.clientY >= rect.top + rect.height / 2;
-          targetWs.classList.add(after ? 'drag-over-after' : 'drag-over-before');
-          return;
-        }
-        const targetCatGroup = e.target.closest('.ws-cat-group');
-        if (targetCatGroup) {
-          targetCatGroup.classList.add('drag-over-into');
-        }
-      }
+      const target = dropTarget(e, wsDragState);
+      if (e.dataTransfer) e.dataTransfer.dropEffect = target ? 'move' : 'none';
+      clearDropIndicators();
+      if (target) target.element.classList.add('drag-over-' + target.position);
     });
     treeElForDnd.addEventListener('dragleave', (e) => {
-      if (!treeElForDnd.contains(e.relatedTarget)) {
-        treeElForDnd.querySelectorAll('.drag-over-before, .drag-over-after, .drag-over-into')
-          .forEach((el) => el.classList.remove('drag-over-before', 'drag-over-after', 'drag-over-into'));
-      }
+      if (!treeElForDnd.contains(e.relatedTarget)) clearDropIndicators();
     });
     treeElForDnd.addEventListener('drop', async (e) => {
-      const drag = parseDragPayload(e);
+      const drag = wsDragState;
       if (!drag) return;
       e.preventDefault();
       e.stopPropagation();
-
+      const target = dropTarget(e, drag);
+      clearDragIndicators();
+      wsDragState = null;
+      if (!target) return;
+      const after = target.position === 'after';
       if (drag.kind === 'category') {
-        const targetCat = e.target.closest('.ws-cat-group');
-        const targetId = targetCat?.dataset?.wsCatId;
-        const after = targetCat ? (e.clientY >= targetCat.getBoundingClientRect().top + targetCat.getBoundingClientRect().height / 2) : false;
-        clearDragIndicators();
-        wsDragState = null;
-        if (targetId && targetId !== drag.catId) {
-          await reorderWorkspaceCategory(drag.catId, targetId, after);
-        }
-        return;
-      }
-
-      if (drag.kind === 'workspace') {
-        const targetWs = e.target.closest('.ws-folder-group');
-        const targetCatGroup = e.target.closest('.ws-cat-group');
-        let placeAfter = false;
-        let anchorWsPath = null;
-        let targetCatId = targetCatGroup?.dataset?.wsCatId || null;
-        if (targetWs && targetWs.dataset.wsGroup?.toLowerCase() !== drag.wsPath?.toLowerCase()) {
-          const rect = targetWs.getBoundingClientRect();
-          placeAfter = e.clientY >= rect.top + rect.height / 2;
-          anchorWsPath = targetWs.dataset.wsGroup;
-          targetCatId = targetWs.dataset.wsCatId || targetCatId;
-        }
-        clearDragIndicators();
-        wsDragState = null;
-        if (targetCatId && drag.wsPath) {
-          await moveWorkspaceToCategory(drag.wsPath, targetCatId, anchorWsPath, placeAfter);
-        }
+        await reorderWorkspaceCategory(drag.catId, target.catId, after);
+      } else {
+        await moveWorkspaceToCategory(drag.wsPath, target.catId, target.path, after);
       }
     });
     treeElForDnd.addEventListener('dragend', () => {

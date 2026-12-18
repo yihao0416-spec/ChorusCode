@@ -507,6 +507,21 @@ def verify_workspace_categories_and_drag_drop(page: Page) -> None:
     assert default_cat.locator("[data-ws-cat-del]").count() == 0
     assert tree.locator('.ws-cat-name:text-is("最近")').count() == 0
 
+    # Dropping on a title must work even when the expanded conversation list is much taller.
+    page.evaluate("""() => {
+        state.conversations = Array.from({length: 4}, (_, i) => ({
+            conversation: {id: 'room' + i, kind: 'direct', title: 'Chat ' + i,
+                workspacePath: 'C:/repo/Beta', updatedAt: new Date().toISOString()}, members: []
+        }));
+        renderConversationLists();
+    }""")
+    alpha = tree.locator('[data-toggle-ws="C:/repo/Alpha"]')
+    beta = tree.locator('[data-toggle-ws="C:/repo/Beta"]')
+    alpha.locator('.ws-folder-name').drag_to(beta, target_position={"x": 35, "y": beta.bounding_box()['height'] - 4})
+    expect(default_cat.locator('.ws-folder-name')).to_have_text(['Beta', 'Alpha'])
+    alpha.drag_to(beta, target_position={"x": 35, "y": 4})
+    expect(default_cat.locator('.ws-folder-name')).to_have_text(['Alpha', 'Beta'])
+
     # Create a custom category via '+ 分类'
     page.locator("#btnAddWsCategory").click()
     page.locator("#wsCatCreateInput").fill("承葛")
@@ -518,7 +533,7 @@ def verify_workspace_categories_and_drag_drop(page: Page) -> None:
 
     # Drag 'Beta' workspace into custom category '承葛'
     beta_ws = tree.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]')
-    beta_ws.drag_to(custom_cat.locator(".ws-cat-head"))
+    beta_ws.locator('.ws-folder-head').drag_to(custom_cat.locator(".ws-cat-head"))
     assert custom_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 1
     assert default_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 0
 
@@ -537,6 +552,11 @@ def verify_workspace_categories_and_drag_drop(page: Page) -> None:
     )
     cats_after = page.evaluate("state.settings.workspaceCategories.map(c => c.id)")
     assert cats_after == ["default_projects", custom_id], cats_after
+
+    custom_head = custom_cat.locator('.ws-cat-head')
+    default_cat.locator('.ws-cat-head').drag_to(custom_head,
+        target_position={"x": 25, "y": custom_head.bounding_box()['height'] - 4})
+    assert page.evaluate("state.settings.workspaceCategories.map(c => c.id)") == [custom_id, 'default_projects']
 
     # Delete custom category -> 'Beta' safely moves back into '项目'
     custom_cat.locator("[data-ws-cat-del]").click()

@@ -4344,6 +4344,7 @@ body.compact-messages .msg-body {
   text-align: center;
 }
 
+.ws-folder-head[draggable="true"], .ws-cat-head[draggable="true"] { cursor: grab; }
 .is-dragging {
   opacity: 0.45;
 }

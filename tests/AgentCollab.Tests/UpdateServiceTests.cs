@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Security.Cryptography;
@@ -363,6 +364,94 @@ public sealed class UpdateServiceTests
         finally
         {
             await mockHost.StopAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task WindowsUpdaterOverlaysExistingDirectoriesAndPreservesDataOnRepeat()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory("chorus-overlay-").FullName;
+        var install = Directory.CreateDirectory(Path.Combine(root, "installed")).FullName;
+        var updates = Path.Combine(root, "updates");
+        var web = Directory.CreateDirectory(Path.Combine(install, "wwwroot")).FullName;
+        var assets = Directory.CreateDirectory(Path.Combine(web, "assets")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(install, "data")).FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(web, "app.js"), "old");
+            File.WriteAllText(Path.Combine(assets, "logo.png"), "old");
+            File.WriteAllText(Path.Combine(data, "sample.txt"), "keep");
+            foreach (var version in new[] { "first", "second" })
+            {
+                var zip = Path.Combine(root, "update.zip");
+                File.WriteAllBytes(zip, CreateZipBytes(("ChorusCode.exe", version), ("wwwroot/app.js", version),
+                    ("wwwroot/assets/logo.png", version), ("wwwroot/agent-switch.js", version),
+                    ("wwwroot/file[1].js", version), ("data/sample.txt", "overwrite")));
+                var prep = UpdateService.PrepareStagingAndScript(zip, install, updates, -1);
+                try
+                {
+                    // Use the actual generated installer, with only the desktop relaunch stubbed out.
+                    var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+                    string[] args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                        "function Start-Process {}" + Environment.NewLine + "& '" + prep.ScriptPath.Replace("'", "''") + "'"];
+                    foreach (var arg in args) info.ArgumentList.Add(arg);
+                    using var process = Process.Start(info)!;
+                    await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                    Assert.Equal(0, process.ExitCode);
+                    Assert.Equal(version, File.ReadAllText(Path.Combine(install, "ChorusCode.exe")));
+                    Assert.Equal(version, File.ReadAllText(Path.Combine(web, "app.js")));
+                    Assert.Equal(version, File.ReadAllText(Path.Combine(assets, "logo.png")));
+                    Assert.Equal(version, File.ReadAllText(Path.Combine(web, "agent-switch.js")));
+                    Assert.Equal(version, File.ReadAllText(Path.Combine(web, "file[1].js")));
+                    Assert.Equal("keep", File.ReadAllText(Path.Combine(data, "sample.txt")));
+                    Assert.False(Directory.Exists(Path.Combine(web, "wwwroot")));
+                }
+                finally { File.Delete(prep.ScriptPath); }
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public async Task UpgradeFromLegacyUpdaterServesMatchingUiAndPrefersCorrectRootOnNextUpdate()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-legacy-ui-").FullName;
+        var web = Directory.CreateDirectory(Path.Combine(root, "wwwroot")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(web, "wwwroot")).FullName;
+        try
+        {
+            foreach (var path in new[] { web, nested })
+            {
+                File.WriteAllText(Path.Combine(path, "index.html"), "<!doctype html>");
+                File.WriteAllText(Path.Combine(path, "app.js"), path == web ? "outer" : "inner");
+            }
+            async Task<string> GetScript()
+            {
+                await using var app = ServerHost.CreateWebApplication(["--urls", "http://127.0.0.1:0"],
+                    dataDirectory: Path.Combine(root, "test-data"), contentRootPath: root);
+                await app.StartAsync();
+                try
+                {
+                    using var http = new HttpClient { BaseAddress = new Uri(LocalUrl(app)) };
+                    return await http.GetStringAsync("/app.js");
+                }
+                finally { await app.StopAsync(); }
+            }
+            File.WriteAllText(Path.Combine(nested, "chorus-ui.version"), "0.0.1");
+            Assert.Equal("outer", await GetScript());
+            File.WriteAllText(Path.Combine(nested, "chorus-ui.version"), AppVersion.Current);
+            Assert.Equal("inner", await GetScript());
+            File.WriteAllText(Path.Combine(web, "chorus-ui.version"), AppVersion.Current);
+            Assert.Equal("outer", await GetScript());
+        }
+        finally
+        {
+            SqliteConnection.ClearPool(new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = Path.Combine(root, "test-data", "agent-collab.db"), Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
+            }.ToString()));
             Directory.Delete(root, recursive: true);
         }
     }

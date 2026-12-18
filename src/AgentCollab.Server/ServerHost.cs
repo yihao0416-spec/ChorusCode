@@ -13,6 +13,13 @@ namespace AgentCollab.Server;
 /// </summary>
 public static class ServerHost
 {
+    private static bool MatchesUiVersion(string folder)
+    {
+        var marker = Path.Combine(folder, "chorus-ui.version");
+        return File.Exists(Path.Combine(folder, "index.html")) && File.Exists(Path.Combine(folder, "app.js")) &&
+            File.Exists(marker) && File.ReadAllText(marker).Trim() == AppVersion.Current;
+    }
+
     public static WebApplication CreateWebApplication(
         string[] args,
         string? dataDirectory = null,
@@ -26,6 +33,11 @@ public static class ServerHost
             : AppContext.BaseDirectory;
 
         var webRoot = Path.Combine(effectiveRoot, "wwwroot");
+        // Upgrades initiated by <= 0.1.43 may copy the entire web folder one level too deep.
+        // Prefer the normal folder after a subsequent update or installer repair.
+        var nested = Path.Combine(webRoot, "wwwroot");
+        if (Directory.Exists(nested) && !MatchesUiVersion(webRoot) && MatchesUiVersion(nested))
+            webRoot = nested;
         var options = Directory.Exists(webRoot)
             ? new WebApplicationOptions { Args = args, ContentRootPath = effectiveRoot, WebRootPath = webRoot }
             : new WebApplicationOptions { Args = args };

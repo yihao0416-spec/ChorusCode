@@ -29,7 +29,7 @@ public static class AppVersion
             return $"{Math.Max(0, v.Major)}.{Math.Max(0, v.Minor)}.{Math.Max(0, v.Build)}";
         }
 
-        return "0.1.43";
+        return "0.1.44";
     }
 }
 
@@ -589,7 +589,7 @@ public sealed class UpdateService : IDisposable
             function Write-UpdateLog([string]$msg) {
               try {
                 $line = "[$(Get-Date -Format 'o')] $msg"
-                Add-Content -Path $LogPath -Value $line -Encoding UTF8
+                Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
               } catch {}
             }
 
@@ -603,10 +603,10 @@ public sealed class UpdateService : IDisposable
             $copied = $false
             for ($attempt = 1; $attempt -le 8; $attempt++) {
               try {
-                Get-ChildItem -Path $SourceDir -Force | ForEach-Object {
+                # Copy-Item appends the source name when the destination directory already exists.
+                Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
                   if ($_.Name -ieq 'data') { return }
-                  $dest = Join-Path $TargetDir $_.Name
-                  Copy-Item -Path $_.FullName -Destination $dest -Recurse -Force
+                  Copy-Item -LiteralPath $_.FullName -Destination $TargetDir -Recurse -Force
                 }
                 $copied = $true
                 break
@@ -618,17 +618,17 @@ public sealed class UpdateService : IDisposable
 
             if ($copied) {
               Write-UpdateLog "Copy succeeded. Cleaning staging files and restarting..."
-              try { if (Test-Path $StageDir) { Remove-Item -Path $StageDir -Recurse -Force } } catch {}
-              try { if (Test-Path $ZipPath) { Remove-Item -Path $ZipPath -Force } } catch {}
+              try { if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force } } catch {}
+              try { if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force } } catch {}
               $exe = Join-Path $TargetDir 'ChorusCode.exe'
-              if (Test-Path $exe) {
+              if (Test-Path -LiteralPath $exe) {
                 Start-Process -FilePath $exe -WorkingDirectory $TargetDir
               }
             } else {
               Write-UpdateLog "Update copy failed after retries."
             }
 
-            try { Remove-Item -Path $PSCommandPath -Force } catch {}
+            try { Remove-Item -LiteralPath $PSCommandPath -Force } catch {}
             """;
 
         File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));

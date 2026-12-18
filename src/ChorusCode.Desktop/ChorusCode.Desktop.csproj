@@ -33,4 +33,8 @@
     </None>
   </ItemGroup>
 
+  <Target Name="StampPublishedWebRoot" AfterTargets="Publish">
+    <WriteLinesToFile File="$(PublishDir)/wwwroot/chorus-ui.version" Lines="$(Version)" Overwrite="true" />
+  </Target>
+
 </Project>
