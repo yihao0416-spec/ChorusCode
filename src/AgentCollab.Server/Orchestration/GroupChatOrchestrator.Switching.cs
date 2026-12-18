@@ -268,22 +268,29 @@ public sealed partial class GroupChatOrchestrator
             var reply = attempt.Reply;
             if (reply.Status != MessageStatuses.Error || ct.IsCancellationRequested || _switching.ContainsKey(conv.Id))
                 return reply;
-            // Never blindly repeat a turn which stopped while a tool was in flight.
-            if (ParseMemoryToolCalls(reply.ToolCallsJson).Any(t => t.Status is not ("completed" or "error"))) return reply;
-            var expired = !rebuildSession && !string.IsNullOrWhiteSpace(member.ProviderSessionId) && IsMissingSession(reply.Content);
-            if (attempt.CanReplay && (expired || (compactAfter == null && reply.FailureKind == AgentFailover.Context)))
+            var resumed = !rebuildSession && !string.IsNullOrWhiteSpace(member.ProviderSessionId);
+            var expired = resumed && IsMissingSession(attempt.Diagnostic);
+            var rejectedSession = IsQuWorkSessionRejection(attempt.Diagnostic);
+            var overflow = reply.FailureKind == AgentFailover.Context;
+            // A failing CLI may report its rejected session ID again, even on the final attempt.
+            if (expired || rejectedSession || overflow)
             {
-                rebuildSession = true;
-                if (!expired) compactAfter = attempt;
                 if (!temporaryProvider)
                 {
                     _db.UpdateMemberRuntime(member.Id, clearSession: true);
                     _acpDriver.CloseMemberSession(conv.Id, member.Id, member.AgentId);
                 }
                 member.ProviderSessionId = "";
-                continue;
+                if (!attempt.CanReplay) return reply;
+                if (expired || (resumed && rejectedSession) || (compactAfter == null && overflow))
+                {
+                    rebuildSession = true;
+                    if (!expired) compactAfter = attempt;
+                    continue;
+                }
             }
-            if (temporaryProvider) return reply;
+            // Never blindly repeat a turn which stopped while a tool was in flight.
+            if (temporaryProvider || ParseMemoryToolCalls(reply.ToolCallsJson).Any(t => t.Status is not ("completed" or "error"))) return reply;
             var settings = _db.GetAppSettings().AgentFailover;
             if (!settings.Enabled || !settings.Automatic || !ShouldFailover(settings, reply)) return reply;
             AgentConfig? target = null;
@@ -312,6 +319,11 @@ public sealed partial class GroupChatOrchestrator
             rebuildSession = false;
         }
     }
+
+    private static bool IsQuWorkSessionRejection(string error) =>
+        error.Contains("HTTP 400", StringComparison.OrdinalIgnoreCase) &&
+        error.Contains("quwork_upstream", StringComparison.OrdinalIgnoreCase) &&
+        error.Contains("start a new session", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsMissingSession(string error) =>
         error.Contains("no rollout found for thread", StringComparison.OrdinalIgnoreCase) ||

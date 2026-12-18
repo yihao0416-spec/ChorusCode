@@ -1405,6 +1405,215 @@ public sealed class AgentSwitchTests
         finally { TryDelete(root); }
     }
 
+    private const string QuWorkError = "API Error: 400 agent2api: QuWork 未接受本次请求 (HTTP 400, quwork_upstream)\n\n" +
+        "If other sessions work and this one keeps failing, start a new session.";
+
+    [Theory]
+    [InlineData(QuWorkError, true)]
+    [InlineData("API Error: 400 内容太长了，请精简输入或开启新对话", true)]
+    [InlineData("API Error: 400 invalid model parameter", false)]
+    public async Task ClaudeRejectedResumeRecoversOnlyForSessionOrContextFailures(string error, bool recover)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-claude-rejected-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Claude Code", "claude"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            var prior = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "KEEP-TASK" });
+            db.UpdateMemberRuntime("role", providerSessionId: "old-session", lastSeenMessageId: prior.Id);
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return request.ProviderSessionId != null ? ClaudeRejectionEvents(error) : ReplyEvents("new-session", "recovered");
+            }));
+            await SendAndWaitAsync(orch, db, room.Id, "NEXT-STEP", () => !requests.IsEmpty);
+            Assert.Equal(recover ? 2 : 1, requests.Count);
+            var failed = Assert.Single(db.GetMessages(room.Id), m => m.Status == MessageStatuses.Error);
+            Assert.Equal("[错误] " + error, failed.Content);
+            if (recover)
+            {
+                Assert.Null(requests.Last().ProviderSessionId);
+                Assert.Contains("KEEP-TASK", requests.Last().Prompt);
+                Assert.Contains("NEXT-STEP", requests.Last().Prompt);
+                Assert.DoesNotContain("API Error:", requests.Last().Prompt);
+                Assert.Equal("new-session", db.GetMember("role")!.ProviderSessionId);
+                Assert.Equal(1, CompletedAgentCount(db, room.Id));
+            }
+        }
+        finally { TryDelete(root); }
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> ClaudeRejectionEvents(string error)
+    {
+        await Task.CompletedTask;
+        var assistant = new { type = "assistant", error = "invalid_request", message = new { content = new[] { new { type = "text", text = error } } } };
+        var result = new { type = "result", is_error = true, result = error, session_id = "old-session" };
+        bool text = false, thinking = false;
+        foreach (var row in new object[] { assistant, result })
+            foreach (var evt in ClaudeCliDriver.ParseLine(System.Text.Json.JsonSerializer.Serialize(row), ref text, ref thinking))
+                yield return evt;
+    }
+
+    [Fact]
+    public async Task QuWorkClaudeProcessDropsResumeAndReplaysOnlyTheTask()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory("chorus-claude-process-").FullName;
+        try
+        {
+            var agent = Agent(AgentA, "Claude Code", "claude");
+            agent.CommandPath = Path.Combine(root, "claude.cmd");
+            var script = Path.Combine(root, "fixture.ps1");
+            await File.WriteAllTextAsync(agent.CommandPath,
+                $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{script}\" %*\r\nexit /b %ERRORLEVEL%\r\n");
+            await File.WriteAllTextAsync(script, """
+                $body = [Console]::In.ReadToEnd()
+                Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.txt') -Value ($args -join ' ')
+                if ($args -contains '--resume') {
+                    $reason = 'API Error: 400 agent2api (HTTP 400, quwork_upstream). If other sessions work and this one keeps failing, start a new session.'
+                    $assistant = @{type='assistant';error='invalid_request';message=@{content=@(@{type='text';text=$reason})}}
+                    [Console]::Out.WriteLine(($assistant | ConvertTo-Json -Depth 6 -Compress))
+                    $failure = @{type='result';is_error=$true;result=$reason;session_id='old-session'}
+                    [Console]::Out.WriteLine(($failure | ConvertTo-Json -Compress))
+                    exit 1
+                }
+                Set-Content -LiteralPath (Join-Path $PSScriptRoot 'retry.txt') -Value $body
+                [Console]::Out.WriteLine('{"type":"result","is_error":false,"result":"recovered","session_id":"fresh-session"}')
+                """);
+            var db = CreateDatabase(root, out var room, agent);
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA, ReasoningEffortOverride = "max" });
+            var prior = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "KEEP-TASK" });
+            db.UpdateMemberRuntime("role", providerSessionId: "old-session", lastSeenMessageId: prior.Id);
+            var orch = CreateOrchestrator(db, root, new ClaudeCliDriver());
+            await orch.HandleUserMessageAsync(room.Id, "NEXT-STEP");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id), TimeSpan.FromSeconds(25));
+            var calls = await File.ReadAllLinesAsync(Path.Combine(root, "calls.txt"));
+            Assert.Equal(2, calls.Length);
+            Assert.All(calls, call => Assert.Contains("--effort max", call));
+            Assert.Contains("--resume old-session", calls[0]);
+            Assert.DoesNotContain("--resume", calls[1]);
+            var prompt = await File.ReadAllTextAsync(Path.Combine(root, "retry.txt"));
+            Assert.Contains("KEEP-TASK", prompt);
+            Assert.Contains("NEXT-STEP", prompt);
+            Assert.DoesNotContain("quwork_upstream", prompt);
+            Assert.Equal("fresh-session", db.GetMember("role")!.ProviderSessionId);
+            Assert.Equal(1, CompletedAgentCount(db, room.Id));
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task QuWorkLegacyCompactResumesGroupWithOriginalTaskAndCleanSummary()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-legacy-compact-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group, GroupModes.Mention, Agent(AgentA, "Claude Code", "claude"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "BEFORE-CLEAR" });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "system", SenderName = "新会话上下文" });
+            var task = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = new string('文', 300) + "TASK-END" });
+            var parent = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", SenderName = "主持", Content = "ASSIGNMENT" });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Status = MessageStatuses.Error,
+                Content = QuWorkError + "\n\n[错误] " + QuWorkError });
+            var old = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "system", SenderName = "上下文压缩 (/compact)",
+                Content = "**上下文已压缩摘要**（CLI Session 已重建，以下要点将延续到下一轮）：\n- **代码实现 (Claude Code)**: " + QuWorkError + "\n\n[错误] API Error:…" });
+            db.SaveRunProgress(room.Id, new RunProgress(task.Id, parent.Id, 1, "failed", [], [["role"]]));
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ReplyEvents("new-session", "done");
+            }));
+            orch.ResumeRun(room.Id, task.Id);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var run = Assert.Single(requests);
+            Assert.Contains(task.Content, run.Prompt);
+            Assert.Contains("ASSIGNMENT", run.Prompt);
+            Assert.DoesNotContain("QuWork", run.Prompt);
+            Assert.DoesNotContain("BEFORE-CLEAR", run.Prompt);
+            Assert.Equal(old.Content, db.GetMessage(old.Id)!.Content);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData("partial", false, 1)]
+    [InlineData(null, true, 1)]
+    [InlineData(null, false, 2)]
+    public async Task QuWorkRecoveryStopsAfterWorkOrOneFreshAttempt(string? partial, bool tool, int expected)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-session-guard-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, Agent(AgentA, "Claude Code", "claude"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            db.UpdateMemberRuntime("role", providerSessionId: "stale");
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return Reject();
+            }));
+            async IAsyncEnumerable<AgentStreamEvent> Reject()
+            {
+                if (tool)
+                {
+                    yield return new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: "edit", ToolName: "Edit");
+                    yield return new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: "edit", ToolOutput: "done");
+                }
+                if (partial != null) yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: partial);
+                await foreach (var evt in ClaudeRejectionEvents(QuWorkError)) yield return evt;
+            }
+            await SendAndWaitAsync(orch, db, room.Id, "work", () => !requests.IsEmpty);
+            Assert.Equal(expected, requests.Count);
+            Assert.True(string.IsNullOrEmpty(db.GetMember("role")!.ProviderSessionId));
+            var last = db.GetMessages(room.Id).Last(m => m.SenderType == "agent");
+            Assert.Equal(MessageStatuses.Error, last.Status);
+            if (partial != null) Assert.Contains(partial, last.Content);
+            if (tool) Assert.Contains("Edit", last.ToolCallsJson);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task CompactOmitsRepeatedQuWorkErrorsAndKeepsTaskAndWork()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-compact-errors-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group, GroupModes.Mention, Agent(AgentA, "Claude Code", "claude"));
+            db.UpsertMember(new ConversationMember { Id = "role", ConversationId = room.Id, AgentId = AgentA });
+            db.UpdateMemberRuntime("role", providerSessionId: "stale");
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "KEEP-TASK" });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Content = "PREVIOUS-WORK" });
+            var echo = QuWorkError + "\n\n[错误] " + QuWorkError;
+            for (var i = 0; i < 7; i++)
+                db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", Status = MessageStatuses.Error, Content = echo });
+            var requests = new ConcurrentQueue<AgentRunRequest>();
+            var orch = CreateOrchestrator(db, root, new CallbackDriver(request =>
+            {
+                requests.Enqueue(request);
+                return ReplyEvents("clean", "done");
+            }));
+            var compact = await orch.ExecuteSlashCommandAsync(room.Id, "/compact");
+            Assert.True(compact.Ok);
+            Assert.Empty(requests);
+            Assert.DoesNotContain("QuWork", compact.SystemMessage!.Content);
+            Assert.Contains("KEEP-TASK", compact.SystemMessage.Content);
+            Assert.Contains("PREVIOUS-WORK", compact.SystemMessage.Content);
+            Assert.Equal(7, db.GetMessages(room.Id).Count(m => m.Content == echo));
+            await orch.HandleUserMessageAsync(room.Id, "继续", recipientMemberId: "role");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var next = Assert.Single(requests);
+            Assert.Null(next.ProviderSessionId);
+            Assert.Contains("KEEP-TASK", next.Prompt);
+            Assert.DoesNotContain("quwork_upstream", next.Prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
     [Fact]
     public async Task CompactBoundsLongPinnedMessagesAndKeepsTheLatestWork()
     {

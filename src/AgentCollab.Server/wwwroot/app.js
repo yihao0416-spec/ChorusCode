@@ -12,6 +12,10 @@ import { initWorkspace, agentCapabilities } from './workspace.js';
 import { initReview } from './review.js';
 import { initInbox } from './inbox.js';
 import { createAgentSwitch } from './agent-switch.js';
+import {
+  REASONING_ORDER, encodeProviderModelRoute, isAntigravityAgent, normalizeEffortId,
+  parseProviderModelRoute, resolveModelEfforts, splitModelEffortSuffix
+} from './model-efforts.js';
 import { createFailoverSettings } from './agent-failover.js';
 
 let dispatchHub = null;
@@ -183,7 +187,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.46' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.47' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -202,7 +206,6 @@ const UNLIMITED_HOPS = -1;
 const CUSTOM_HOPS_VALUE = '__custom__';
 const MAX_HOPS_INPUT = 2147483647;
 let pendingHopLimitSelect = null;
-const PROVIDER_ROUTE_PREFIX = 'relay::';
 const PROVIDER_PROTOCOLS = [
   { id: 'openai-responses', label: 'OpenAI Responses' },
   { id: 'openai-completions', label: 'OpenAI Chat Completions' },
@@ -236,22 +239,6 @@ function providerProtocolLabel(protocol) {
   if (norm === 'anthropic-messages') return 'Anthropic Messages';
   if (norm === 'gemini') return 'Gemini API';
   return 'OpenAI Chat';
-}
-
-function parseProviderModelRoute(value) {
-  const raw = String(value || '').trim();
-  if (!raw.startsWith(PROVIDER_ROUTE_PREFIX)) return null;
-  const rest = raw.slice(PROVIDER_ROUTE_PREFIX.length);
-  const sep = rest.indexOf('::');
-  if (sep <= 0) return null;
-  const providerId = rest.slice(0, sep).trim();
-  const modelId = rest.slice(sep + 2).trim();
-  if (!providerId || !modelId) return null;
-  return { providerId, modelId };
-}
-
-function encodeProviderModelRoute(providerId, modelId) {
-  return `${PROVIDER_ROUTE_PREFIX}${String(providerId || '').trim()}::${String(modelId || '').trim()}`;
 }
 
 function getSupportedProviderProtocolsForAgent(agent) {
@@ -2129,8 +2116,6 @@ const REASONING_LEVEL_META = [
   { id: 'max', label: '最大', shortLabel: 'Max', badge: 'max', glow: '#f59e0b', fillA: '#ea580c', fillB: '#fbbf24' },
   { id: 'ultra', label: '极限', shortLabel: 'Ultra', badge: 'ultra', glow: '#fb7185', fillA: '#e11d48', fillB: '#fda4af' },
 ];
-const REASONING_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-const AGY_EFFORT_SUFFIXES = ['ultra', 'max', 'xhigh', 'high', 'medium', 'low', 'minimal'];
 const EFFORT_ZH_NAMES = {
   auto: '自动 (Auto)',
   minimal: '极简 (Minimal)',
@@ -2150,7 +2135,7 @@ function shortEffortLabel(effortId) {
 
 function getModelEffortKey(agentId, modelId) {
   const aid = String(agentId || '').trim().toLowerCase();
-  const base = splitModelEffortSuffix(modelId).base.trim().toLowerCase();
+  const base = (parseProviderModelRoute(modelId) ? modelId : splitModelEffortSuffix(modelId).base).trim().toLowerCase();
   return aid && base ? `${aid}::${base}` : '';
 }
 
@@ -2165,6 +2150,7 @@ function getRememberedModelEffort(agent, modelId) {
     const norm = normalizeEffortId(directHit);
     if (norm !== 'auto') return norm;
   }
+  if (parseProviderModelRoute(effModel)) return '';
   const { tag } = splitModelEffortSuffix(effModel);
   return tag || '';
 }
@@ -2185,80 +2171,8 @@ async function rememberModelDefaultEffort(agent, modelId, effortId) {
   } catch {}
 }
 
-function normalizeEffortId(v) {
-  const s = String(v || '').trim().toLowerCase();
-  if (!s || s === 'auto') return 'auto';
-  if (s === 'none' || s === 'off') return 'minimal';
-  return REASONING_ORDER.includes(s) ? s : 'auto';
-}
-
-function splitModelEffortSuffix(modelId) {
-  const raw = String(modelId || '').trim();
-  for (const tag of AGY_EFFORT_SUFFIXES) {
-    const suf = `-${tag}`;
-    if (raw.toLowerCase().endsWith(suf) && raw.length > suf.length) {
-      return { base: raw.slice(0, -suf.length), tag };
-    }
-  }
-  return { base: raw, tag: null };
-}
-
 function getAgentSupportedEfforts(agent, explicitModelId) {
-  if (!agent) return { mode: 'none', levels: [] };
-  const rawModelId = String(explicitModelId || agent.defaultModel || agent.cliDefaultModel || '').trim();
-  const parsedRoute = parseProviderModelRoute(rawModelId);
-  const modelId = parsedRoute ? parsedRoute.modelId : rawModelId;
-  const avail = Array.isArray(agent.availableModels) ? agent.availableModels : [];
-  const driver = String(agent.driver || '');
-  const idLower = String(agent.id || '').toLowerCase();
-  const cmdName = basename(agent.commandPath || '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase();
-
-  if (driver === 'Codex' || idLower === 'codex') {
-    const opt = avail.find((m) => String(m.id || '').toLowerCase() === modelId.toLowerCase());
-    const levels = Array.isArray(opt?.supportedEfforts) && opt.supportedEfforts.length
-      ? opt.supportedEfforts
-      : ['low', 'medium', 'high', 'xhigh'];
-    return { mode: 'fixed', levels };
-  }
-  if (idLower === 'antigravity' || cmdName === 'agy' || cmdName === 'antigravity') {
-    const { base, tag } = parsedRoute ? { base: modelId, tag: null } : splitModelEffortSuffix(modelId);
-    if (tag && base) {
-      const set = new Set([tag]);
-      for (const m of avail) {
-        const sp = splitModelEffortSuffix(m.id);
-        if (sp.tag && sp.base.toLowerCase() === base.toLowerCase()) set.add(sp.tag);
-      }
-      const levels = REASONING_ORDER.filter((x) => set.has(x));
-      if (levels.length) return { mode: 'fixed', levels };
-    }
-    return { mode: 'fixed', levels: ['low', 'medium', 'high', 'xhigh', 'max'] };
-  }
-  if (driver === 'Claude' || idLower === 'claude') {
-    return {
-      mode: 'fixed',
-      levels: modelId.toLowerCase().includes('opus') ? ['low', 'medium', 'high', 'max'] : ['low', 'medium', 'high'],
-    };
-  }
-  if (driver === 'OpenCode' || idLower === 'opencode') {
-    return { mode: 'fixed', levels: ['minimal', 'low', 'medium', 'high', 'max'] };
-  }
-  if (driver === 'OpenAiCompatible') {
-    const opt = avail.find((m) => String(m.id || '').toLowerCase() === modelId.toLowerCase());
-    if (Array.isArray(opt?.supportedEfforts) && opt.supportedEfforts.length) {
-      return { mode: 'fixed', levels: opt.supportedEfforts };
-    }
-    const lower = modelId.toLowerCase();
-    const highRange = ['opus', 'max', 'o3', 'o4', 'r1', 'gpt-5', 'gpt-6'].some((kw) => lower.includes(kw));
-    return { mode: 'fixed', levels: highRange ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh'] };
-  }
-  if (driver === 'Acp') {
-    const opt = avail.find((m) => String(m.id || '').toLowerCase() === modelId.toLowerCase());
-    if (Array.isArray(opt?.supportedEfforts) && opt.supportedEfforts.length) {
-      return { mode: 'fixed', levels: opt.supportedEfforts };
-    }
-    return { mode: 'dynamic', levels: REASONING_ORDER };
-  }
-  return { mode: 'none', levels: [] };
+  return resolveModelEfforts(agent, explicitModelId, state.agents);
 }
 
 function resolveEffortPreviewForAgent(agent, modelId, requested) {
@@ -3676,13 +3590,12 @@ function closeRosterModelPopover() {
 
 function buildCascadingModelGroups(agent, currentModelId) {
   const rawList = [];
-  const pushOpt = (id, label, efforts, providerName = '') => {
+  const pushOpt = (id, label, providerName = '') => {
     const clean = String(id || '').trim();
     if (!clean) return;
     rawList.push({
       id: clean,
       label: label || clean,
-      efforts: Array.isArray(efforts) ? efforts : null,
       providerName: providerName || ''
     });
   };
@@ -3690,35 +3603,32 @@ function buildCascadingModelGroups(agent, currentModelId) {
   if (currentModelId) {
     const pr = parseProviderModelRoute(currentModelId);
     const prov = pr ? state.agents.find((a) => a.id === pr.providerId) : null;
-    pushOpt(currentModelId, modelDisplayName(currentModelId, agent), null, prov?.name || '');
+    pushOpt(currentModelId, modelDisplayName(currentModelId, agent), prov?.name || '');
   }
   if (agent?.defaultModel) {
     const pr = parseProviderModelRoute(agent.defaultModel);
     const prov = pr ? state.agents.find((a) => a.id === pr.providerId) : null;
-    pushOpt(agent.defaultModel, modelDisplayName(agent.defaultModel, agent), null, prov?.name || '');
+    pushOpt(agent.defaultModel, modelDisplayName(agent.defaultModel, agent), prov?.name || '');
   }
-  if (agent?.cliDefaultModel) pushOpt(agent.cliDefaultModel, modelDisplayName(agent.cliDefaultModel, agent), null);
+  if (agent?.cliDefaultModel) pushOpt(agent.cliDefaultModel, modelDisplayName(agent.cliDefaultModel, agent));
   if (Array.isArray(agent?.availableModels)) {
     for (const m of agent.availableModels) {
-      if (typeof m === 'string') pushOpt(m, m, null);
-      else if (m && (m.id || m.name)) pushOpt(m.id || m.name, m.label || m.displayName || m.name || m.id, m.supportedEfforts || m.SupportedEfforts || null);
+      if (typeof m === 'string') pushOpt(m, m);
+      else if (m && (m.id || m.name)) pushOpt(m.id || m.name, m.label || m.displayName || m.name || m.id);
     }
   }
   if (agent && !isModelProvider(agent)) {
     for (const p of getCompatibleProvidersForAgent(agent)) {
       for (const m of getProviderModelIds(p)) {
         const route = encodeProviderModelRoute(p.id, m.id);
-        pushOpt(route, `${m.label || m.id} · ${p.name}`, null, p.name);
+        pushOpt(route, `${m.label || m.id} · ${p.name}`, p.name);
       }
     }
   }
 
   const groups = [];
   const byBase = new Map();
-  const isAgy = agent && (
-    String(agent.id || '').toLowerCase() === 'antigravity' ||
-    basename(agent.commandPath || '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase() === 'agy'
-  );
+  const isAgy = isAntigravityAgent(agent);
 
   for (const item of rawList) {
     const isBorrowed = !!parseProviderModelRoute(item.id);
@@ -3727,9 +3637,7 @@ function buildCascadingModelGroups(agent, currentModelId) {
     let grp = byBase.get(key);
     if (!grp) {
       const cap = getAgentSupportedEfforts(agent, item.id);
-      const baseEfforts = (Array.isArray(item.efforts) && item.efforts.length)
-        ? item.efforts
-        : (cap.mode !== 'none' ? cap.levels : []);
+      const baseEfforts = cap.mode === 'none' ? [] : cap.levels;
       grp = {
         key,
         id: base,
@@ -3829,10 +3737,7 @@ function openCascadingModelPicker(cfg) {
     const clean = String(mid || '').trim();
     if (!clean) return '';
     if (parseProviderModelRoute(clean)) return clean.toLowerCase();
-    const isAgy = agent && (
-      String(agent.id || '').toLowerCase() === 'antigravity' ||
-      basename(agent.commandPath || '').replace(/\.(exe|cmd|bat)$/i, '').toLowerCase() === 'agy'
-    );
+    const isAgy = isAntigravityAgent(agent);
     return (isAgy ? splitModelEffortSuffix(clean).base : clean).toLowerCase();
   };
   const activeBase = groupKeyOf(currentModel || defHint);

@@ -202,30 +202,41 @@ public static partial class CliModelDiscoveryService
         if (string.IsNullOrWhiteSpace(cliDefault) && items.Count > 0)
             cliDefault = items[0].Id;
 
-        // Deduplicate & place CLI default at top
-        var dedup = new List<AgentModelOption>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        return (cliDefault, MergeModelOptions(cliDefault, items));
+    }
 
-        if (!string.IsNullOrWhiteSpace(cliDefault))
+    internal static List<AgentModelOption> MergeModelOptions(string cliDefault, List<AgentModelOption> items)
+    {
+        // Settings often supply the label before the CLI catalog supplies the model's effort levels.
+        var models = new List<AgentModelOption>();
+        foreach (var group in items.Where(m => !string.IsNullOrWhiteSpace(m.Id)).GroupBy(m => m.Id, StringComparer.OrdinalIgnoreCase))
         {
-            var match = items.FirstOrDefault(m => string.Equals(m.Id, cliDefault, StringComparison.OrdinalIgnoreCase));
-            seen.Add(cliDefault);
-            dedup.Add(new AgentModelOption(
-                cliDefault,
-                match?.Label ?? cliDefault,
-                match?.Source ?? "default",
-                IsCliDefault: true,
-                SupportedEfforts: match?.SupportedEfforts));
+            var first = group.First();
+            var levels = group.FirstOrDefault(m => m.SupportedEfforts is { Count: > 0 })?.SupportedEfforts;
+            var isDefault = group.Key.Equals(cliDefault, StringComparison.OrdinalIgnoreCase);
+            models.Add(first with { Id = isDefault ? cliDefault : first.Id, IsCliDefault = isDefault, SupportedEfforts = levels });
         }
+        if (!string.IsNullOrWhiteSpace(cliDefault) && !models.Any(m => m.IsCliDefault))
+            models.Add(new(cliDefault, cliDefault, "default", IsCliDefault: true));
+        return models.OrderByDescending(m => m.IsCliDefault).Take(80).ToList();
+    }
 
-        foreach (var m in items)
+    private static List<string>? ReadEffortLevels(JsonElement model)
+    {
+        if (model.ValueKind != JsonValueKind.Object ||
+            !(model.TryGetProperty("supported_reasoning_levels", out var levels) || model.TryGetProperty("supportedEfforts", out levels)) ||
+            levels.ValueKind != JsonValueKind.Array) return null;
+
+        var supported = new HashSet<string>();
+        foreach (var item in levels.EnumerateArray())
         {
-            if (string.IsNullOrWhiteSpace(m.Id) || !seen.Add(m.Id)) continue;
-            dedup.Add(m with { IsCliDefault = string.Equals(m.Id, cliDefault, StringComparison.OrdinalIgnoreCase) });
-            if (dedup.Count >= 80) break;
+            var value = item;
+            if (item.ValueKind == JsonValueKind.Object && !item.TryGetProperty("effort", out value)) continue;
+            if (value.ValueKind != JsonValueKind.String) continue;
+            var level = ReasoningEfforts.Normalize(value.GetString());
+            if (level != ReasoningEfforts.Auto) supported.Add(level);
         }
-
-        return (cliDefault, dedup);
+        return supported.Count == 0 ? null : ReasoningEfforts.OrderedLevels.Where(supported.Contains).ToList();
     }
 
     public static (string DefaultModel, List<AgentModelOption> Models) ParseClaudeSettingsJson(string json)
@@ -257,7 +268,7 @@ public static partial class CliModelDiscoveryService
                             var label = item.TryGetProperty("label", out var il) && il.ValueKind == JsonValueKind.String
                                 ? il.GetString()
                                 : null;
-                            AddClaudeModelIfMissing(list, mid, label, "modelPicker");
+                            AddClaudeModelIfMissing(list, mid, label, "modelPicker", ReadEffortLevels(item));
                         }
                     }
                 }
@@ -327,20 +338,7 @@ public static partial class CliModelDiscoveryService
                 var label = !string.IsNullOrWhiteSpace(disp) && !string.Equals(disp, slug, StringComparison.OrdinalIgnoreCase)
                     ? $"{slug} ({disp})"
                     : slug;
-                List<string>? supportedEfforts = null;
-                if (item.TryGetProperty("supported_reasoning_levels", out var srArr) && srArr.ValueKind == JsonValueKind.Array)
-                {
-                    var levels = new List<string>();
-                    foreach (var lv in srArr.EnumerateArray())
-                    {
-                        var eff = lv.TryGetProperty("effort", out var ep) ? ep.GetString()?.Trim() : null;
-                        if (!string.IsNullOrWhiteSpace(eff))
-                            levels.Add(ReasoningEfforts.Normalize(eff));
-                    }
-                    if (levels.Count > 0)
-                        supportedEfforts = levels.Where(x => x != ReasoningEfforts.Auto).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                }
-                AddIfMissing(list, slug, label, "codex-catalog", supportedEfforts);
+                AddIfMissing(list, slug, label, "codex-catalog", ReadEffortLevels(item));
                 if (list.Count >= 60) break;
             }
         }
@@ -678,7 +676,7 @@ public static partial class CliModelDiscoveryService
                             var id = protocol == ModelProviderProtocols.Gemini && rawId.StartsWith("models/", StringComparison.OrdinalIgnoreCase)
                                 ? rawId["models/".Length..]
                                 : rawId;
-                            if (id.Length > 0) AddIfMissing(models, id, id, "custom-endpoint");
+                            if (id.Length > 0) AddIfMissing(models, id, id, "custom-endpoint", ReadEffortLevels(item));
                         }
                     }
                 }
@@ -728,7 +726,7 @@ public static partial class CliModelDiscoveryService
                     {
                         var mid = item.TryGetProperty("id", out var idp) ? idp.GetString()?.Trim() : null;
                         if (!string.IsNullOrWhiteSpace(mid))
-                            AddIfMissing(list, mid, mid, "custom-endpoint");
+                            AddIfMissing(list, mid, mid, "custom-endpoint", ReadEffortLevels(item));
                     }
                 }
                 else if (doc.RootElement.TryGetProperty("models", out var mArr) && mArr.ValueKind == JsonValueKind.Array)
@@ -738,7 +736,7 @@ public static partial class CliModelDiscoveryService
                         var mid = item.TryGetProperty("id", out var idp) ? idp.GetString()?.Trim()
                             : item.TryGetProperty("name", out var np) ? np.GetString()?.Trim() : null;
                         if (!string.IsNullOrWhiteSpace(mid))
-                            AddIfMissing(list, mid, mid, "custom-endpoint");
+                            AddIfMissing(list, mid, mid, "custom-endpoint", ReadEffortLevels(item));
                     }
                 }
                 if (list.Count > 0) break;
@@ -774,7 +772,8 @@ public static partial class CliModelDiscoveryService
             : trimmed;
     }
 
-    private static void AddClaudeModelIfMissing(List<AgentModelOption> list, string id, string? label, string source)
+    private static void AddClaudeModelIfMissing(List<AgentModelOption> list, string id, string? label, string source,
+        List<string>? supportedEfforts = null)
     {
         var modelId = id.Trim();
         if (modelId.Length == 0) return;
@@ -789,12 +788,13 @@ public static partial class CliModelDiscoveryService
             if (string.Equals(existing.Label, existing.Id, StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(display))
             {
-                list[idx] = existing with { Label = display };
+                existing = existing with { Label = display };
             }
+            list[idx] = existing with { SupportedEfforts = existing.SupportedEfforts ?? supportedEfforts };
             return;
         }
 
         var displayLabel = string.IsNullOrWhiteSpace(label) ? modelId : label.Trim();
-        list.Add(new AgentModelOption(modelId, displayLabel, source));
+        list.Add(new AgentModelOption(modelId, displayLabel, source, SupportedEfforts: supportedEfforts));
     }
 }

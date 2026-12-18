@@ -275,6 +275,9 @@ public static class ModelProviderRouting
 
         var cloned = effective.Clone();
         cloned.DefaultModel = modelId;
+        var routedModel = provider.AvailableModels.FirstOrDefault(m => m.Id.Equals(modelId, StringComparison.OrdinalIgnoreCase));
+        if (routedModel?.SupportedEfforts is { Count: > 0 })
+            cloned.AvailableModels.Insert(0, routedModel);
         cloned.CustomBaseUrl = normalizedBaseUrl;
         cloned.CustomApiKey = provider.CustomApiKey;
         cloned.BorrowedProvider = new BorrowedModelProvider(

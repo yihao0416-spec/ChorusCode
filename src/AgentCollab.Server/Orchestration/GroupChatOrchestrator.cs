@@ -1194,17 +1194,8 @@ public sealed partial class GroupChatOrchestrator
                 {
                     _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: latestId);
                 }
-                var pins = _db.GetPins(conversationId);
-                var lastReset = msgs.FindLastIndex(m => m.SenderType == "system" && m.SenderName == "新会话上下文");
-                var relevant = msgs.Skip(lastReset + 1).Where(m => m.SenderType != "system").ToList();
-                var recentLines = relevant.Where(m => pins.Contains(m.Id)).TakeLast(NormalMemoryBudget.MaxPins)
-                    .Select(m => $"- 固定 · **{m.SenderName}**: {ClampMemoryText(m.Content, 600)}")
-                    .Concat(relevant.Where(m => !pins.Contains(m.Id)).TakeLast(6)
-                    .Select(m => $"- **{m.SenderName}**: {ClampMemoryText(m.Content, 160)}")).ToList();
-                var digest = recentLines.Count > 0
-                    ? "**上下文已压缩摘要**（CLI Session 已重建，以下要点将延续到下一轮）：\n" + JoinMemoryLines(recentLines, NormalMemoryBudget.SummaryChars)
-                    : "上下文已压缩。";
-                var sys = InsertAndPublishSystem(conversationId, "上下文压缩 (/compact)", digest);
+                var digest = BuildCompactDigest(msgs, _db.GetPins(conversationId));
+                var sys = InsertAndPublishSystem(conversationId, MemoryCompactBoundary, digest);
                 return (true, "已完成上下文压缩。", sys);
             }
             case "/mode":
@@ -1477,9 +1468,13 @@ public sealed partial class GroupChatOrchestrator
         {
             digest.AppendLine("**历史对话摘要**：");
             var pins = _db.GetPins(source.Id);
-            foreach (var m in _db.GetFreshContext(source.Id, 20))
+            var history = _db.GetFreshContext(source.Id, 20);
+            RestoreCompactContext(history, null, 0);
+            foreach (var m in history)
             {
-                var body = !pins.Contains(m.Id) && m.Content.Length > 1000 ? m.Content[..1000] + "\n...(已截断)" : m.Content;
+                var body = ContentForContext(m);
+                if (string.IsNullOrWhiteSpace(body)) continue;
+                if (!pins.Contains(m.Id)) body = ClampMemoryText(body, 1000);
                 digest.AppendLine($"- **[{m.SenderName}]**: {body}");
             }
         }
@@ -1858,7 +1853,7 @@ public sealed partial class GroupChatOrchestrator
         }
     }
 
-    private sealed record MemberAttempt(ChatMessage Reply, bool CanReplay, int? FreshPromptLength);
+    private sealed record MemberAttempt(ChatMessage Reply, bool CanReplay, int? FreshPromptLength, string Diagnostic);
 
     private async Task<MemberAttempt?> RunMemberAttemptAsync(
         Conversation conv,
@@ -1946,6 +1941,7 @@ public sealed partial class GroupChatOrchestrator
             var triggerId = progressSnapshot?.TriggerId ?? parentMessageId;
             string Render(List<ChatMessage> messages, bool fresh)
             {
+                if (fresh) RestoreCompactContext(messages, progressSnapshot, parentMessageId);
                 // Long group relays can push the active instruction outside the recent window.
                 if ((fresh || triggerId > member.LastSeenMessageId) && messages.Count >= historyLimit &&
                     messages.All(m => m.Id != triggerId) && !messages.Any(m => IsMemoryBoundary(m) && m.Id > triggerId) &&
@@ -2151,6 +2147,10 @@ public sealed partial class GroupChatOrchestrator
             : errText is not null ? MessageStatuses.Error
             : MessageStatuses.Completed;
 
+        // Claude can stream its API diagnostic as assistant text before reporting the same terminal error.
+        if (effectiveAgent.Driver == AgentDriverType.Claude && errText != null && status == MessageStatuses.Error)
+            finalContent = StripDiagnosticEcho(finalContent, errText);
+        var canReplay = string.IsNullOrWhiteSpace(finalContent) && tools.Count == 0;
         if (errText is not null && status == MessageStatuses.Error)
             finalContent = (finalContent.Length > 0 ? finalContent + "\n\n" : "") + $"[错误] {errText}";
         else if (errText is not null && string.IsNullOrWhiteSpace(finalContent)) finalContent = $"[错误] {errText}";
@@ -2169,7 +2169,7 @@ public sealed partial class GroupChatOrchestrator
         var finalMsg = _db.GetMessage(placeholder.Id)!;
         _db.RecordUsage(finalMsg, agent, firstTokenMs, estimated, costKnown, errText);
         _bus.Publish(conv.Id, "message_completed", finalMsg);
-        return new MemberAttempt(finalMsg, content.Length == 0 && tools.Count == 0, hasSession ? null : prompt.Length);
+        return new MemberAttempt(finalMsg, canReplay, hasSession ? null : prompt.Length, errText ?? "");
     }
 
     private void FlushRedactedDelta(
@@ -2357,7 +2357,9 @@ public sealed partial class GroupChatOrchestrator
             }
             var available = historyLeft - 2 * Environment.NewLine.Length - prefix.Length - suffix.Length;
             if (available < 24) continue;
-            var excerpt = ClampMemoryText(m.Content, Math.Min(available, 6000));
+            var body = ContentForContext(m);
+            if (body.Length == 0 && suffix.Length == 0) continue;
+            var excerpt = ClampMemoryText(body, Math.Min(available, 6000));
             lines[index] = prefix + excerpt + suffix;
             historyLeft -= lines[index]!.Length + 2 * Environment.NewLine.Length;
         }

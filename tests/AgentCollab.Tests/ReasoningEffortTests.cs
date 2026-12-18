@@ -80,8 +80,12 @@ public class ReasoningEffortTests
         var codexArgs = CodexCliDriver.BuildArgs(new AgentRunRequest("c1", codex, "hi", @"E:\ws", null, CancellationToken.None, ReasoningEffort: "high"));
         Assert.Contains("model_reasoning_effort=medium", codexArgs);
 
-        // 2. Claude passes --effort (Opus supports max; Sonnet degrades max -> high)
-        var claudeSonnet = new AgentConfig { Id = "claude", Driver = AgentDriverType.Claude, CommandPath = "claude.exe", DefaultModel = "claude-sonnet-4-5" };
+        // 2. Explicit model limits take precedence over the Claude CLI defaults.
+        var claudeSonnet = new AgentConfig
+        {
+            Id = "claude", Driver = AgentDriverType.Claude, CommandPath = "claude.exe", DefaultModel = "claude-sonnet-4-5",
+            AvailableModels = [new("claude-sonnet-4-5", "Sonnet", "catalog", SupportedEfforts: ["low", "medium", "high"])]
+        };
         var claudeArgs = ClaudeCliDriver.BuildArgs(new AgentRunRequest("c1", claudeSonnet, "hi", @"E:\ws", null, CancellationToken.None, ReasoningEffort: "max"));
         var effIdx = claudeArgs.IndexOf("--effort");
         Assert.True(effIdx >= 0);
@@ -105,6 +109,59 @@ public class ReasoningEffortTests
         var agyArgs = GenericStreamJsonDriver.BuildArgs(new AgentRunRequest("c1", agy, "hi", @"E:\ws", null, CancellationToken.None, ReasoningEffort: "max"));
         Assert.Equal("gemini-4-neon-xhigh", agyArgs[agyArgs.IndexOf("--model") + 1]);
         Assert.Equal("xhigh", agyArgs[agyArgs.IndexOf("--effort") + 1]);
+
+        agy.AvailableModels.Add(new("gemini-4-neon-max", "Max", "agy-cli"));
+        var maxArgs = GenericStreamJsonDriver.BuildArgs(new AgentRunRequest("c1", agy, "hi", @"E:\ws", null, CancellationToken.None, ReasoningEffort: "max"));
+        Assert.Equal("gemini-4-neon-max", maxArgs[maxArgs.IndexOf("--model") + 1]);
+        Assert.Equal("max", maxArgs[maxArgs.IndexOf("--effort") + 1]);
+    }
+
+    [Fact]
+    public void CatalogKeepsEffortLevelsWhenTheDefaultIsDiscoveredFirst()
+    {
+        var models = CliModelDiscoveryService.ParseCodexModelsJson("""
+            {"models":[{"slug":"custom","supported_reasoning_levels":["high",{"effort":"max"}]},
+                       {"slug":"other","supported_reasoning_levels":[{"effort":"xhigh"}]}]}
+            """);
+        Assert.Equal(2, models.Count);
+        var options = CliModelDiscoveryService.MergeModelOptions("custom", [new("custom", "Custom", "settings"), .. models]);
+        Assert.True(options[0].IsCliDefault);
+        Assert.Equal("Custom", options[0].Label);
+        Assert.Equal(["high", "max"], options[0].SupportedEfforts);
+        var codex = new AgentConfig { Id = "codex", Driver = AgentDriverType.Codex, DefaultModel = "custom", AvailableModels = options };
+        var args = CodexCliDriver.BuildArgs(new AgentRunRequest("room", codex, "hi", "work", null, CancellationToken.None, ReasoningEffort: "max"));
+        Assert.Contains("model_reasoning_effort=max", args);
+    }
+
+    [Theory]
+    [InlineData("", "max")]
+    [InlineData("custom-model", "max")]
+    [InlineData("opus", "xhigh")]
+    public void ClaudePassesTheSelectedCliEffort(string model, string effort)
+    {
+        var agent = new AgentConfig { Id = "claude", Driver = AgentDriverType.Claude, DefaultModel = model };
+        var args = ClaudeCliDriver.BuildArgs(new AgentRunRequest("room", agent, "hi", "work", null, CancellationToken.None, ReasoningEffort: effort));
+        Assert.Contains("--effort", args);
+        Assert.Equal(effort, args[args.IndexOf("--effort") + 1]);
+    }
+
+    [Fact]
+    public void BorrowedClaudeModelUsesTheProvidersLimitsAndRememberedEffort()
+    {
+        var agent = new AgentConfig { Id = "claude", Driver = AgentDriverType.Claude };
+        var provider = new AgentConfig
+        {
+            Id = "relay1", Driver = AgentDriverType.OpenAiCompatible, Enabled = true, Protocol = "anthropic-messages",
+            CustomBaseUrl = "https://example.com", AvailableModels = [new("custom", "Custom", "catalog", SupportedEfforts: ["high", "xhigh"])]
+        };
+        const string route = "relay::relay1::custom";
+        var target = ModelProviderRouting.ResolveEffectiveAgent(agent, route, _ => provider, out var error, out _);
+        Assert.Null(error);
+        Assert.NotNull(target);
+        var settings = new AppSettings { ModelDefaultEfforts = new() { ["claude::" + route] = "max" } };
+        var effort = ReasoningEffortResolver.ResolveEffectiveRequestedEffort(settings, target, null);
+        Assert.Equal("max", effort);
+        Assert.Equal("xhigh", ReasoningEffortResolver.ResolveForAgent(target, effort).EffortFlag);
     }
 
     [Fact]

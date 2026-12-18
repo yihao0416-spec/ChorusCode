@@ -158,7 +158,7 @@ def load_ui(page: Page) -> None:
         if path in ("", "/", "/index.html"):
             route.fulfill(content_type="text/html", body=HTML)
             return
-        if path in ("/agent-switch.js", "/agent-switch.css", "/styles.css"):
+        if path in ("/agent-switch.js", "/model-efforts.js", "/agent-switch.css", "/styles.css"):
             file = WEB / path.lstrip("/")
             if not file.is_file():
                 route.abort()
@@ -905,6 +905,7 @@ def verify_reopen_reset_and_custom_model_context(page: Page) -> None:
     assert page.locator("#agentSwitchModel").input_value() == "__custom__"
     assert page.locator("#agentSwitchCustomModel").is_visible()
     assert page.locator("#agentSwitchCustomModel").input_value() == "claude-custom-preview"
+    page.locator("#agentSwitchEffort").select_option("max")
     assert page.locator("#agentSwitchQuotaWarn").is_hidden()
     assert page.locator("#agentSwitchAuthWarn").is_hidden()
     page.locator('input[name="agentSwitchMode"][value="continue"]').check()
@@ -912,6 +913,7 @@ def verify_reopen_reset_and_custom_model_context(page: Page) -> None:
     page.wait_for_function("document.getElementById('modalAgentSwitch').hidden")
     post = last_call(page, "/switch")
     assert post["body"]["agentId"] == "claude" and post["body"]["model"] == "claude-custom-preview"
+    assert post["body"]["reasoningEffort"] == "max"
     assert post["body"]["expectedAgentId"] == "codex" and post["body"]["mode"] == "continue"
 
     # Reopening resets previous edits and an unknown preferred agent falls back safely.

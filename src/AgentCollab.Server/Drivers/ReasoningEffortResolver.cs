@@ -18,9 +18,7 @@ public static class ReasoningEffortResolver
 {
     private static readonly string[] SuffixedTags = ["ultra", "max", "xhigh", "high", "medium", "low", "minimal"];
     private static readonly string[] DefaultCodexLevels = ["low", "medium", "high", "xhigh"];
-    private static readonly string[] DefaultAgyLevels = ["low", "medium", "high", "xhigh", "max"];
-    private static readonly string[] ClaudeOpusLevels = ["low", "medium", "high", "max"];
-    private static readonly string[] ClaudeStandardLevels = ["low", "medium", "high"];
+    private static readonly string[] DefaultClaudeAndAgyLevels = ["low", "medium", "high", "xhigh", "max"];
     private static readonly string[] OpenCodeLevels = ["minimal", "low", "medium", "high", "max"];
 
     public static (string BaseModel, string? EmbeddedEffort) SplitTrailingEffortTag(string? modelId)
@@ -64,6 +62,13 @@ public static class ReasoningEffortResolver
 
             if (!string.IsNullOrEmpty(effectiveModel))
             {
+                if (agent.BorrowedProvider is { } provider)
+                {
+                    var route = ModelProviderRouting.EncodeRoute(provider.ProviderId, provider.ModelId);
+                    var saved = settings.ModelDefaultEfforts.GetValueOrDefault($"{agent.Id}::{route}");
+                    var selected = ReasoningEfforts.Normalize(saved);
+                    if (selected != ReasoningEfforts.Auto) return selected;
+                }
                 var exactKey = $"{agent.Id}::{effectiveModel}";
                 if (settings.ModelDefaultEfforts.TryGetValue(exactKey, out var exactVal))
                 {
@@ -94,18 +99,24 @@ public static class ReasoningEffortResolver
             ? agent.DefaultModel.Trim()
             : (agent.CliDefaultModel ?? string.Empty).Trim();
 
-        if (agent.Driver == AgentDriverType.Codex)
+        var declared = agent.AvailableModels.FirstOrDefault(m =>
+            m.Id.Equals(modelId, StringComparison.OrdinalIgnoreCase) && m.SupportedEfforts is { Count: > 0 })?.SupportedEfforts;
+
+        ResolvedReasoningPlan ResolveLevels(IReadOnlyList<string> defaults)
         {
-            var opt = agent.AvailableModels.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase));
-            IReadOnlyList<string> supported = opt?.SupportedEfforts is { Count: > 0 } ? opt.SupportedEfforts : DefaultCodexLevels;
+            var supported = declared ?? defaults;
             var (resolved, degraded, unsupported) = ReasoningEfforts.ResolveForSupported(normReq, supported);
             return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, supported);
         }
 
+        if (agent.Driver == AgentDriverType.Codex) return ResolveLevels(DefaultCodexLevels);
+        if (agent.Driver == AgentDriverType.Claude) return ResolveLevels(DefaultClaudeAndAgyLevels);
+        if (agent.Driver == AgentDriverType.OpenCode) return ResolveLevels(OpenCodeLevels);
+
         if (GenericStreamJsonDriver.IsAntigravity(agent))
         {
             var (baseName, embedded) = SplitTrailingEffortTag(modelId);
-            if (embedded is not null && !string.IsNullOrEmpty(baseName))
+            if (agent.BorrowedProvider == null && embedded is not null && !string.IsNullOrEmpty(baseName))
             {
                 var siblings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var opt in agent.AvailableModels)
@@ -127,41 +138,19 @@ public static class ReasoningEffortResolver
                 return new ResolvedReasoningPlan(resolved, swapped, degraded, unsupported, supported);
             }
 
-            var (agyResolved, agyDegraded, agyUnsupported) = ReasoningEfforts.ResolveForSupported(normReq, DefaultAgyLevels);
-            return new ResolvedReasoningPlan(agyResolved, null, agyDegraded, agyUnsupported, DefaultAgyLevels);
-        }
-
-        if (agent.Driver == AgentDriverType.Claude)
-        {
-            var supported = modelId.Contains("opus", StringComparison.OrdinalIgnoreCase)
-                ? ClaudeOpusLevels
-                : ClaudeStandardLevels;
-            var (resolved, degraded, unsupported) = ReasoningEfforts.ResolveForSupported(normReq, supported);
-            return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, supported);
-        }
-
-        if (agent.Driver == AgentDriverType.OpenCode)
-        {
-            var (resolved, degraded, unsupported) = ReasoningEfforts.ResolveForSupported(normReq, OpenCodeLevels);
-            return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, OpenCodeLevels);
+            return ResolveLevels(DefaultClaudeAndAgyLevels);
         }
 
         if (agent.Driver == AgentDriverType.OpenAiCompatible)
         {
-            var opt = agent.AvailableModels.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase));
-            IReadOnlyList<string> supported = opt?.SupportedEfforts is { Count: > 0 }
-                ? opt.SupportedEfforts
-                : (modelId.Contains("opus", StringComparison.OrdinalIgnoreCase) ||
+            var highRange = modelId.Contains("opus", StringComparison.OrdinalIgnoreCase) ||
                    modelId.Contains("max", StringComparison.OrdinalIgnoreCase) ||
                    modelId.Contains("o3", StringComparison.OrdinalIgnoreCase) ||
                    modelId.Contains("o4", StringComparison.OrdinalIgnoreCase) ||
                    modelId.Contains("r1", StringComparison.OrdinalIgnoreCase) ||
                    modelId.Contains("gpt-5", StringComparison.OrdinalIgnoreCase) ||
-                   modelId.Contains("gpt-6", StringComparison.OrdinalIgnoreCase))
-                    ? DefaultAgyLevels
-                    : DefaultCodexLevels;
-            var (resolved, degraded, unsupported) = ReasoningEfforts.ResolveForSupported(normReq, supported);
-            return new ResolvedReasoningPlan(resolved, null, degraded, unsupported, supported);
+                   modelId.Contains("gpt-6", StringComparison.OrdinalIgnoreCase);
+            return ResolveLevels(highRange ? DefaultClaudeAndAgyLevels : DefaultCodexLevels);
         }
 
         if (agent.Driver == AgentDriverType.Acp)

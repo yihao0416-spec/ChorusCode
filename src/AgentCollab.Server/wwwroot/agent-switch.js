@@ -3,9 +3,9 @@
 // not interfere with app.js modal bookkeeping), delegated click handling for
 // error-card actions, focus/keyboard management, and all network/refresh flows.
 
-const MODAL_ID = 'modalAgentSwitch';
+import { REASONING_ORDER as EFFORT_ORDER, normalizeEffortId, resolveModelEfforts } from './model-efforts.js';
 
-const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const MODAL_ID = 'modalAgentSwitch';
 const EFFORT_LABELS = {
   auto: '自动（跟随模型默认）',
   minimal: '极简 (minimal)',
@@ -270,13 +270,6 @@ export function createAgentSwitch(deps = {}) {
     return REASON_LABELS[kind] || REASON_LABELS.unknown;
   }
 
-  function normalizeEffortId(v) {
-    const s = String(v ?? '').trim().toLowerCase();
-    if (!s || s === 'auto') return 'auto';
-    if (s === 'none' || s === 'off') return 'minimal';
-    return EFFORT_ORDER.includes(s) ? s : 'auto';
-  }
-
   function effortLabel(id) {
     const norm = normalizeEffortId(id);
     return EFFORT_LABELS[norm] || String(id || '');
@@ -470,33 +463,7 @@ export function createAgentSwitch(deps = {}) {
         if (res && Array.isArray(res.levels)) return { mode: res.mode || 'fixed', levels: res.levels };
       } catch { /* fall through */ }
     }
-    if (!agent) return { mode: 'none', levels: [] };
-    const rawModel = String(modelId || agent.defaultModel || agent.cliDefaultModel || '').trim();
-    const route = /^relay::([^:]+)::(.+)$/.exec(rawModel);
-    const bareModel = route ? route[2].trim() : rawModel;
-    const avail = Array.isArray(agent.availableModels) ? agent.availableModels : [];
-    const opt = avail.find((m) => String(m?.id || '').toLowerCase() === bareModel.toLowerCase())
-      || avail.find((m) => String(m?.id || '').toLowerCase() === rawModel.toLowerCase());
-    const explicit = Array.isArray(opt?.supportedEfforts) ? opt.supportedEfforts.map((x) => String(x).toLowerCase()) : [];
-    const driver = String(agent.driver || '');
-    const idLower = String(agent.id || '').toLowerCase();
-    if (driver === 'Codex' || idLower === 'codex') {
-      return { mode: 'fixed', levels: explicit.length ? explicit : ['low', 'medium', 'high', 'xhigh'] };
-    }
-    if (driver === 'Claude' || idLower === 'claude') {
-      const levels = bareModel.toLowerCase().includes('opus') ? ['low', 'medium', 'high', 'max'] : ['low', 'medium', 'high'];
-      return { mode: 'fixed', levels: explicit.length ? explicit : levels };
-    }
-    if (driver === 'OpenCode' || idLower === 'opencode') {
-      return { mode: 'fixed', levels: explicit.length ? explicit : ['minimal', 'low', 'medium', 'high', 'max'] };
-    }
-    if (driver === 'OpenAiCompatible') {
-      const lower = bareModel.toLowerCase();
-      const highRange = ['opus', 'max', 'o3', 'o4', 'r1', 'gpt-5', 'gpt-6'].some((kw) => lower.includes(kw));
-      return { mode: 'fixed', levels: explicit.length ? explicit : (highRange ? ['low', 'medium', 'high', 'xhigh', 'max'] : ['low', 'medium', 'high', 'xhigh']) };
-    }
-    if (driver === 'Acp') return { mode: explicit.length ? 'fixed' : 'dynamic', levels: explicit.length ? explicit : EFFORT_ORDER };
-    return { mode: 'none', levels: [] };
+    return resolveModelEfforts(agent, modelId, state().agents);
   }
 
   function rememberedEffort(agent, modelId) {

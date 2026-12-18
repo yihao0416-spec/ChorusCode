@@ -152,15 +152,19 @@ public sealed partial class GroupChatOrchestrator
         // /clear 之前的历史完全隔离；/compact 之前的消息不逐条重放，但固定记忆与 query 检索仍可引用。
         var scope = messages.Where(m => m.Id > clearId && m.Id <= upper && !IsMemoryBoundary(m)).ToList();
         var conversational = scope.Where(m => m.SenderType != "system").ToList();
+        // Keep failure counts and tool history, but never treat a provider error as a decision or a search result.
+        var work = conversational.Where(m => m.Status != MessageStatuses.Error).ToList();
         var preBoundaryCount = lastBoundary is null ? 0 : messages.Count(m => m.Id < lastBoundary.Id);
 
         HashSet<long> pinIds;
         try { pinIds = _db.GetPins(conv.Id); }
         catch { pinIds = []; }
+        if (lastBoundary != null && NeedsDigestRefresh(lastBoundary))
+            lastBoundary.Content = BuildCompactDigest(messages.Where(m => m.Id < lastBoundary.Id).ToList(), pinIds);
         HashSet<long> requirementIds;
         try { requirementIds = _db.GetProjectRequirementIds(conv.Id); }
         catch { requirementIds = []; }
-        var pinnedMessages = conversational.Where(m => pinIds.Contains(m.Id))
+        var pinnedMessages = work.Where(m => pinIds.Contains(m.Id))
             .OrderBy(m => requirementIds.Contains(m.Id)).ToList();
 
         // 附件、工具调用与文件引用（覆盖整个有效历史，用于统计与摘要）。
@@ -191,7 +195,8 @@ public sealed partial class GroupChatOrchestrator
         var fileCount = fileKeys.Count;
 
         // 上下文窗口：/clear 与 /compact 之后最近的原文。
-        var recentWindow = conversational.Where(m => m.Id > softFloorId).ToList();
+        var recentAttempts = conversational.Where(m => m.Id > softFloorId).ToList();
+        var recentWindow = recentAttempts.Where(m => m.Status != MessageStatuses.Error).ToList();
         var recentWindowIds = recentWindow.TakeLast(budget.MaxVerbatimMessages).Select(m => m.Id).ToHashSet();
         var recentTools = toolCalls.Where(t => t.Message.Id > softFloorId).ToList();
 
@@ -199,7 +204,7 @@ public sealed partial class GroupChatOrchestrator
         var normalizedQuery = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
         var queryHits = normalizedQuery is null
             ? new List<(ChatMessage Message, int Score)>()
-            : SearchMemoryByQuery(conversational, normalizedQuery);
+            : SearchMemoryByQuery(work, normalizedQuery);
         var prioritizedHits = queryHits
             .Where(hit => !recentWindowIds.Contains(hit.Message.Id) && !pinIds.Contains(hit.Message.Id))
             .ToList();
@@ -223,13 +228,16 @@ public sealed partial class GroupChatOrchestrator
         if (runProgress != null && (runProgress.TriggerId <= clearId || runProgress.TriggerId > upper))
             runProgress = null;
 
+        var activeUser = recentWindow.LastOrDefault(m => m.SenderType == "user");
+        if (activeUser == null && runProgress is { Stages.Count: > 0 })
+            activeUser = work.FirstOrDefault(m => m.Id == runProgress.TriggerId && m.SenderType == "user");
         var sections = new List<string?>
         {
             BuildMemoryHeaderSection(conv, member, budget, scope.Count, conversational, attachmentCount, fileCount,
                 throughId, lastBoundary, preBoundaryCount),
             BuildMemoryPinnedSection(budget, pinnedMessages, requirementIds),
             BuildMemoryRequirementSection(budget, recentWindow, pinIds),
-            BuildMemoryProgressSection(budget, scope, conversational, recentWindow, tasks, runProgress),
+            BuildMemoryProgressSection(budget, scope, conversational, recentAttempts, tasks, runProgress),
             BuildMemoryUncertaintySection(budget, recentWindow),
             BuildMemoryToolsSection(budget, recentTools),
             gitInfo.Section,
@@ -247,7 +255,7 @@ public sealed partial class GroupChatOrchestrator
 
         return new TransferMemory(summaryText, scope.Count, fileCount, attachmentCount, selectedRecent)
         {
-            LatestUser = recentWindow.LastOrDefault(m => m.SenderType == "user"),
+            LatestUser = activeUser,
             Matches = queryHits.Take(10).Select(h => CloneForTransfer(h.Message, budget)).ToList()
         };
     }
@@ -255,6 +263,69 @@ public sealed partial class GroupChatOrchestrator
     private static bool IsMemoryBoundary(ChatMessage message) =>
         message.SenderType == "system" &&
         message.SenderName is MemoryClearBoundary or MemoryCompactBoundary;
+
+    private static string BuildCompactDigest(List<ChatMessage> messages, HashSet<long> pins)
+    {
+        var lastReset = messages.FindLastIndex(m => m.SenderType == "system" && m.SenderName == MemoryClearBoundary);
+        var relevant = messages.Skip(lastReset + 1).Where(m => m.SenderType != "system")
+            .Select(m => (m.Id, m.SenderName, Text: ContentForContext(m)))
+            .Where(m => !string.IsNullOrWhiteSpace(m.Text)).ToList();
+        var lines = relevant.Where(m => pins.Contains(m.Id)).TakeLast(NormalMemoryBudget.MaxPins)
+            .Select(m => $"- 固定 · **{m.SenderName}**: {ClampMemoryText(m.Text, 600)}")
+            .Concat(relevant.Where(m => !pins.Contains(m.Id)).TakeLast(6)
+                .Select(m => $"- **{m.SenderName}**: {ClampMemoryText(m.Text, 160)}"));
+        var digest = JoinMemoryLines(lines, NormalMemoryBudget.SummaryChars);
+        return digest.Length == 0 ? "上下文已压缩。" : "**上下文已压缩**（下一轮将用以下摘要启动新会话）\n" + digest;
+    }
+
+    private static bool NeedsDigestRefresh(ChatMessage boundary) =>
+        boundary is { SenderName: MemoryCompactBoundary } &&
+        boundary.Content.StartsWith("**上下文已压缩摘要**", StringComparison.Ordinal) &&
+        (boundary.Content.Contains("API Error:", StringComparison.OrdinalIgnoreCase) ||
+         boundary.Content.Contains("[错误]") || boundary.Content.Contains("内容太长"));
+
+    private void RestoreCompactContext(List<ChatMessage> messages, RunProgress? progress, long parentId)
+    {
+        if (messages.FirstOrDefault(IsMemoryBoundary) is not { SenderName: MemoryCompactBoundary } boundary) return;
+        var triggerId = progress is { Stages.Count: > 0 } ? progress.TriggerId : 0;
+        var resuming = triggerId > 0 && triggerId < boundary.Id;
+        var refresh = NeedsDigestRefresh(boundary);
+        if (!refresh && !resuming) return;
+
+        // Rebuild legacy summaries on detached rows only. Explicitly resumed work can predate /compact but never /clear.
+        var prior = _db.GetMessages(boundary.ConversationId, beforeId: boundary.Id);
+        if (refresh) boundary.Content = BuildCompactDigest(prior, _db.GetPins(boundary.ConversationId));
+        if (!resuming) return;
+        var reset = prior.FindLastIndex(m => m.SenderType == "system" && m.SenderName == MemoryClearBoundary);
+        var task = prior.Skip(reset + 1).FirstOrDefault(m => m.Id == triggerId && m.SenderType == "user");
+        if (task == null) return;
+        messages.Add(task);
+        var parent = prior.FirstOrDefault(m => m.Id == parentId && m.Id > task.Id && m.SenderType == "agent");
+        if (parent != null) messages.Add(parent);
+        messages.Sort((a, b) => a.Id.CompareTo(b.Id));
+    }
+
+    private static string StripDiagnosticEcho(string text, string error)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        var diagnostic = error.Trim();
+        if (!diagnostic.StartsWith("API Error:", StringComparison.OrdinalIgnoreCase) &&
+            AgentFailover.Classify(diagnostic) != AgentFailover.Context) return text;
+        var output = text.TrimEnd();
+        if (!output.EndsWith(diagnostic, StringComparison.Ordinal)) return text;
+        return output[..^diagnostic.Length].TrimEnd();
+    }
+
+    private static string ContentForContext(ChatMessage message)
+    {
+        if (message.SenderType != "agent" || message.Status != MessageStatuses.Error) return message.Content;
+        // Older messages may contain both assistant text and the appended diagnostic.
+        const string marker = "[错误] ";
+        var position = message.Content.LastIndexOf(marker, StringComparison.Ordinal);
+        if (position <= 0) return string.Empty;
+        var partial = StripDiagnosticEcho(message.Content[..position].TrimEnd(), message.Content[(position + marker.Length)..]);
+        return partial.Length == 0 ? string.Empty : $"[此轮未完成] {partial}";
+    }
 
     // ---- 消息选择（近期原文 + 固定记忆 + query 相关历史） ----
 
@@ -526,7 +597,10 @@ public sealed partial class GroupChatOrchestrator
         if (cancelled.Count > 0)
             interruptionParts.Add($"用户中断 {cancelled.Count} 条（最新 #{cancelled[^1].Id}：{OneLineMemoryText(cancelled[^1].Content, budget.Compact ? 24 : 52)}）");
         if (errors.Count > 0)
-            interruptionParts.Add($"失败 {errors.Count} 条（最新 #{errors[^1].Id}：{OneLineMemoryText(errors[^1].Content, budget.Compact ? 24 : 52)}）");
+        {
+            var partial = OneLineMemoryText(ContentForContext(errors[^1]), budget.Compact ? 24 : 52);
+            interruptionParts.Add($"失败 {errors.Count} 条（最新 #{errors[^1].Id}）{partial}");
+        }
         if (streaming.Count > 0)
             interruptionParts.Add($"未完成输出 {streaming.Count} 条（最新 #{streaming[^1].Id}）");
         if (interruptionParts.Count > 0)

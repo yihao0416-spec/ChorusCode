@@ -177,6 +177,50 @@ def verify_protocol_filtering_and_optgroup_rendering(page: Page) -> None:
     page.keyboard.press("Escape")
 
 
+def verify_max_effort_in_model_picker(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""() => {
+        window.api = async (path, options) => JSON.parse(options.body);
+        const provider = state.agents.find(a => a.id === 'prov-ant');
+        provider.availableModels[0].supportedEfforts = ['high', 'xhigh'];
+        const picker = document.getElementById('heroDirectAgent');
+        picker.value = 'claude';
+        picker.dispatchEvent(new Event('change'));
+        initCustomSelects();
+    }""")
+    page.locator('.cselect-wrap:has(#heroDirectModel) .cselect-trigger').click()
+    page.locator('[data-cascade-model="relay::prov-ant::claude-opus-4-6"]').click()
+    levels = page.locator('#modelEffortSubPane [data-pick-effort]').evaluate_all('els => els.map(el => el.dataset.pickEffort)')
+    assert levels == ['high', 'xhigh'], levels
+    page.locator('[data-cascade-model="claude-sonnet-4-6"]').click()
+    page.locator('#modelEffortSubPane [data-pick-effort="max"]').click()
+    assert page.evaluate('state.heroDirectEffort') == 'max'
+    assert page.evaluate("state.settings.modelDefaultEfforts['claude::claude-sonnet-4-6']") == 'max'
+
+
+def verify_agy_max_variant_in_model_picker(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""() => {
+        window.api = async (path, options) => JSON.parse(options.body);
+        state.agents.push({
+            id: 'antigravity', name: 'Antigravity', driver: 'StreamJson', enabled: true, installed: true,
+            defaultModel: 'gemini-high', availableModels: [{ id: 'gemini-high' }, { id: 'gemini-max' }]
+        });
+        renderAgentSelects();
+        const picker = document.getElementById('heroDirectAgent');
+        picker.value = 'antigravity';
+        picker.dispatchEvent(new Event('change'));
+        initCustomSelects();
+    }""")
+    page.locator('.cselect-wrap:has(#heroDirectModel) .cselect-trigger').click()
+    page.locator('[data-cascade-model="gemini"]').click()
+    levels = page.locator('#modelEffortSubPane [data-pick-effort]').evaluate_all('els => els.map(el => el.dataset.pickEffort)')
+    assert levels == ['high', 'max'], levels
+    page.locator('#modelEffortSubPane [data-pick-effort="max"]').click()
+    assert page.locator('#heroDirectModel').input_value() == 'gemini-max'
+    assert page.evaluate("state.settings.modelDefaultEfforts['antigravity::gemini']") == 'max'
+
+
 def verify_settings_provider_tab_and_legacy_warning(page: Page) -> None:
     install_fixture(page)
     page.evaluate("renderAgentManagerList(); document.getElementById('modalSettings').hidden = false; switchSettingsTab('relays');")
@@ -271,6 +315,8 @@ def main() -> None:
     tests = [
         verify_providers_never_appear_as_executable_agents,
         verify_protocol_filtering_and_optgroup_rendering,
+        verify_max_effort_in_model_picker,
+        verify_agy_max_variant_in_model_picker,
         verify_settings_provider_tab_and_legacy_warning,
         verify_group_roster_always_visible,
         verify_sidebar_conv_item_no_hover_shift,
