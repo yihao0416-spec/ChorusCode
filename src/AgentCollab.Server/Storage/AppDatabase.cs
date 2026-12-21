@@ -206,6 +206,7 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "messages", "output_tokens", "INTEGER NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "messages", "cost_usd", "REAL NOT NULL DEFAULT 0");
             EnsureColumnExists(conn, "messages", "model_used", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "messages", "model_route", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "messages", "sender_member_id", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "auth_status", "TEXT NOT NULL DEFAULT 'unknown'");
             EnsureColumnExists(conn, "agents", "auth_summary", "TEXT NOT NULL DEFAULT ''");
@@ -989,7 +990,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = $"""
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route
             FROM messages
             WHERE conversation_id = $convId AND id > $afterId AND id < $beforeId
             ORDER BY id {(newestFirst ? "DESC" : "ASC")} LIMIT $limit;
@@ -1055,7 +1056,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = """
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route
             FROM messages WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", messageId);
@@ -1083,11 +1084,11 @@ public sealed partial class AppDatabase
                 INSERT INTO messages (
                     conversation_id, sender_type, sender_agent_id, sender_member_id, sender_name, sender_color,
                     content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                    attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used
+                    attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, model_route
                 ) VALUES (
                     $convId, $senderType, $senderAgentId, $senderMemberId, $senderName, $senderColor,
                     $content, $thinking, $toolCallsJson, $status, $hopDepth, $parentMessageId, $createdAt,
-                    $attachmentsJson, $durationMs, $inputTokens, $outputTokens, $costUsd, $modelUsed
+                    $attachmentsJson, $durationMs, $inputTokens, $outputTokens, $costUsd, $modelUsed, $modelRoute
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -1110,6 +1111,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$outputTokens", msg.OutputTokens);
             cmd.Parameters.AddWithValue("$costUsd", msg.CostUsd);
             cmd.Parameters.AddWithValue("$modelUsed", msg.ModelUsed ?? string.Empty);
+            cmd.Parameters.AddWithValue("$modelRoute", msg.ModelRoute ?? string.Empty);
             var id = (long)(cmd.ExecuteScalar() ?? 0L);
             tx?.Commit();
             msg.Id = id;
@@ -1230,7 +1232,8 @@ public sealed partial class AppDatabase
             OutputTokens = r.IsDBNull(16) ? 0 : r.GetInt32(16),
             CostUsd = r.IsDBNull(17) ? 0 : r.GetDouble(17),
             ModelUsed = r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : string.Empty,
-            SenderMemberId = r.FieldCount > 19 && !r.IsDBNull(19) ? r.GetString(19) : string.Empty
+            SenderMemberId = r.FieldCount > 19 && !r.IsDBNull(19) ? r.GetString(19) : string.Empty,
+            ModelRoute = r.FieldCount > 20 && !r.IsDBNull(20) ? r.GetString(20) : string.Empty
         };
     }
 

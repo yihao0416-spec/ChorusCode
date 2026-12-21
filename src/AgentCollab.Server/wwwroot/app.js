@@ -12,6 +12,7 @@ import { initWorkspace, agentCapabilities } from './workspace.js';
 import { initReview } from './review.js';
 import { initInbox } from './inbox.js';
 import { createAgentSwitch } from './agent-switch.js';
+import { createThinkingTrace, messageTools } from './thinking-trace.js';
 import {
   REASONING_ORDER, encodeProviderModelRoute, isAntigravityAgent, normalizeEffortId,
   parseProviderModelRoute, resolveModelEfforts, splitModelEffortSuffix
@@ -187,7 +188,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.48' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.49' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -436,7 +437,7 @@ async function api(url, options = {}) {
   } catch (cause) {
     if (options.signal?.aborted || cause.name === 'AbortError') throw cause;
     const error = new Error('暂时无法连接本地服务，请稍后重试', { cause });
-    showToast(error.message, 'error');
+    if (!options.silent) showToast(error.message, 'error');
     error.reported = true;
     throw error;
   }
@@ -446,7 +447,7 @@ async function api(url, options = {}) {
       const data = await res.json();
       if (data.error || data.message) msg = data.error || data.message;
     } catch {}
-    showToast(msg, 'error');
+    if (!options.silent) showToast(msg, 'error');
     const error = new Error(msg);
     error.reported = true;
     throw error;
@@ -967,7 +968,7 @@ let customSelectGlobalBound = false;
 
 function initCustomSelects() {
   document.querySelectorAll('select').forEach((selectEl) => {
-    if (customSelectRegistry.has(selectEl) || selectEl.closest('#modalAgentSwitch, #agentFailoverSettings')) return;
+    if (customSelectRegistry.has(selectEl) || selectEl.closest('#modalAgentSwitch, #agentFailoverSettings, .thinking-box, #settingTranslationModel')) return;
     if (selectEl.hasAttribute('data-hop-limit')) populateHopLimitOptions(selectEl);
     const isPill = selectEl.classList.contains('select-pill');
     const isAgentPill = selectEl.classList.contains('agent-pill');
@@ -3219,6 +3220,7 @@ function switchComposer(key) {
   renderAttachmentStrips();
 }
 function leaveSelection(key) {
+  thinkingTrace.clear();
   inbox.remember();
   pageVersion++;
   selectionVersion++;
@@ -3237,6 +3239,7 @@ async function selectConversation(id, recordHistory = true, createdDetail = null
   if (version !== selectionVersion) return;
   inbox.remember();
   state.eventSource?.close();
+  if (state.activeId !== id) thinkingTrace.clear();
   closeWorkspacePopover();
   closeRosterModelPopover();
   switchComposer(id);
@@ -4256,7 +4259,9 @@ function renderTimeline() {
   const tl = $('timeline');
   const older = d.hasOlder ? '<button type="button" class="btn btn-ghost" data-history="before">查看更早消息</button>' : '';
   const newer = d.hasNewer ? '<button type="button" class="btn btn-ghost" data-history="after">查看后续消息</button>' : '';
+  const savedTraceScrolls = thinkingTrace.captureTimeline();
   tl.innerHTML = older + d.messages.map(renderMessageCard).join('') + newer;
+  thinkingTrace.restoreTimeline(tl, savedTraceScrolls);
   tl.scrollTop = tl.scrollHeight;
   updateScrollBottomButton();
 }
@@ -4287,15 +4292,6 @@ function formatMsgTime(iso) {
   const dt = new Date(iso);
   if (Number.isNaN(dt.getTime())) return '';
   return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-
-function savedTools(raw) {
-  try {
-    return JSON.parse(raw || '[]').map(t => ({
-      id: t.id ?? t.Id, name: t.name ?? t.Name, input: t.input ?? t.Input,
-      output: t.output ?? t.Output, status: t.status ?? t.Status, isError: t.isError ?? t.IsError
-    }));
-  } catch { return []; }
 }
 
 const liveMsgPhases = new Map(); // msgId -> { phase, startedAtMs }
@@ -4347,6 +4343,14 @@ function classifyToolCall(t) {
   const paths = extractFileChangeSummary(inputStr);
   const firstFile = paths[0] ? basename(paths[0]) : '';
 
+  if (/web_?search|search_?web|google_search/.test(n) || /web_?fetch|fetch_?url|read_url|open_url/.test(n)) {
+    let target = inputStr;
+    try {
+      const data = JSON.parse(inputStr);
+      target = data?.query || data?.url || data?.queries?.join(', ') || data?.Query || data?.Url || inputStr;
+    } catch {}
+    return n.includes('search') ? { cat: 'web', verb: '网页搜索', target } : { cat: 'fetch', verb: '网页获取', target };
+  }
   if (n.includes('file_change') || n.includes('edit') || n.includes('write') || n.includes('replace_file') || n.includes('patch') || n === 'multiedit') {
     const target = paths.length > 1 ? `${firstFile} 等 ${paths.length} 个文件` : (firstFile || '工作区文件');
     return { cat: 'edit', icon: '✏️', verb: '修改文件', target };
@@ -4365,84 +4369,55 @@ function classifyToolCall(t) {
     return { cat: 'search', icon: '🔍', verb: '检索代码', target: query || '项目目录' };
   }
   if (n === 'bash' || n.includes('command') || n.includes('shell') || n.includes('terminal')) {
-    let cmd = inputStr.trim();
+    let command = inputStr.trim();
+    let description = '';
     try {
       const obj = JSON.parse(inputStr);
-      if (typeof obj?.command === 'string') cmd = obj.command.trim();
-      else if (typeof obj?.CommandLine === 'string') cmd = obj.CommandLine.trim();
+      command = String(obj?.command || obj?.CommandLine || inputStr).trim();
+      description = String(obj?.description || '').trim();
     } catch {}
-    return { cat: 'cmd', icon: '⚡', verb: '执行命令', target: cmd.slice(0, 72) || 'Shell' };
+    if (/(?:^|[;&|\s])(?:rg|grep|git\s+grep|findstr|fd)(?:\s|$)/i.test(command)) {
+      return { cat: 'search', icon: '🔍', verb: '检索代码', target: (description || command).slice(0, 300) };
+    }
+    if (/(?:^|[;&|\s])(?:Get-Content|gc|cat|type|sed|head|tail)(?:\s|$)/i.test(command)) {
+      return { cat: 'read', icon: '📖', verb: '读取文件', target: (description || firstFile || command).slice(0, 300) };
+    }
+    return { cat: 'cmd', icon: '⚡', verb: '执行命令', target: (description || command).slice(0, 300) || 'Shell' };
   }
   return { cat: 'tool', icon: '🔌', verb: nameRaw, target: firstFile || '' };
 }
 
-function buildLiveActivityHtml(m, tools) {
-  if (m.status !== 'streaming') return '';
-  let info = liveMsgPhases.get(m.id);
-  const startedAtMs = info?.startedAtMs || (m.createdAt ? Date.parse(m.createdAt) || Date.now() : Date.now());
-  if (!info) {
-    info = { phase: 'thinking', startedAtMs };
-    liveMsgPhases.set(m.id, info);
+function renderToolRefs(inputStr) {
+  if (!inputStr || typeof inputStr !== 'string') return '';
+  const found = new Set(extractFileChangeSummary(inputStr));
+  const winRe = /[A-Za-z]:\\[^"\r\n\t<>|*?]+/g;
+  let match;
+  while ((match = winRe.exec(inputStr)) !== null && found.size < 3) {
+    const path = match[0].replace(/[\\,;.)]+$/, '');
+    if (path.length > 3) found.add(path);
   }
+  if (!found.size) return '';
+  const refs = [...found].slice(0, 3).map(path => buildRefPillHtml({ label: '', rawTarget: path, compact: true }));
+  return `<div class="tool-ref-row">${refs.join('')}</div>`;
+}
+
+function livePhaseLabel(msg, tools) {
+  const phase = liveMsgPhases.get(msg.id)?.phase;
+  if (phase === 'reasoning_retry') return '推理用完了输出额度，正在降低思考强度重试';
+  const active = tools.findLast(tool => tool.status === 'running');
+  if (active) return `正在${classifyToolCall(active).verb}`;
+  if (phase === 'responding' || (msg.content && !phase)) return '正在输出回复';
+  if (phase === 'tool' || (!phase && tools.length)) return '正在整合结果';
+  return '正在思考';
+}
+
+function buildLiveActivityHtml(msg) {
+  if (msg.status !== 'streaming') return '';
+  const started = liveMsgPhases.get(msg.id)?.startedAtMs || Date.parse(msg.createdAt) || Date.now();
+  if (!liveMsgPhases.has(msg.id)) liveMsgPhases.set(msg.id, { startedAtMs: started });
   ensureLiveElapsedTicker();
-
-  const runningTool = [...tools].reverse().find((t) => t.status === 'running');
-  let phaseCls = 'phase-thinking';
-  let phaseLabel = '🧠 正在思考';
-  let detail = '';
-
-  if (runningTool) {
-    const cl = classifyToolCall(runningTool);
-    phaseCls = `phase-${cl.cat}`;
-    phaseLabel = `${cl.icon} 正在${cl.verb}`;
-    detail = cl.target;
-  } else if (info.phase === 'reasoning_retry') {
-    phaseLabel = '正在降低思考强度重试';
-    detail = '推理用完了输出额度，仅本轮调整';
-  } else if (info.phase === 'thinking') {
-    phaseCls = 'phase-thinking';
-    phaseLabel = '🧠 正在深度思考';
-    const thLines = String(m.thinking || '').trim().split(/\r?\n/).filter(Boolean);
-    detail = thLines.length ? thLines[thLines.length - 1].slice(0, 80) : '分析需求与上下文…';
-  } else if (m.content) {
-    phaseCls = 'phase-respond';
-    phaseLabel = '✍️ 正在输出回复';
-    detail = tools.length ? `已完成 ${tools.length} 步工具调用` : '';
-  } else if (tools.length > 0) {
-    const lastCl = classifyToolCall(tools[tools.length - 1]);
-    phaseCls = 'phase-thinking';
-    phaseLabel = '🧠 正在整合结果';
-    detail = `刚完成 ${lastCl.verb}${lastCl.target ? `: ${lastCl.target}` : ''}`;
-  }
-
-  const secs = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
-  const initTimer = `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
-
-  const recentSteps = tools.slice(-4);
-  const railHtml = recentSteps.length
-    ? `<div class="live-step-rail">${recentSteps.map((t) => {
-        const cl = classifyToolCall(t);
-        const stCls = t.status === 'running' ? 'running' : (t.isError ? 'error' : 'done');
-        const stGlyph = t.status === 'running' ? '◌' : (t.isError ? '✕' : '✓');
-        return `<div class="live-step-row ${stCls}">` +
-          `<span class="live-step-state">${stGlyph}</span>` +
-          `<span>${cl.icon}</span>` +
-          `<span class="live-step-text">${escapeHtml(cl.verb)}${cl.target ? ` · ${escapeHtml(cl.target)}` : ''}</span>` +
-          `</div>`;
-      }).join('')}</div>`
-    : '';
-
-  return `<div class="live-activity-card ${phaseCls}">` +
-    `<div class="live-activity-top">` +
-      `<div class="live-activity-left">` +
-        `<span class="live-phase-dot" aria-hidden="true"></span>` +
-        `<span class="live-phase-title">${escapeHtml(phaseLabel)}</span>` +
-        (detail ? `<span class="live-phase-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}</span>` : '') +
-      `</div>` +
-      `<span class="live-elapsed" data-started-at="${startedAtMs}">${initTimer}</span>` +
-    `</div>` +
-    railHtml +
-    `</div>`;
+  return `<span class="live-phase-title">${escapeHtml(livePhaseLabel(msg, messageTools(msg)))}</span>` +
+    `<span class="live-elapsed" data-started-at="${started}">00:00</span>`;
 }
 
 function renderMessageCard(m) {
@@ -4501,9 +4476,6 @@ function renderMessageCard(m) {
     `<button class="msg-mini-btn" data-fork-msg="${m.id}" title="从此处分叉出独立会话" type="button">⑂ 分叉</button>` +
   `</span>`;
 
-  let tools = [];
-  tools = savedTools(m.toolCallsJson);
-
   let atts = [];
   try { atts = JSON.parse(m.attachmentsJson || '[]'); } catch {}
 
@@ -4516,65 +4488,6 @@ function renderMessageCard(m) {
             : `<span class="msg-file-pill">📄 ${escapeHtml(a.fileName)}</span>`
       ).join('')}</div>`
     : '';
-
-  const thinkingHtml = m.thinking
-    ? `<details class="thinking-box"><summary>思考过程</summary><div class="thinking-content">${escapeHtml(m.thinking)}</div></details>`
-    : '';
-
-  const extractToolPaths = (inputStr) => {
-    if (!inputStr || typeof inputStr !== 'string') return [];
-    const found = new Set(extractFileChangeSummary(inputStr));
-    const winRe = /[A-Za-z]:\\[^"\r\n\t<>|*?]+/g;
-    let mm;
-    while ((mm = winRe.exec(inputStr)) !== null && found.size < 3) {
-      const p = mm[0].replace(/[\\,;.)]+$/, '');
-      if (p.length > 3) found.add(p);
-    }
-    return [...found].slice(0, 3);
-  };
-
-  let toolsHtml = '';
-  if (tools.length) {
-    const counts = { edit: 0, read: 0, cmd: 0, search: 0, tool: 0, err: 0 };
-    const classified = tools.map((t) => {
-      const cl = classifyToolCall(t);
-      counts[cl.cat] = (counts[cl.cat] || 0) + 1;
-      if (t.isError || t.status === 'error') counts.err++;
-      return { t, cl };
-    });
-    const summaryBadges = [];
-    if (counts.edit > 0) summaryBadges.push(`✏️ 改 ${counts.edit}`);
-    if (counts.read > 0) summaryBadges.push(`📖 读 ${counts.read}`);
-    if (counts.cmd > 0) summaryBadges.push(`⚡ 命令 ${counts.cmd}`);
-    if (counts.search > 0) summaryBadges.push(`🔍 搜 ${counts.search}`);
-    const summaryText = `执行轨迹 (${tools.length} 步)${summaryBadges.length ? ` · ${summaryBadges.join(' · ')}` : ''}`;
-
-    const filterBtns = [
-      `<button type="button" class="tool-filter-chip active" data-tool-filter="all">全部 (${tools.length})</button>`,
-      counts.edit ? `<button type="button" class="tool-filter-chip" data-tool-filter="edit">修改的文件 (${counts.edit})</button>` : '',
-      counts.cmd ? `<button type="button" class="tool-filter-chip" data-tool-filter="cmd">命令 (${counts.cmd})</button>` : '',
-      counts.err ? `<button type="button" class="tool-filter-chip" data-tool-filter="error">失败 (${counts.err})</button>` : '',
-    ].filter(Boolean).join('');
-
-    const itemsHtml = classified.map(({ t, cl }) => {
-      const refPaths = extractToolPaths(t.input);
-      const refRow = refPaths.length
-        ? `<div class="tool-ref-row">${refPaths.map((p) => buildRefPillHtml({ label: '', rawTarget: p, compact: true })).join('')}</div>`
-        : '';
-      const isErr = !!(t.isError || t.status === 'error');
-      return `<div class="tool-item" data-tool-cat="${escapeHtml(cl.cat)}" data-tool-err="${isErr ? '1' : '0'}">` +
-        `<div class="tool-item-head"><span>${cl.icon} ${escapeHtml(cl.verb)}${cl.target ? ` · ${escapeHtml(cl.target)}` : ''}</span><span>${escapeHtml(t.status)}</span></div>` +
-        refRow +
-        (t.input ? `<pre class="tool-io">${escapeHtml(t.input)}</pre>` : '') +
-        (t.output ? `<pre class="tool-io">${escapeHtml(t.output)}</pre>` : '') +
-        `</div>`;
-    }).join('');
-
-    toolsHtml = `<details class="tools-box"><summary>${escapeHtml(summaryText)}</summary>` +
-      (tools.length >= 2 ? `<div class="tools-filter-bar">${filterBtns}</div>` : '') +
-      itemsHtml +
-      `</details>`;
-  }
 
   const statusHtml = statusLabel ? `<span class="msg-status ${escapeHtml(m.status)}">${statusLabel}</span>` : '';
 
@@ -4648,15 +4561,11 @@ function renderMessageCard(m) {
     ? buildArchivedSummaryCardHtml(state.detail, m.id)
     : '';
 
-  const liveActivityHtml = buildLiveActivityHtml(m, tools);
-
   return `<article class="${cls}${isGroup ? ' group-agent-msg' : ''}" data-msg-id="${m.id}" style="--sender-color:${escapeHtml(m.senderColor || '#6366F1')}">` +
     headHtml +
-    `<div class="msg-body">${renderMarkdown(m.content || (m.status === 'streaming' ? '正在思考…' : ''))}</div>` +
-    liveActivityHtml +
+    thinkingTrace.summary(m, buildLiveActivityHtml(m)) +
+    `<div class="msg-body">${renderMarkdown(m.content || '')}</div>` +
     attachHtml +
-    thinkingHtml +
-    toolsHtml +
     archivedHtml +
     (canRetry ? agentSwitch.errorActions(m) : '') +
     `<div class="msg-footer agent-footer${priorityCls}">` +
@@ -4664,20 +4573,6 @@ function renderMessageCard(m) {
       actionsHtml +
     `</div>` +
   `</article>`;
-}
-
-function applyToolFilterToBox(box, filterVal) {
-  if (!box) return;
-  const f = filterVal || 'all';
-  box.querySelectorAll('.tool-filter-chip').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.toolFilter === f);
-  });
-  box.querySelectorAll('.tool-item').forEach((item) => {
-    const match = f === 'all'
-      || (f === 'error' && item.dataset.toolErr === '1')
-      || item.dataset.toolCat === f;
-    item.hidden = !match;
-  });
 }
 
 function isTimelineNearBottom() {
@@ -4704,61 +4599,23 @@ function updateMessageElement(msg, patchKind = 'full') {
   const stickToBottom = isTimelineNearBottom() || msg.senderType === 'user';
   const existing = document.querySelector(`[data-msg-id="${msg.id}"]`);
 
-  if (existing && patchKind === 'text') {
-    const body = existing.querySelector('.msg-body');
-    if (body) {
-      body.innerHTML = renderMarkdown(msg.content || (msg.status === 'streaming' ? '正在思考…' : ''));
-      const actEl = existing.querySelector('.live-activity-card');
-      if (actEl && msg.status === 'streaming') {
-        actEl.outerHTML = buildLiveActivityHtml(msg, savedTools(msg.toolCallsJson));
-      }
-      if (stickToBottom) tl.scrollTop = tl.scrollHeight;
-      updateScrollBottomButton();
-      return;
+  if (existing && patchKind !== 'full' && msg.status === 'streaming') {
+    if (patchKind === 'text') {
+      const body = existing.querySelector('.msg-body');
+      if (body) body.innerHTML = renderMarkdown(msg.content || '');
     }
-  }
-  if (existing && patchKind === 'thinking') {
-    const thk = existing.querySelector('.thinking-content');
-    if (thk) {
-      thk.textContent = msg.thinking;
-      const actEl = existing.querySelector('.live-activity-card');
-      if (actEl && msg.status === 'streaming') {
-        actEl.outerHTML = buildLiveActivityHtml(msg, savedTools(msg.toolCallsJson));
-      }
-      if (stickToBottom) tl.scrollTop = tl.scrollHeight;
-      updateScrollBottomButton();
-      return;
+    const label = existing.querySelector('.live-phase-title');
+    if (label) {
+      const value = livePhaseLabel(msg, messageTools(msg));
+      if (value !== label.textContent) label.textContent = value;
     }
-  }
-  if (existing && patchKind === 'phase') {
-    const actEl = existing.querySelector('.live-activity-card');
-    if (actEl && msg.status === 'streaming') {
-      actEl.outerHTML = buildLiveActivityHtml(msg, savedTools(msg.toolCallsJson));
-      if (stickToBottom) tl.scrollTop = tl.scrollHeight;
-      updateScrollBottomButton();
-      return;
-    }
-  }
-
-  const thinkingOpen = !!existing?.querySelector('.thinking-box')?.open;
-  const toolsOpen = !!existing?.querySelector('.tools-box')?.open;
-  const activeToolFilter = existing?.querySelector('.tool-filter-chip.active')?.dataset.toolFilter || 'all';
-
-  const html = renderMessageCard(msg);
-  if (existing) {
-    existing.outerHTML = html;
-    const replaced = document.querySelector(`[data-msg-id="${msg.id}"]`);
-    if (replaced) {
-      const thBox = replaced.querySelector('.thinking-box');
-      if (thBox && thinkingOpen) thBox.open = true;
-      const tlBox = replaced.querySelector('.tools-box');
-      if (tlBox) {
-        if (toolsOpen) tlBox.open = true;
-        if (activeToolFilter !== 'all') applyToolFilterToBox(tlBox, activeToolFilter);
-      }
-    }
+    thinkingTrace.restore(msg, existing);
   } else {
-    tl.insertAdjacentHTML('beforeend', html);
+    const savedTraceScroll = thinkingTrace.capture(msg.id);
+    const html = renderMessageCard(msg);
+    if (existing) existing.outerHTML = html;
+    else tl.insertAdjacentHTML('beforeend', html);
+    thinkingTrace.restore(msg, tl.querySelector(`[data-msg-id="${msg.id}"]`), stickToBottom, savedTraceScroll);
   }
   if (stickToBottom) tl.scrollTop = tl.scrollHeight;
   updateScrollBottomButton();
@@ -4791,7 +4648,7 @@ function connectSse(convId) {
   let frame = 0;
   function scheduleRedraw(msg, kind) {
     const previous = redraws.get(msg.id);
-    redraws.set(msg.id, previous && previous !== kind ? 'full' : kind);
+    redraws.set(msg.id, previous === 'text' ? previous : kind);
     if (frame) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
@@ -4906,7 +4763,9 @@ function connectSse(convId) {
     const { messageId, delta } = JSON.parse(e.data);
     const msg = findMsg(messageId);
     if (!msg) return;
-    msg.thinking += delta;
+    msg.thinking = (msg.thinking || '') + delta;
+    const prev = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
+    if (prev.phase !== 'thinking') liveMsgPhases.set(messageId, { ...prev, phase: 'thinking' });
     scheduleRedraw(msg, 'thinking');
   });
 
@@ -4915,34 +4774,20 @@ function connectSse(convId) {
     const prev = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
     liveMsgPhases.set(messageId, { ...prev, phase });
     const msg = findMsg(messageId);
-    if (msg) updateMessageElement(msg, 'phase');
+    if (msg) scheduleRedraw(msg, 'phase');
   });
 
-  listen('tool_call', (e) => {
+  function handleTool(e) {
     const { messageId, tool } = JSON.parse(e.data);
     const msg = findMsg(messageId);
     if (!msg) return;
-    let tools = [];
-    try { tools = JSON.parse(msg.toolCallsJson || '[]'); } catch {}
-    tools.push(tool);
-    msg.toolCallsJson = JSON.stringify(tools);
-    updateMessageElement(msg);
-    dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
-  });
-
-  listen('tool_result', (e) => {
-    const { messageId, tool } = JSON.parse(e.data);
-    const msg = findMsg(messageId);
-    if (!msg) return;
-    let tools = [];
-    try { tools = JSON.parse(msg.toolCallsJson || '[]'); } catch {}
-    const idx = tools.findIndex((t) => t.id === tool.id);
-    if (idx >= 0) tools[idx] = tool;
-    else tools.push(tool);
-    msg.toolCallsJson = JSON.stringify(tools);
-    updateMessageElement(msg);
-    dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
-  });
+    thinkingTrace.toolUpdate(msg, tool);
+    const prev = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
+    liveMsgPhases.set(messageId, { ...prev, phase: 'tool' });
+    scheduleRedraw(msg, 'tool');
+  }
+  listen('tool_call', handleTool);
+  listen('tool_result', handleTool);
 
   listen('message_completed', (e) => {
     const msg = JSON.parse(e.data);
@@ -4955,6 +4800,7 @@ function connectSse(convId) {
 
   listen('message_deleted', (e) => {
     const { messageId } = JSON.parse(e.data);
+    thinkingTrace.discard(messageId);
     if (state.detail?.messages) {
       state.detail.messages = state.detail.messages.filter((m) => m.id !== messageId);
     }
@@ -5260,7 +5106,7 @@ function collectConversationArtifacts() {
         pushArtifact(target, mm[2].trim());
       }
     }
-    const tools = savedTools(m?.toolCallsJson);
+    const tools = messageTools(m);
     for (const t of tools) {
       if (!t?.input || typeof t.input !== 'string') continue;
       try {
@@ -6787,6 +6633,8 @@ function openSettingsModal(initialTab = 'general', highlightAgentId = null) {
   state.dirtyAgentIds.clear();
   document.querySelectorAll('input[name="settingCloseAction"]').forEach((r) => { r.checked = r.value === (s.closeAction || 'ask'); });
   document.querySelectorAll('input[name="settingPermPolicy"]').forEach((r) => { r.checked = r.value === (s.permissionPolicy || 'auto'); });
+  $('settingTranslateThinking').checked = s.autoTranslateThinking !== false;
+  thinkingTrace.populateModels($('settingTranslationModel'));
   $('settingNotifyComplete').checked = s.notifyOnTurnComplete !== false;
   $('settingShowTrayTip').checked = s.showTrayNotifications !== false;
   if ($('settingStartupView')) {
@@ -7243,8 +7091,11 @@ async function saveSettingsFromModal() {
   const updateCheckIntervalSeconds = (!Number.isFinite(rawUpdInterval) || rawUpdInterval <= 0)
     ? 0
     : Math.max(5, Math.min(604800, Math.floor(rawUpdInterval)));
+  const translationSettings = thinkingTrace.readSettings();
+  const translationChanged = Object.entries(translationSettings).some(([key, value]) => value !== state.settings[key]);
   const payload = {
     ...state.settings,
+    ...translationSettings,
     closeAction,
     permissionPolicy,
     startupView: $('settingStartupView')?.value || 'new',
@@ -7266,6 +7117,7 @@ async function saveSettingsFromModal() {
   };
 
   state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+  if (translationChanged) thinkingTrace.settingsChanged();
   scheduleAutoUpdateCheck({ immediateInitial: false });
   if (nextDefaultWs) state.heroWorkspace = nextDefaultWs;
   state.heroMode = state.settings.defaultGroupMode || 'mention';
@@ -9072,6 +8924,7 @@ function bindModalFocus() {
 
 function bindEvents() {
   agentSwitch.bind();
+  thinkingTrace.bind($('timeline'));
   initCustomSelects();
   initTooltips();
   document.querySelectorAll('.drag-region').forEach((el) => {
@@ -10724,11 +10577,6 @@ function bindEvents() {
 
   // Timeline message actions: Tool filter, Code toggles/preview, File/Folder/Link Pills, Workspace picker, Draft worktree, Welcome mention, Retry, Edit-resend, Lightbox, Copy, Checkpoint Restore, Fork
   $('timeline').onclick = async (e) => {
-    const toolFilterBtn = e.target.closest('.tool-filter-chip[data-tool-filter]');
-    if (toolFilterBtn) {
-      applyToolFilterToBox(toolFilterBtn.closest('.tools-box'), toolFilterBtn.dataset.toolFilter);
-      return;
-    }
     const refNode = e.target.closest('.ref-pill');
     if (refNode) {
       handleRefNodeClick(e, refNode);
@@ -12081,6 +11929,8 @@ function bindEvents() {
   });
 }
 
+const thinkingTrace = createThinkingTrace({ state, api: (...args) => api(...args), findMsg, getExecutableAgents,
+  buildAgentModelOptionsHtml, classifyToolCall, renderToolRefs, escapeHtml });
 const failoverSettings = createFailoverSettings({ state, escapeHtml, getExecutableAgents });
 const agentSwitch = createAgentSwitch({ state, api: (...args) => api(...args), escapeHtml, showToast,
   getExecutableAgents, buildAgentModelOptionsHtml, getAgentSupportedEfforts, refreshActiveConversation, loadConversations });

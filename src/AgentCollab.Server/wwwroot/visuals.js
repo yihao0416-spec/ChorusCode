@@ -1,3 +1,5 @@
+import { messageTools } from './thinking-trace.js';
+
 // ChorusCode Visuals Engine: 14 Official CLI Vendor Icons, Stationary Flowing-Border Halos,
 // Ambient Multi-Layer Particles & Aurora Theme, Floating Dispatch Progress Hub -> Archived Summary Card
 
@@ -382,19 +384,6 @@ export function initAmbientVisuals() {
 
 // ---- Group Chat Turn Node Extraction (Shared by Floating Dock & Archived Card) ----
 
-function savedToolsSafe(raw) {
-  try {
-    const arr = JSON.parse(raw || '[]');
-    return Array.isArray(arr) ? arr.map((t) => ({
-      name: t.name ?? t.Name ?? 'tool',
-      status: t.status ?? t.Status ?? '',
-      output: t.output ?? t.Output ?? ''
-    })) : [];
-  } catch {
-    return [];
-  }
-}
-
 function getLastTurnMessages(detail) {
   const msgs = detail?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) return [];
@@ -423,8 +412,8 @@ function deriveNodeProgress(msg, member) {
     return { pct: 100, stateText: '已取消', tone: 'text-slate-400', isStreaming: false, accent };
   }
 
-  const tools = savedToolsSafe(msg.toolCallsJson);
-  const activeTool = tools.find((t) => t.status === 'running' || !t.output);
+  const tools = messageTools(msg);
+  const activeTool = tools.findLast((t) => t.status === 'running');
   if (activeTool) {
     return { pct: 66, stateText: `🔧 调用 ${activeTool.name}…`, tone: 'text-amber-300', isStreaming: true, accent };
   }
@@ -481,7 +470,7 @@ function buildTurnParticipantNodes(detail) {
       tone: info.tone,
       isStreaming: info.isStreaming,
       accent: info.accent,
-      toolCount: savedToolsSafe(msg?.toolCallsJson).length,
+      toolCount: messageTools(msg).length,
       hasThinking: !!String(msg?.thinking || '').trim()
     };
   });

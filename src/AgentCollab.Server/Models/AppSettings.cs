@@ -138,6 +138,9 @@ public sealed class AppSettings
     public bool DefaultUseWorktree { get; set; }
     public bool AccentGlow { get; set; } = true;
     public bool CompactMessages { get; set; }
+    public bool AutoTranslateThinking { get; set; } = true;
+    public string ThinkingTranslationAgentId { get; set; } = string.Empty;
+    public string ThinkingTranslationModel { get; set; } = string.Empty;
     public bool SendOnEnter { get; set; } = true;
     public bool ShowTrayNotifications { get; set; } = true;
     public string PermissionPolicy { get; set; } = PermissionPolicies.Auto;
@@ -168,6 +171,9 @@ public sealed class AppSettings
         DefaultUseWorktree = DefaultUseWorktree,
         AccentGlow = AccentGlow,
         CompactMessages = CompactMessages,
+        AutoTranslateThinking = AutoTranslateThinking,
+        ThinkingTranslationAgentId = (ThinkingTranslationAgentId ?? string.Empty).Trim(),
+        ThinkingTranslationModel = string.IsNullOrWhiteSpace(ThinkingTranslationAgentId) ? string.Empty : (ThinkingTranslationModel ?? string.Empty).Trim(),
         SendOnEnter = SendOnEnter,
         ShowTrayNotifications = ShowTrayNotifications,
         PermissionPolicy = PermissionPolicies.Normalize(PermissionPolicy),

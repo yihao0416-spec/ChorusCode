@@ -143,6 +143,7 @@ public sealed record AgentStreamEvent(
 )
 {
     internal bool UsageEstimated { get; init; }
+    internal bool StartsThinkingBlock { get; init; }
 }
 
 public sealed record AgentRunRequest(
@@ -156,11 +157,14 @@ public sealed record AgentRunRequest(
     string? MemberId = null,
     string? FreshSessionPrompt = null,
     string? ReasoningEffort = null,
-    IReadOnlyList<AttachmentRef>? Attachments = null
+    IReadOnlyList<AttachmentRef>? Attachments = null,
+    bool IsTranslation = false
 );
 
 public sealed record ToolCallEntry
 {
+    // UTF-16 offset in the redacted thinking text. Older messages have no ordering metadata.
+    public int? ThinkingOffset { get; init; }
     public string Id { get; set; } = string.Empty;
     public string Name { get; set; } = string.Empty;
     public string Input { get; set; } = string.Empty;

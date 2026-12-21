@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.1.48"
+    assert corner.inner_text() == "v0.1.49"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
@@ -173,7 +173,7 @@ def install_update_api_stub(page: Page, check: dict, downloading: dict | None = 
 
 def available_update(version: str = "0.4.0") -> dict:
     return {
-        "currentVersion": "0.1.48",
+        "currentVersion": "0.1.49",
         "status": "available",
         "latestVersion": version,
         "releaseNotes": "- test: 内部记录\n- chore: 内部记录\n- feat: 可读的旧版更新",

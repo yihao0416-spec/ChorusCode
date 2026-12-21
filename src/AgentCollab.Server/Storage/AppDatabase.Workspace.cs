@@ -190,7 +190,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = """
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route
             FROM messages WHERE conversation_id=$room AND id < $first
             AND (id IN (SELECT message_id FROM context_pins) OR
                 (sender_type='system' AND sender_name IN ('新会话上下文','上下文压缩 (/compact)')))

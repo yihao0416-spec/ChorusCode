@@ -75,6 +75,60 @@ public class DriverParsingTests
     }
 
     [Fact]
+    public void Claude_TranslationDisablesToolsAndSessionPersistence()
+    {
+        var request = new AgentRunRequest("translation", new AgentConfig { Id = "claude", Driver = AgentDriverType.Claude },
+            "translate", Path.GetTempPath(), null, CancellationToken.None, PermissionPolicies.Safe, IsTranslation: true);
+        var args = ClaudeCliDriver.BuildArgs(request);
+
+        Assert.Contains("--tools", args);
+        Assert.Contains("--strict-mcp-config", args);
+        Assert.Contains("--no-session-persistence", args);
+        Assert.DoesNotContain("--dangerously-skip-permissions", args);
+    }
+
+    [Fact]
+    public void Codex_TranslationRunsEphemerallyWithoutMcpOrWorkspaceWrites()
+    {
+        var request = new AgentRunRequest("translation", new AgentConfig { Id = "codex", Driver = AgentDriverType.Codex },
+            "translate", Path.GetTempPath(), null, CancellationToken.None, PermissionPolicies.Safe, IsTranslation: true);
+        var args = CodexCliDriver.BuildArgs(request);
+
+        Assert.Contains("--ephemeral", args);
+        Assert.Contains("--ignore-user-config", args);
+        Assert.Contains("--ignore-rules", args);
+        Assert.Contains("mcp_servers={}", args);
+        Assert.Contains("read-only", args);
+        Assert.DoesNotContain("--dangerously-bypass-approvals-and-sandbox", args);
+    }
+
+    [Fact]
+    public void Agy_TranslationUsesPlanAndSandboxModes()
+    {
+        var agent = new AgentConfig { Id = "antigravity", Driver = AgentDriverType.StreamJson, CommandPath = "agy" };
+        var request = new AgentRunRequest("translation", agent, "translate", Path.GetTempPath(), null,
+            CancellationToken.None, PermissionPolicies.Safe, IsTranslation: true);
+        var args = GenericStreamJsonDriver.BuildArgs(request);
+
+        Assert.Contains("--mode", args);
+        Assert.Contains("plan", args);
+        Assert.Contains("--sandbox", args);
+        Assert.Contains("--disable-slash-commands", args);
+        Assert.DoesNotContain("--dangerously-skip-permissions", args);
+    }
+
+    [Fact]
+    public void Codex_ParseLine_ReportsWebSearchAndKeepsThinkingBlocksSeparate()
+    {
+        var reasoning = CodexCliDriver.ParseLine("""{"type":"item.completed","item":{"type":"reasoning","id":"r1","text":"first"}}""");
+        var webSearch = CodexCliDriver.ParseLine("""{"type":"item.started","item":{"type":"web_search","id":"web1","query":"ChorusCode UI"}}""");
+        Assert.True(Assert.Single(reasoning).StartsThinkingBlock);
+        Assert.Equal(AgentEventKind.ToolCall, Assert.Single(webSearch).Kind);
+        Assert.Equal("web_search", webSearch[0].ToolName);
+        Assert.Equal("ChorusCode UI", webSearch[0].ToolInput);
+    }
+
+    [Fact]
     public void OpenCode_ParseLine_ExtractsSessionTextAndToolUse()
     {
         var textEvts = OpenCodeCliDriver.ParseLine("""{"type":"text","sessionID":"oc_123","part":{"text":"OpenCode hello"}}""");

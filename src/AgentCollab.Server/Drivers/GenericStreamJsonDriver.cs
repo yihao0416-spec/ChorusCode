@@ -125,7 +125,9 @@ public sealed class GenericStreamJsonDriver : IAgentDriver
                 agyArgs.Add("--conversation");
                 agyArgs.Add(request.ProviderSessionId.Trim());
             }
-            if (isAuto || string.Equals(request.Agent.PermissionMode, "bypassPermissions", StringComparison.OrdinalIgnoreCase))
+            if (request.IsTranslation)
+                agyArgs.AddRange(["--mode", "plan", "--sandbox", "--disable-slash-commands"]);
+            else if (isAuto || string.Equals(request.Agent.PermissionMode, "bypassPermissions", StringComparison.OrdinalIgnoreCase))
             {
                 agyArgs.Add("--dangerously-skip-permissions");
             }
@@ -334,6 +336,11 @@ public sealed class GenericStreamJsonDriver : IAgentDriver
                     streamedText = true;
                     results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: delta));
                 }
+            }
+            else if (stepType is "thinking" or "reasoning" && step.TryGetProperty("text_delta", out var thought) &&
+                     thought.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(thought.GetString()))
+            {
+                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: thought.GetString()));
             }
             else if (stepType == "tool")
             {

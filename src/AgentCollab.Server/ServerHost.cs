@@ -1134,6 +1134,21 @@ public static class ServerHost
             }
         });
 
+        app.MapPost("/api/conversations/{id}/messages/{msgId:long}/translate-thinking", async (
+            string id, long msgId, ThinkingTranslationRequest? req, GroupChatOrchestrator orch, CancellationToken ct) =>
+        {
+            if (req is null) return Results.BadRequest(new { error = "翻译请求无效。" });
+            try
+            {
+                var translations = await orch.TranslateThinkingAsync(id, msgId, req, ct);
+                return Results.Ok(new { translations });
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
         app.MapPost("/api/conversations/{id}/messages/{msgId:long}/retry", async (
             string id,
             long msgId,

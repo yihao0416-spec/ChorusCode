@@ -15,6 +15,11 @@ public sealed class EventBus
     private readonly Dictionary<string, List<Channel<SseEvent>>> _subscribers = [];
     private readonly Dictionary<long, PartialMessage> _streaming = [];
 
+    internal string? GetStreamingThinking(long messageId)
+    {
+        lock (_gate) return _streaming.GetValueOrDefault(messageId)?.Thinking.ToString();
+    }
+
     public IDisposable Subscribe(string id, out ChannelReader<SseEvent> reader, Func<ConversationDetailDto?>? snapshot = null)
     {
         var channel = Channel.CreateBounded<SseEvent>(512);

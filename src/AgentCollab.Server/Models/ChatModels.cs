@@ -123,6 +123,7 @@ public sealed class ChatMessage
     public double CostUsd { get; set; }
     public string CreatedAt { get; set; } = string.Empty;
     public string ModelUsed { get; set; } = string.Empty;
+    public string ModelRoute { get; set; } = string.Empty;
 }
 
 public sealed class DelegationTask

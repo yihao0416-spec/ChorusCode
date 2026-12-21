@@ -1130,7 +1130,8 @@ public sealed partial class GroupChatOrchestrator
                 Status = m.Status,
                 HopDepth = m.HopDepth,
                 CreatedAt = m.CreatedAt,
-                ModelUsed = m.ModelUsed
+                ModelUsed = m.ModelUsed,
+                ModelRoute = m.ModelRoute
             });
             if (pins.Contains(m.Id)) _db.SetPin(newId, copy.Id, true);
         }
@@ -1986,6 +1987,8 @@ public sealed partial class GroupChatOrchestrator
         var senderName = string.IsNullOrWhiteSpace(member.DisplayName)
             ? agent.Name
             : $"{member.DisplayName} ({agent.Name})";
+        var effectiveEffort = ReasoningEffortResolver.ResolveEffectiveRequestedEffort(
+            appSettings, effectiveAgent, member.ReasoningEffortOverride);
         var placeholder = _db.InsertMessage(new ChatMessage
         {
             ConversationId = conv.Id,
@@ -1998,13 +2001,12 @@ public sealed partial class GroupChatOrchestrator
             HopDepth = hopDepth,
             ParentMessageId = parentMessageId,
             CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
-            ModelUsed = modelUsed
+            ModelUsed = modelUsed,
+            ModelRoute = TranslationModelRoute(effectiveAgent, effectiveEffort)
         });
         _bus.Publish(conv.Id, "message_started", placeholder);
 
         var content = new StringBuilder();
-        var thinking = new StringBuilder();
-        var tools = new List<ToolCallEntry>();
         var runtimeId = temporaryProvider ? $"retry_{placeholder.Id}" : member.Id;
         string? errText = null;
         int inputTokens = 0;
@@ -2018,9 +2020,7 @@ public sealed partial class GroupChatOrchestrator
         var policy = appSettings.PermissionPolicy;
         var redaction = CredentialRedactor.For(effectiveAgent);
         var textCarry = new StringBuilder();
-        var thinkingCarry = new StringBuilder();
-        var effectiveEffort = ReasoningEffortResolver.ResolveEffectiveRequestedEffort(
-            appSettings, effectiveAgent, member.ReasoningEffortOverride);
+        var trace = new MessageTrace(_bus, conv.Id, redaction);
         var trustedImages = ExtractTrustedUserImages(deltaMessages);
         var runReq = new AgentRunRequest(
             ConversationId: conv.Id,
@@ -2070,51 +2070,11 @@ public sealed partial class GroupChatOrchestrator
                             _bus.Publish(conv.Id, "text_delta", new MessageDelta(placeholder.Id, emitted));
                         }
                         break;
-                    case AgentEventKind.ThinkingDelta when !string.IsNullOrEmpty(evt.Text):
-                        var thinkingDelta = redaction.RedactDelta(evt.Text, thinkingCarry);
-                        if (thinkingDelta.Length > 0)
-                        {
-                            thinking.Append(thinkingDelta);
-                            _bus.Publish(conv.Id, "thinking_delta", new MessageDelta(placeholder.Id, thinkingDelta));
-                        }
-                        break;
+                    case AgentEventKind.ThinkingDelta:
                     case AgentEventKind.ToolCall:
-                        sawToolSinceLastText = true;
-                        var tc = new ToolCallEntry
-                        {
-                            Id = evt.ToolCallId ?? Guid.NewGuid().ToString("N")[..8],
-                            Name = evt.ToolName ?? "tool",
-                            Input = evt.ToolInput ?? "{}"
-                        };
-                        tools.Add(tc);
-                        _bus.Publish(conv.Id, "tool_call", new ToolUpdate(placeholder.Id, tc with { }));
-                        break;
                     case AgentEventKind.ToolResult:
-                        sawToolSinceLastText = true;
-                        var match = tools.LastOrDefault(t => t.Id == evt.ToolCallId) ?? tools.LastOrDefault();
-                        if (match is not null)
-                        {
-                            if (!string.IsNullOrEmpty(evt.ToolInput))
-                                match.Input = evt.ToolInput;
-                            match.Output = evt.ToolOutput ?? "";
-                            match.IsError = evt.IsError;
-                            match.Status = evt.IsError ? "error" : "completed";
-                            _bus.Publish(conv.Id, "tool_result", new ToolUpdate(placeholder.Id, match with { }));
-                        }
-                        else
-                        {
-                            var synthesized = new ToolCallEntry
-                            {
-                                Id = evt.ToolCallId ?? Guid.NewGuid().ToString("N")[..8],
-                                Name = evt.ToolName ?? "tool",
-                                Input = evt.ToolInput ?? "{}",
-                                Output = evt.ToolOutput ?? "",
-                                IsError = evt.IsError,
-                                Status = evt.IsError ? "error" : "completed"
-                            };
-                            tools.Add(synthesized);
-                            _bus.Publish(conv.Id, "tool_result", new ToolUpdate(placeholder.Id, synthesized with { }));
-                        }
+                        if (evt.Kind != AgentEventKind.ThinkingDelta) sawToolSinceLastText = true;
+                        trace.Append(placeholder.Id, evt);
                         break;
                     case AgentEventKind.TurnCompleted:
                         if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
@@ -2141,7 +2101,7 @@ public sealed partial class GroupChatOrchestrator
 
         sw.Stop();
         FlushRedactedDelta(conv.Id, placeholder.Id, "text_delta", textCarry, content, redaction);
-        FlushRedactedDelta(conv.Id, placeholder.Id, "thinking_delta", thinkingCarry, thinking, redaction);
+        trace.Flush(placeholder.Id);
         var finalContent = content.ToString();
         var status = ct.IsCancellationRequested ? MessageStatuses.Cancelled
             : errText is not null ? MessageStatuses.Error
@@ -2150,7 +2110,7 @@ public sealed partial class GroupChatOrchestrator
         // Claude can stream its API diagnostic as assistant text before reporting the same terminal error.
         if (effectiveAgent.Driver == AgentDriverType.Claude && errText != null && status == MessageStatuses.Error)
             finalContent = StripDiagnosticEcho(finalContent, errText);
-        var canReplay = string.IsNullOrWhiteSpace(finalContent) && tools.Count == 0;
+        var canReplay = string.IsNullOrWhiteSpace(finalContent) && trace.Tools.Count == 0;
         if (errText is not null && status == MessageStatuses.Error)
             finalContent = (finalContent.Length > 0 ? finalContent + "\n\n" : "") + $"[错误] {errText}";
         else if (errText is not null && string.IsNullOrWhiteSpace(finalContent)) finalContent = $"[错误] {errText}";
@@ -2158,8 +2118,8 @@ public sealed partial class GroupChatOrchestrator
         if (estimated && inputTokens == 0) inputTokens = Math.Max(1, prompt.Length / 3);
         if (estimated && outputTokens == 0 && content.Length > 0) outputTokens = Math.Max(1, content.Length / 3);
 
-        var toolsJson = JsonSerializer.Serialize(tools, JsonOpts);
-        _db.UpdateMessage(placeholder.Id, finalContent, thinking.ToString(), toolsJson, status, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd,
+        var toolsJson = JsonSerializer.Serialize(trace.Tools, JsonOpts);
+        _db.UpdateMessage(placeholder.Id, finalContent, trace.Thinking, toolsJson, status, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd,
             status == MessageStatuses.Completed && advance != null ? () => advance(member.Id, placeholder.Id, finalContent) : null);
         if (temporaryProvider) _acpDriver.CloseMemberSession(conv.Id, runtimeId, agent.Id);
         else _db.UpdateMemberRuntime(member.Id, lastSeenMessageId: Math.Max(highestSeenBeforeTurn, placeholder.Id));

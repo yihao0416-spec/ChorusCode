@@ -16,6 +16,7 @@ public sealed class OpenCodeCliDriver : IAgentDriver
         var exe = CliProcessHelper.ResolveWindowsLaunch(request.Agent.CommandPath, request.Agent.CommandArgs);
         var args = BuildArgs(request, out var passViaStdin);
         var env = CliProcessHelper.BuildAgentEnvironment(request.Agent);
+        if (request.IsTranslation) env["OPENCODE_PERMISSION"] = "{\"*\":\"deny\"}";
         var psi = CliProcessHelper.CreateStartInfo(exe, args, request.WorkingDirectory, redirectStdin: true, extraEnv: env);
 
         using var proc = Process.Start(psi);
@@ -189,7 +190,7 @@ public sealed class OpenCodeCliDriver : IAgentDriver
                         ? pt.GetString()
                         : root.TryGetProperty("text", out var rt) ? rt.GetString() : null;
                     if (!string.IsNullOrEmpty(text))
-                        results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: text));
+                        results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: text) { StartsThinkingBlock = true });
                     break;
                 }
                 case "tool_use":

@@ -851,6 +851,19 @@
               </label>
             </div>
 
+            <div class="settings-group-title">思考过程</div>
+            <label class="setting-toggle-row">
+              <div>
+                <div class="rc-title">展开时自动翻译为简体中文</div>
+                <div class="rc-desc">展开后才将思考片段发送给所选模型，翻译会消耗模型额度。关闭后可在单条消息中手动翻译。</div>
+              </div>
+              <input id="settingTranslateThinking" type="checkbox" />
+            </label>
+            <label class="setting-toggle-row">
+              <span class="rc-title">翻译模型</span>
+              <select id="settingTranslationModel" class="trace-model" aria-label="默认翻译模型"></select>
+            </label>
+
             <label class="setting-toggle-row">
               <div>
                 <div class="rc-title">后台执行完成或需确认时发送 Windows 桌面通知</div>
@@ -1109,7 +1122,7 @@
               <img src="/assets/logo.png" alt="ChorusCode" class="about-logo" onerror="this.style.display='none'" />
               <div>
                 <div style="font-size:16px;font-weight:600;">ChorusCode</div>
-                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.48 · 多智能体协同与群聊桌面工作台</div>
+                <div style="font-size:12px;color:var(--text-muted);" id="aboutVersion">v0.1.49 · 多智能体协同与群聊桌面工作台</div>
               </div>
             </div>
             <div class="update-card" id="updateCard">
@@ -1469,7 +1482,7 @@
       <div class="modal-body"><div id="inboxList"></div></div>
     </div>
   </div>
-  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.48</button>
+  <button id="cornerVersionTag" class="corner-version-tag" type="button" title="当前版本 · 点击检查更新">v0.1.49</button>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

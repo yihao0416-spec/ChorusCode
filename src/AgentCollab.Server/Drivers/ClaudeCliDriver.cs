@@ -158,6 +158,12 @@ public sealed class ClaudeCliDriver : IAgentDriver
             args.Add(effortPlan.EffortFlag);
         }
 
+        if (request.IsTranslation)
+        {
+            args.AddRange(["--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]);
+            return args;
+        }
+
         var perm = request.Agent.PermissionMode?.Trim();
         var effectivePolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
         if (string.Equals(perm, "bypassPermissions", StringComparison.OrdinalIgnoreCase) ||
@@ -214,6 +220,9 @@ public sealed class ClaudeCliDriver : IAgentDriver
                         streamedText = false;
                         streamedThinking = false;
                     }
+                    if (evType == "content_block_start" && ev.TryGetProperty("content_block", out var start) &&
+                        start.ValueKind == JsonValueKind.Object && start.TryGetProperty("type", out var kind) && kind.GetString() == "thinking")
+                        streamedThinking = false;
                     if (evType == "content_block_delta" && ev.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
                     {
                         var deltaType = delta.TryGetProperty("type", out var dt) ? dt.GetString() : null;
@@ -231,8 +240,8 @@ public sealed class ClaudeCliDriver : IAgentDriver
                             var s = thk.GetString();
                             if (!string.IsNullOrEmpty(s))
                             {
+                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s) { StartsThinkingBlock = !streamedThinking });
                                 streamedThinking = true;
-                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s));
                             }
                         }
                     }
@@ -256,7 +265,7 @@ public sealed class ClaudeCliDriver : IAgentDriver
                         {
                             var s = th.GetString();
                             if (!string.IsNullOrEmpty(s))
-                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s));
+                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s) { StartsThinkingBlock = true });
                         }
                         else if (bType == "text" && !streamedText && block.TryGetProperty("text", out var tx))
                         {

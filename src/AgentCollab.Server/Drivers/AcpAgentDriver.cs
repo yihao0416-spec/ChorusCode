@@ -333,6 +333,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private readonly string _conversationId;
         private readonly AgentConfig _agent;
         private readonly ApprovalService? _approvals;
+        private readonly bool _isTranslation;
         private readonly bool _catalogProbe;
         private readonly string? _desktopOverlayPatchPath;
         private readonly Process? _proc;
@@ -388,6 +389,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 ? JsonSerializer.Serialize(new[] { "chorus-provider", bp.ModelId })
                 : (agent.DefaultModel ?? string.Empty).Trim();
             StartupPermissionPolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
+            _isTranslation = request.IsTranslation;
 
             var env = CliProcessHelper.BuildAgentEnvironment(agent);
             if (IsDeepSeekHarness)
@@ -781,7 +783,11 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
 
             try
             {
-                if (method == "session/request_permission")
+                if (_isTranslation)
+                {
+                    error = new { code = -32001, message = "翻译请求禁止调用工具。" };
+                }
+                else if (method == "session/request_permission")
                 {
                     string? chosenOptionId = null;
                     string? rejectOptionId = null;

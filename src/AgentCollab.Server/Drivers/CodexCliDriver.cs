@@ -111,7 +111,13 @@ public sealed class CodexCliDriver : IAgentDriver
 
             var perm = request.Agent.PermissionMode?.Trim();
             var effectivePolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
-            if (string.Equals(perm, "bypassPermissions", StringComparison.OrdinalIgnoreCase) ||
+            if (request.IsTranslation)
+            {
+                args.AddRange(["--ephemeral", "--ignore-user-config", "-s", "read-only", "--ignore-rules",
+                    "-c", "mcp_servers={}", "-c", "features.shell_tool=false",
+                    "-c", "features.unified_exec=false", "-c", "features.apps=false", "-c", "web_search=\"disabled\""]);
+            }
+            else if (string.Equals(perm, "bypassPermissions", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(perm, "danger-full-access", StringComparison.OrdinalIgnoreCase) ||
                 (effectivePolicy == PermissionPolicies.Auto && (string.IsNullOrWhiteSpace(perm) || string.Equals(perm, "default", StringComparison.OrdinalIgnoreCase))))
             {
@@ -221,7 +227,7 @@ public sealed class CodexCliDriver : IAgentDriver
                         {
                             var text = item.TryGetProperty("text", out var tx) ? tx.GetString() : null;
                             if (!string.IsNullOrEmpty(text))
-                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: text));
+                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: text) { StartsThinkingBlock = true });
                         }
                     }
                     else if (itemType == "command_execution")
@@ -235,8 +241,16 @@ public sealed class CodexCliDriver : IAgentDriver
                         {
                             var output = item.TryGetProperty("aggregated_output", out var op) ? op.GetString() ?? "" : "";
                             var exitCode = item.TryGetProperty("exit_code", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : 0;
-                            results.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: itemId, ToolName: "bash", ToolOutput: output, IsError: exitCode != 0));
+                            results.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: itemId, ToolName: "bash", ToolInput: cmd, ToolOutput: output, IsError: exitCode != 0));
                         }
+                    }
+                    else if (itemType == "web_search")
+                    {
+                        var query = item.TryGetProperty("query", out var q) ? q.GetString() : null;
+                        if (string.IsNullOrEmpty(query) && item.TryGetProperty("action", out var action))
+                            query = action.GetRawText();
+                        results.Add(new AgentStreamEvent(isCompleted ? AgentEventKind.ToolResult : AgentEventKind.ToolCall,
+                            ToolCallId: itemId, ToolName: "web_search", ToolInput: query));
                     }
                     else if (itemType == "file_change")
                     {
