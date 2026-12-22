@@ -240,7 +240,8 @@ public sealed record LocalPathInspectResponse(
     List<LocalDirectoryEntry>? Entries = null,
     bool EntriesTruncated = false,
     int TotalEntries = 0,
-    string? Error = null
+    string? Error = null,
+    IReadOnlyList<string>? CandidatePaths = null
 );
 
 public sealed record TerminalExecRequest(

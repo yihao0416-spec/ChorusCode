@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.50"
+  #define AppVersion "0.1.51"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\publish\ChorusCode-win-x64"

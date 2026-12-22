@@ -189,7 +189,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.50' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.51' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -501,20 +501,20 @@ function basename(path) {
 
 
 
-const INLINE_PATH_EXTS_WITH_SLASH = new Set([
+const INLINE_PATH_EXTS_BARE = new Set([
   'html', 'htm', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'css', 'scss', 'less', 'sass',
-  'json', 'jsonc', 'cs', 'csproj', 'sln', 'slnx', 'xaml', 'xml', 'config', 'py', 'go',
-  'rs', 'java', 'kt', 'kts', 'c', 'cpp', 'cc', 'h', 'hpp', 'sh', 'bash', 'ps1', 'psm1',
-  'bat', 'cmd', 'yaml', 'yml', 'toml', 'ini', 'env', 'sql', 'md', 'markdown', 'mdx',
-  'txt', 'log', 'csv', 'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico',
-  'pdf', 'mp4', 'webm', 'mov', 'mp3', 'wav', 'ogg', 'vue', 'svelte'
+  'json', 'jsonc', 'cs', 'csproj', 'sln', 'slnx', 'xaml', 'xml', 'py', 'go', 'rs',
+  'java', 'kt', 'kts', 'c', 'cpp', 'cc', 'h', 'hpp', 'sh', 'bash', 'zsh', 'ps1', 'psm1',
+  'yaml', 'yml', 'toml', 'ini', 'sql', 'md', 'markdown', 'mdx', 'txt', 'csv', 'tsv',
+  'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'pdf', 'mp4', 'webm',
+  'mov', 'm4v', 'mp3', 'wav', 'ogg', 'm4a', 'flac', 'vue', 'svelte', 'astro', 'php',
+  'rb', 'swift', 'dart', 'lua', 'proto', 'graphql', 'gql'
 ]);
 
-const INLINE_PATH_EXTS_BARE = new Set([
-  'html', 'htm', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'css', 'scss', 'less',
-  'json', 'jsonc', 'cs', 'csproj', 'sln', 'slnx', 'xaml', 'xml', 'py', 'go', 'rs',
-  'java', 'ps1', 'psm1', 'sh', 'yaml', 'yml', 'toml', 'md', 'markdown', 'mdx',
-  'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf', 'mp4', 'webm', 'mp3', 'wav'
+// A directory component distinguishes paths from expressions such as console.log or process.env.
+const INLINE_PATH_EXTS_WITH_SLASH = new Set([
+  ...INLINE_PATH_EXTS_BARE, 'config', 'env', 'log', 'bat', 'cmd', 'r', 'http', 'rest',
+  'gitignore', 'gitattributes', 'editorconfig', 'dockerfile'
 ]);
 
 function extractRefLineRange(rawTarget) {
@@ -538,14 +538,21 @@ function extractRefLineRange(rawTarget) {
   return { cleanTarget: clean, startLine, endLine, lineLabel };
 }
 
+// Match the preview service for Markdown /C:/ links and previously resolved D:\C:\ paths.
+const EXTRA_DRIVE_PREFIX = /^(?:[A-Za-z]:)?[\\/](?=[A-Za-z]:[\\/])/;
+
 function decodeDisplayPath(raw) {
   let s = String(raw || '').trim();
-  if (/^file:\/\//i.test(s)) {
+  const isFileUri = /^file:\/\//i.test(s);
+  if (isFileUri) {
     s = s.replace(/^file:\/\/localhost\//i, '').replace(/^file:\/\/\//i, '');
     if (/^file:\/\//i.test(s)) s = s.replace(/^file:\/\//i, '');
+  }
+  if (isFileUri || (s.startsWith('/') && EXTRA_DRIVE_PREFIX.test(s))) {
     try { s = decodeURIComponent(s); } catch {}
   }
-  return s;
+  s = s.replace(EXTRA_DRIVE_PREFIX, '');
+  return /^[A-Za-z]:[\\/]/.test(s) ? s.replaceAll('/', '\\') : s;
 }
 
 function getRefVisualMeta(pathOrUrl, isUrl, isDirHint) {
@@ -584,7 +591,7 @@ function looksLikeInlinePath(code) {
   const { cleanTarget } = extractRefLineRange(s);
   if (!cleanTarget) return false;
 
-  if (/^[A-Za-z]:[\\/]/.test(cleanTarget)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(decodeDisplayPath(cleanTarget))) return true;
   if (/\s/.test(cleanTarget)) return false;
   if (cleanTarget.startsWith('/api/')) return false;
 
@@ -5445,26 +5452,26 @@ function activateWorkbenchTab(tabId, { ensureOpen = true } = {}) {
     renderNewTabLauncher();
     requestAnimationFrame(() => $('wbNewTabSearch')?.focus());
   } else if (tab.kind === 'file') {
-    $('tabPreview')?.classList.add('active');
+    $('tabPreview').classList.add('active', 'is-file-preview');
+    $('previewFrame').hidden = true;
+    $('previewEmptyHint').hidden = true;
+    $('previewFileHeader').hidden = !tab.inspectData;
+    $('previewFileViewport').hidden = false;
+    previewState.activeKind = 'local';
+    previewState.currentData = tab.inspectData;
+    previewState.currentPath = tab.fullPath || tab.rawPath || '';
+    markActivePreviewPill(previewState.currentPath);
     if (tab.inspectData) {
-      previewState.activeKind = 'local';
-      previewState.currentData = tab.inspectData;
-      previewState.currentPath = tab.fullPath || tab.rawPath || '';
       previewState.viewMode = tab.viewMode || 'rendered';
       previewState.imageZoom = tab.imageZoom || 'fit';
       previewState.dirFilter = tab.dirFilter || '';
-      $('tabPreview')?.classList.add('is-file-preview');
-      if ($('previewFrame')) $('previewFrame').hidden = true;
-      if ($('previewEmptyHint')) $('previewEmptyHint').hidden = true;
-      if ($('previewFileHeader')) $('previewFileHeader').hidden = false;
-      if ($('previewFileViewport')) $('previewFileViewport').hidden = false;
-      markActivePreviewPill(tab.fullPath || tab.rawPath || '');
       renderLocalPreviewHeader();
       renderLocalPreviewBody();
     } else {
-      $('tabPreview')?.classList.add('is-file-preview');
-      if ($('previewFrame')) $('previewFrame').hidden = true;
-      if ($('previewEmptyHint')) $('previewEmptyHint').hidden = true;
+      const status = document.createElement('div');
+      status.className = 'preview-status-card';
+      status.textContent = tab.previewError || '正在查找文件…';
+      $('previewFileViewport').replaceChildren(status);
     }
   }
 
@@ -8060,9 +8067,11 @@ function isLocalhostUrl(url) {
 
 function markActivePreviewPill(targetPath) {
   const norm = decodeDisplayPath(targetPath || '').toLowerCase();
+  const original = extractRefLineRange(getActiveWorkbenchTab()?.rawPath).cleanTarget;
+  const alias = decodeDisplayPath(original).toLowerCase();
   document.querySelectorAll('#timeline .ref-pill').forEach((el) => {
-    const t = decodeDisplayPath(el.dataset.refTarget || '').replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?:-\d+)?$/, '').toLowerCase();
-    el.classList.toggle('is-previewing', !!norm && t === norm);
+    const target = decodeDisplayPath(extractRefLineRange(el.dataset.refTarget).cleanTarget).toLowerCase();
+    el.classList.toggle('is-previewing', !!norm && (target === norm || target === alias));
   });
 }
 
@@ -8098,6 +8107,13 @@ function loadPreviewUrl(raw) {
   $('previewEmptyHint').hidden = true;
 }
 
+function inspectLocalPath(path) {
+  const qs = new URLSearchParams({ path });
+  const ws = currentWorkspacePath();
+  if (ws) qs.set('workspacePath', ws);
+  return api('/api/workspace/inspect?' + qs.toString());
+}
+
 async function openPathPreview(rawPath, opts = {}) {
   const cleanRaw = String(rawPath || '').trim();
   if (!cleanRaw) return;
@@ -8120,6 +8136,7 @@ async function openPathPreview(rawPath, opts = {}) {
       targetTab = cur;
       targetTab.id = canonicalId;
       targetTab.rawPath = cleanRaw;
+      targetTab.fullPath = '';
       targetTab.title = basename(decodeDisplayPath(cleanTarget || cleanRaw)) || cleanRaw;
       targetTab.badge = meta.badgeText;
       targetTab.badgeCls = meta.badgeClass;
@@ -8155,21 +8172,24 @@ async function openPathPreview(rawPath, opts = {}) {
   if (!hasStoredDrawerWidth() && getCurrentDrawerWidth() < 460) {
     applyPaneWidths(undefined, clampDrawerWidth(Math.min(540, Math.round(window.innerWidth * 0.44))), { persist: false });
   }
-  activateWorkbenchTab(targetTab.id, { ensureOpen: true });
-
+  // Parallel lookups belong to their own tabs. A later navigation only supersedes this tab's request.
   const seq = ++previewState.requestSeq;
-  const qs = new URLSearchParams({ path: inspectInput });
-  const ws = typeof currentWorkspacePath === 'function' ? currentWorkspacePath() : '';
-  if (ws) qs.set('workspacePath', ws);
-
+  targetTab.requestSeq = seq;
+  targetTab.previewError = '';
+  activateWorkbenchTab(targetTab.id, { ensureOpen: true });
   let data;
   try {
-    data = await api(`/api/workspace/inspect?${qs.toString()}`);
-  } catch {
+    data = await inspectLocalPath(inspectInput);
+  } catch (error) {
+    if (seq === targetTab.requestSeq && !targetTab.inspectData) {
+      targetTab.previewError = error.message || '无法读取路径';
+      if (getActiveWorkbenchTab() === targetTab) activateWorkbenchTab(targetTab.id, { ensureOpen: false });
+    }
     return;
   }
-  if (seq !== previewState.requestSeq) return;
+  if (seq !== targetTab.requestSeq || !workbench.tabs.includes(targetTab)) return;
 
+  const active = workbench.activeTabId === targetTab.id;
   const actualMeta = getRefVisualMeta(data.fullPath || cleanRaw, false, data.kind === 'directory');
   const actualCanonicalId = data.fullPath ? `file:${decodeDisplayPath(data.fullPath).toLowerCase()}` : canonicalId;
   // Deduplicate if alias path resolved to an already open file tab
@@ -8177,7 +8197,12 @@ async function openPathPreview(rawPath, opts = {}) {
   if (duplicateTab) {
     const idx = workbench.tabs.indexOf(targetTab);
     if (idx >= 0) workbench.tabs.splice(idx, 1);
+    if (!active) {
+      renderWorkbenchTabs();
+      return;
+    }
     targetTab = duplicateTab;
+    targetTab.requestSeq = seq;
   } else {
     targetTab.id = actualCanonicalId;
   }
@@ -8192,25 +8217,8 @@ async function openPathPreview(rawPath, opts = {}) {
   if (!opts.keepMode) {
     targetTab.viewMode = (data.viewerType === 'html' || data.viewerType === 'markdown' || data.viewerType === 'svg') ? 'rendered' : 'source';
   }
-  workbench.activeTabId = targetTab.id;
-
-  previewState.activeKind = 'local';
-  previewState.currentData = data;
-  previewState.currentPath = targetTab.fullPath;
-  previewState.dirFilter = '';
-  previewState.viewMode = targetTab.viewMode;
-  previewState.imageZoom = targetTab.imageZoom || 'fit';
-
-  $('tabPreview')?.classList.add('is-file-preview');
-  if ($('previewFrame')) $('previewFrame').hidden = true;
-  if ($('previewEmptyHint')) $('previewEmptyHint').hidden = true;
-  if ($('previewFileHeader')) $('previewFileHeader').hidden = false;
-  if ($('previewFileViewport')) $('previewFileViewport').hidden = false;
-
-  renderWorkbenchTabs();
-  markActivePreviewPill(targetTab.fullPath);
-  renderLocalPreviewHeader();
-  renderLocalPreviewBody();
+  if (active) activateWorkbenchTab(targetTab.id, { ensureOpen: false });
+  else renderWorkbenchTabs();
 }
 
 function openInlineSnippetPreview(lang, code) {
@@ -8291,7 +8299,7 @@ function renderLocalPreviewHeader() {
     const linesStr = data.totalLines > 0 ? ` · ${data.totalLines} 行` : '';
     $('previewMetaSize').textContent = `${formatBytesSize(data.sizeBytes)}${linesStr}`;
   } else {
-    $('previewMetaSize').textContent = '不存在';
+    $('previewMetaSize').textContent = data.candidatePaths?.length ? '待选择' : '不存在';
   }
 
   const supportsRendered = data.exists && (data.viewerType === 'html' || data.viewerType === 'markdown' || data.viewerType === 'svg');
@@ -8335,12 +8343,32 @@ function buildDirectoryListHtml(data, filterText) {
   return { listHtml, countText: `${filtered.length}${data.entriesTruncated ? '+' : ''} 项` };
 }
 
+function buildPreviewCandidates(data) {
+  const sameName = basename(data.candidatePaths[0]).toLowerCase() === data.name.toLowerCase();
+  const title = sameName ? '选择工作区内的同名项' : '原文件未找到，构建后的文件名可能已变化';
+  const rows = data.candidatePaths.map(path => {
+    const meta = getRefVisualMeta(path, false, false);
+    const line = sameName && data.startLine ? ' data-ref-start="' + data.startLine + '" data-ref-end="' + (data.endLine || data.startLine) + '"' : '';
+    return '<button type="button" class="dir-entry preview-match" data-ref-target="' + escapeHtml(path) + '"' + line + '>' +
+      '<span class="ref-badge ' + meta.badgeClass + '">' + escapeHtml(meta.badgeText) + '</span>' +
+      '<span><strong>' + escapeHtml(basename(path)) + '</strong><small>' + escapeHtml(path) + '</small></span></button>';
+  }).join('');
+  return '<section class="preview-matches"><h3>' + title + '</h3>' +
+    '<p>原路径 ' + escapeHtml(data.fullPath) + '</p>' + rows +
+    (data.parentPath ? '<button type="button" class="btn btn-secondary btn-xs" data-crumb-path="' + escapeHtml(data.parentPath) + '">打开上级目录</button>' : '') +
+    '</section>';
+}
+
 function renderLocalPreviewBody() {
   const data = previewState.currentData;
   const vp = $('previewFileViewport');
   if (!data || !vp) return;
 
   if (!data.exists) {
+    if (data.candidatePaths?.length) {
+      vp.innerHTML = buildPreviewCandidates(data);
+      return;
+    }
     vp.innerHTML = `<div class="preview-status-card">` +
       `<div style="font-size:28px;">⚠️</div>` +
       `<div><strong>路径不存在或无法访问</strong></div>` +
@@ -8405,7 +8433,7 @@ function renderLocalPreviewBody() {
     return;
   }
 
-  if (data.viewerType === 'code' || previewState.viewMode === 'source') {
+  if (data.viewerType === 'code' || (previewState.viewMode === 'source' && data.textContent != null)) {
     const text = data.textContent ?? '';
     const rawLines = text.replace(/\r\n/g, '\n').split('\n');
     const sLine = data.startLine || 0;
@@ -8536,7 +8564,14 @@ function showRefContextMenu(e, info) {
     } else if (action === 'ide') {
       await openExternalResource(cleanTarget, 'ide', { tool: 'vscode', line });
     } else if (action === 'copy') {
-      if (await copyText(decoded)) showToast(isUrl ? '已复制链接地址' : '已复制完整路径');
+      let value = decoded;
+      if (!isUrl && !/^(?:[A-Za-z]:[\\/]|[\\/])/.test(decoded)) {
+        const data = await inspectLocalPath(cleanTarget).catch(() => null);
+        if (!data) return;
+        if (data.candidatePaths?.length) return openPathPreview(info.target);
+        value = data.fullPath || decoded;
+      }
+      if (await copyText(value)) showToast(isUrl ? '已复制链接地址' : '已复制完整路径');
     }
   };
 }
@@ -8571,7 +8606,7 @@ function handleRefNodeClick(e, refNode) {
   openPathPreview(target, {
     startLine,
     endLine,
-    inCurrentTab: refNode.classList.contains('dir-entry') && kind === 'dir',
+    inCurrentTab: refNode.classList.contains('preview-match') || (refNode.classList.contains('dir-entry') && kind === 'dir'),
   });
   return true;
 }
@@ -9731,12 +9766,12 @@ function bindEvents() {
     const q = e.target.value.trim();
     const resBox = $('wbNewTabResults');
     if (!resBox) return;
+    const seq = ++workbench.searchSeq;
+    resBox.replaceChildren();
     if (!q) {
       resBox.hidden = true;
-      resBox.replaceChildren();
       return;
     }
-    const seq = ++workbench.searchSeq;
     const ws = typeof currentWorkspacePath === 'function' ? currentWorkspacePath() : '';
     const qs = new URLSearchParams({ q, limit: '10' });
     if (ws) qs.set('workspacePath', ws);
@@ -9767,7 +9802,7 @@ function bindEvents() {
       return;
     }
     const firstHit = $('wbNewTabResults')?.querySelector('[data-nt-file]');
-    if (firstHit && !/^[A-Za-z]:[\\/]/.test(q) && !/^file:\/\//i.test(q)) {
+    if (firstHit && !looksLikeInlinePath(q) && !/[\\/]/.test(q)) {
       openPathPreview(firstHit.dataset.ntFile);
     } else {
       openPathPreview(q);

@@ -15,10 +15,16 @@ namespace AgentCollab.Server.Orchestration;
 /// </summary>
 public sealed partial class WorkspaceToolService
 {
-    private static readonly HashSet<string> IgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> PreviewIgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".git", "node_modules", "bin", "obj", ".vs", ".idea", "dist", "build", "target",
+        ".git", "node_modules", "bin", "obj", ".vs", ".idea", "target",
         "__pycache__", ".venv", "venv", ".next", ".nuxt", "packages"
+    };
+
+    // Generated frontend assets are valid preview targets but omitted from @file suggestions.
+    private static readonly HashSet<string> IgnoredDirs = new(PreviewIgnoredDirs, StringComparer.OrdinalIgnoreCase)
+    {
+        "dist", "build"
     };
 
     private readonly string _attachmentsDir;
@@ -53,6 +59,13 @@ public sealed partial class WorkspaceToolService
 
     [GeneratedRegex(@":(\d+)(?:-(\d+))?$")]
     private static partial Regex ColonLineRangeRegex();
+
+    // Markdown links can start with /C:/ or carry a drive added by an older preview (D:\C:\).
+    [GeneratedRegex(@"^(?:[A-Za-z]:)?[\\/](?=[A-Za-z]:[\\/])")]
+    private static partial Regex ExtraDrivePrefixRegex();
+
+    [GeneratedRegex(@"^(.+?[.-])(?:[a-z0-9_-]{8}|[a-f0-9]{6,64})(\.(?:[cm]?js|css))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BuildAssetRegex();
 
     [GeneratedRegex(@"^data:image/([a-zA-Z0-9+.-]+);base64,(.+)$", RegexOptions.Singleline)]
     private static partial Regex DataUrlRegex();
@@ -410,7 +423,8 @@ public sealed partial class WorkspaceToolService
             }
         }
 
-        if (cleaned.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        var isFileUri = cleaned.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
+        if (isFileUri)
         {
             var rest = cleaned["file://".Length..];
             if (rest.StartsWith("localhost/", StringComparison.OrdinalIgnoreCase))
@@ -430,11 +444,18 @@ public sealed partial class WorkspaceToolService
                 rest = @"\\" + rest;
             }
 
-            try { rest = Uri.UnescapeDataString(rest); }
-            catch (UriFormatException) { }
             cleaned = rest;
         }
 
+        // Decode URI paths once. Percent escapes in native filenames are literal.
+        if (isFileUri || (cleaned.StartsWith('/') && ExtraDrivePrefixRegex().IsMatch(cleaned)))
+        {
+            try { cleaned = Uri.UnescapeDataString(cleaned); }
+            catch (UriFormatException) { }
+        }
+
+        // GetFullPath would otherwise resolve \C:\... against the process's current drive.
+        cleaned = ExtraDrivePrefixRegex().Replace(cleaned, string.Empty);
         cleaned = cleaned.Replace('/', Path.DirectorySeparatorChar);
         // Strip accidental trailing separator on non-root drive paths (e.g. C:\foo\ -> C:\foo)
         if (cleaned.Length > 3 && cleaned.EndsWith(Path.DirectorySeparatorChar))
@@ -458,6 +479,107 @@ public sealed partial class WorkspaceToolService
         }
 
         return (cleaned, startLine, endLine);
+    }
+
+    private static (string NormalizedPath, int? StartLine, int? EndLine) ResolveLocalReference(
+        string rawPath, string? workspacePath, out IReadOnlyList<string>? candidates)
+    {
+        candidates = null;
+        var parsed = ParseLocalPathInput(rawPath, workspacePath);
+        var path = parsed.NormalizedPath;
+        if (File.Exists(path) || Directory.Exists(path) || string.IsNullOrWhiteSpace(workspacePath) ||
+            !Path.IsPathFullyQualified(workspacePath) || !Directory.Exists(workspacePath) || !WorkspacePath.Contains(workspacePath, path))
+            return parsed;
+
+        var root = new DirectoryInfo(workspacePath);
+        if (root.Parent is null) return parsed;
+        var input = rawPath.Trim().Trim('"', '\'', '`', '<', '>').Trim();
+        var relative = !Path.IsPathRooted(input) && !input.StartsWith("file://", StringComparison.OrdinalIgnoreCase);
+        var requested = Path.GetRelativePath(root.FullName, path);
+        if (relative && requested.Contains('%'))
+        {
+            // Prefer the literal filename above, then try the Markdown-encoded spelling.
+            var decoded = Uri.UnescapeDataString(requested);
+            if (decoded.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return parsed;
+            string? local;
+            try { local = WorkspacePath.ResolveChild(root.FullName, decoded); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return parsed; }
+            if (local is null) return parsed;
+            if (File.Exists(local) || Directory.Exists(local))
+                return (local, parsed.StartLine, parsed.EndLine);
+            requested = Path.GetRelativePath(root.FullName, local);
+        }
+
+        var directoryOnly = Path.EndsInDirectorySeparator(input);
+        var matches = FindWorkspaceMatches(root, requested, directoryOnly, out var uniqueSuffix);
+        // Only a unique suffix match for a relative reference can be opened automatically.
+        if (relative && uniqueSuffix)
+            return (matches[0], parsed.StartLine, parsed.EndLine);
+
+        if (matches.Count > 0)
+            candidates = matches.Order(StringComparer.OrdinalIgnoreCase).Take(12).ToArray();
+        return parsed;
+    }
+
+    private static string? BuildAssetKey(string name)
+    {
+        var match = BuildAssetRegex().Match(name);
+        return match.Success ? match.Groups[1].Value + match.Groups[2].Value : null;
+    }
+
+    private static List<string> FindWorkspaceMatches(DirectoryInfo root, string requested, bool directoryOnly, out bool uniqueSuffix)
+    {
+        const int maxEntries = 12000;
+        var name = Path.GetFileName(requested);
+        var suffix = Path.DirectorySeparatorChar + requested;
+        var assetKey = BuildAssetKey(name);
+        var exact = new List<string>();
+        var sameName = new List<string>();
+        var related = new List<string>();
+        var pending = new Queue<DirectoryInfo>();
+        pending.Enqueue(root);
+        var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
+        var visited = 0;
+        var complete = true;
+        while (pending.TryDequeue(out var folder))
+        {
+            try
+            {
+                foreach (var entry in folder.EnumerateFileSystemInfos("*", options))
+                {
+                    if (++visited > maxEntries)
+                    {
+                        complete = false;
+                        pending.Clear();
+                        break;
+                    }
+                    if (entry is DirectoryInfo directory)
+                    {
+                        if (PreviewIgnoredDirs.Contains(entry.Name)) continue;
+                        pending.Enqueue(directory);
+                    }
+                    else if (directoryOnly) continue;
+
+                    if (entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var matches = entry.FullName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? exact : sameName;
+                        matches.Add(entry.FullName);
+                    }
+                    else if (assetKey is not null && entry is FileInfo &&
+                             assetKey.Equals(BuildAssetKey(entry.Name), StringComparison.OrdinalIgnoreCase))
+                    {
+                        related.Add(entry.FullName);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                complete = false;
+            }
+        }
+        uniqueSuffix = complete && exact.Count == 1;
+        if (exact.Count > 0) return exact;
+        return sameName.Count > 0 ? sameName : related;
     }
 
     public string RegisterPreviewSession(string directoryPath)
@@ -512,7 +634,7 @@ public sealed partial class WorkspaceToolService
 
     public LocalPathInspectResponse InspectLocalPath(string rawPath, string? workspacePath)
     {
-        var (fullPath, startLine, endLine) = ParseLocalPathInput(rawPath, workspacePath);
+        var (fullPath, startLine, endLine) = ResolveLocalReference(rawPath, workspacePath, out var candidates);
         if (string.IsNullOrWhiteSpace(fullPath))
         {
             return new LocalPathInspectResponse(
@@ -716,7 +838,8 @@ public sealed partial class WorkspaceToolService
             Breadcrumbs: breadcrumbs,
             StartLine: startLine,
             EndLine: endLine,
-            Error: "文件或文件夹不存在");
+            Error: "文件或文件夹不存在",
+            CandidatePaths: candidates);
     }
 
     public OpenExternalResponse OpenExternalPath(OpenExternalRequest req)
@@ -743,7 +866,9 @@ public sealed partial class WorkspaceToolService
             }
         }
 
-        var (fullPath, parsedLine, _) = ParseLocalPathInput(trimmedRaw, req.WorkspacePath);
+        var (fullPath, parsedLine, _) = ResolveLocalReference(trimmedRaw, req.WorkspacePath, out var candidates);
+        if (candidates is not null)
+            return new OpenExternalResponse(false, fullPath, mode, false, "原路径未找到，请在预览中选择匹配的文件或目录");
         if (string.IsNullOrWhiteSpace(fullPath))
             return new OpenExternalResponse(false, trimmedRaw, mode, false, "无法解析路径");
 

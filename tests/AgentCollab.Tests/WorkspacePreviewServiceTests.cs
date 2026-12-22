@@ -12,6 +12,135 @@ namespace AgentCollab.Tests;
 
 public class WorkspacePreviewServiceTests
 {
+    [Theory]
+    [InlineData("/C:/tmp/screenshot.png")]
+    [InlineData(@"\C:\tmp\screenshot.png")]
+    [InlineData(@"D:\C:\tmp\screenshot.png")]
+    [InlineData("d:/C:/tmp/screenshot.png")]
+    [InlineData("file:///D:/C:/tmp/screenshot.png")]
+    public void ParseLocalPathInput_PreservesDriveInMarkdownAbsolutePath(string input)
+    {
+        var (path, _, _) = WorkspaceToolService.ParseLocalPathInput(input, @"D:\work");
+
+        Assert.Equal(@"C:\tmp\screenshot.png", path);
+    }
+
+    [Theory]
+    [InlineData("/C:/my%20folder/%E5%9B%BE.png", @"C:\my folder\图.png")]
+    [InlineData("/C:/", @"C:\")]
+    [InlineData(@"C:\tmp\literal%20.png", @"C:\tmp\literal%20.png")]
+    [InlineData("file:///C:/tmp/literal%2520.png", @"C:\tmp\literal%20.png")]
+    [InlineData(@"\\server\share\file.png", @"\\server\share\file.png")]
+    [InlineData("file://server/share/file.png", @"\\server\share\file.png")]
+    public void ParseLocalPathInput_DecodesOnlyUriPathsOnce(string input, string expected)
+    {
+        Assert.Equal(expected, WorkspaceToolService.ParseLocalPathInput(input, null).NormalizedPath);
+    }
+
+    [Fact]
+    public void InspectLocalPath_FindsImageAndParentFromMarkdownLink()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-image-preview-");
+        try
+        {
+            var svc = new WorkspaceToolService(root.FullName);
+            var folder = root.CreateSubdirectory("截图 1");
+            var image = Path.Combine(folder.FullName, "screenshot.png");
+            File.WriteAllBytes(image, []);
+            var link = "/" + image.Replace('\\', '/').Replace(" ", "%20");
+
+            var result = svc.InspectLocalPath(link, root.FullName);
+
+            Assert.True(result.Exists);
+            Assert.Equal("image", result.ViewerType);
+            Assert.Equal(image, result.FullPath);
+            Assert.Equal(folder.FullName, result.ParentPath);
+            Assert.Equal(image, result.Breadcrumbs.Last().FullPath);
+            Assert.NotNull(result.PreviewUrl);
+            var preview = result.PreviewUrl.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(image, svc.ResolvePreviewSessionAsset(preview[1], preview[2])?.FullPath);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void InspectLocalPath_FindsUniqueShortReferencesAndPreservesLineNumbers()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-short-ref-");
+        try
+        {
+            var svc = new WorkspaceToolService(root.FullName);
+            var assets = root.CreateSubdirectory("app/desktop/dist/assets");
+            var script = Path.Combine(assets.FullName, "index-BmtOMV8W.js");
+            File.WriteAllText(script, "one\ntwo\nthree");
+            File.WriteAllText(Path.Combine(assets.FullName, "theme.css"), "body {}");
+            File.WriteAllText(Path.Combine(assets.FullName, "说明 1.md"), "# Demo");
+            File.WriteAllBytes(Path.Combine(assets.FullName, "plot.png"), []);
+
+            var result = svc.InspectLocalPath("index-BmtOMV8W.js#L2-L3", root.FullName);
+            Assert.True(result.Exists);
+            Assert.Equal(script, result.FullPath);
+            Assert.Equal(2, result.StartLine);
+            Assert.Equal(3, result.EndLine);
+            Assert.Equal("code", result.ViewerType);
+            Assert.Equal(assets.FullName, svc.InspectLocalPath("dist/assets/", root.FullName).FullPath);
+            Assert.Equal("code", svc.InspectLocalPath("assets/theme.css", root.FullName).ViewerType);
+            Assert.Equal("markdown", svc.InspectLocalPath("说明%201.md", root.FullName).ViewerType);
+            Assert.Equal("image", svc.InspectLocalPath("plot.png", root.FullName).ViewerType);
+
+            var other = root.CreateSubdirectory("second");
+            File.WriteAllText(Path.Combine(other.FullName, "theme.css"), "other");
+            var ambiguous = svc.InspectLocalPath("theme.css", root.FullName);
+            Assert.False(ambiguous.Exists);
+            Assert.Equal(2, ambiguous.CandidatePaths?.Count);
+            Assert.Equal(Path.Combine(assets.FullName, "theme.css"), svc.InspectLocalPath("assets/theme.css", root.FullName).FullPath);
+            File.WriteAllText(Path.Combine(root.FullName, "theme.css"), "root");
+            Assert.Equal("root", svc.InspectLocalPath("theme.css", root.FullName).TextContent);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void InspectLocalPath_OffersRenamedBuildAssetsWithoutOpeningAnotherFile()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-build-ref-");
+        try
+        {
+            var svc = new WorkspaceToolService(root.FullName);
+            var assets = root.CreateSubdirectory("app/dist/assets");
+            var script = Path.Combine(assets.FullName, "index-BmtOMV8W.js");
+            var css = Path.Combine(assets.FullName, "index-D8uqOEq_.css");
+            File.WriteAllText(script, "current");
+            File.WriteAllText(css, "body {}");
+            File.WriteAllText(Path.Combine(assets.FullName, "index-helpers.js"), "helper");
+            File.WriteAllText(Path.Combine(assets.FullName, "index-vendor-Tg3x3O9a.js"), "other bundle");
+            File.WriteAllText(Path.Combine(root.CreateSubdirectory("node_modules/pkg").FullName, "index-C5ffQZdd.js"), "dependency");
+
+            var stale = svc.InspectLocalPath("index-C5ffQZdd.js", root.FullName);
+            Assert.False(stale.Exists);
+            Assert.Equal(script, Assert.Single(stale.CandidatePaths!));
+            var absolute = svc.InspectLocalPath(Path.Combine(root.FullName, "index-FfsSw2sS.css"), root.FullName);
+            Assert.False(absolute.Exists);
+            Assert.Equal(css, Assert.Single(absolute.CandidatePaths!));
+            var missing = svc.InspectLocalPath("../index-C5ffQZdd.js", root.FullName);
+            Assert.Null(missing.CandidatePaths);
+            Assert.False(svc.InspectLocalPath("missing%00file.js", root.FullName).Exists);
+            var wrongFolder = svc.InspectLocalPath("other/index-BmtOMV8W.js", root.FullName);
+            Assert.False(wrongFolder.Exists);
+            Assert.Equal(script, Assert.Single(wrongFolder.CandidatePaths!));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void ParseLocalPathInput_HandlesFileUrisUtf8AndLineRanges()
     {

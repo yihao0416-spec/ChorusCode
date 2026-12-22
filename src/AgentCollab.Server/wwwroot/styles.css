@@ -5236,6 +5236,33 @@ body.compact-messages .msg-body {
   color: var(--text-primary);
 }
 
+.preview-matches {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.preview-matches h3 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.preview-matches p, .preview-match small {
+  margin: 5px 0 12px;
+  font: 12px/1.55 var(--font-mono);
+  color: var(--text-muted);
+}
+.preview-match {
+  margin-bottom: 8px;
+  padding: 10px;
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+}
+.preview-match strong { font-weight: 500; }
+.preview-match small { display: block; margin: 3px 0 0; }
+.preview-matches > .btn { margin-top: 6px; }
+
 .preview-status-card {
   margin: 24px auto;
   max-width: 380px;
