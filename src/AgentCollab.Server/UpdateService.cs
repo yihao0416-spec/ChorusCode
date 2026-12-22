@@ -29,7 +29,7 @@ public static class AppVersion
             return $"{Math.Max(0, v.Major)}.{Math.Max(0, v.Minor)}.{Math.Max(0, v.Build)}";
         }
 
-        return "0.1.49";
+        return "0.1.50";
     }
 }
 

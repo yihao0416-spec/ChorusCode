@@ -5,6 +5,7 @@ import {
   setVisualTheme,
   setParticleDensity,
   getVisualPrefs,
+  getLastTurnMessages,
   createDispatchHubController,
   buildArchivedSummaryCardHtml
 } from './visuals.js';
@@ -188,7 +189,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.49' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.50' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -3221,6 +3222,10 @@ function switchComposer(key) {
 }
 function leaveSelection(key) {
   thinkingTrace.clear();
+  clearTimeout(composerUsageRefreshTimer);
+  composerUsageRequestVersion++;
+  composerUsageState = { conversationId: '', data: null, pending: false, loaded: false, failed: false };
+  composerRunStartedAt = 0;
   inbox.remember();
   pageVersion++;
   selectionVersion++;
@@ -3239,7 +3244,12 @@ async function selectConversation(id, recordHistory = true, createdDetail = null
   if (version !== selectionVersion) return;
   inbox.remember();
   state.eventSource?.close();
-  if (state.activeId !== id) thinkingTrace.clear();
+  if (state.activeId !== id) {
+    thinkingTrace.clear();
+    clearTimeout(composerUsageRefreshTimer);
+    $('conversationUsageDetails').open = false;
+    composerRunStartedAt = 0;
+  }
   closeWorkspacePopover();
   closeRosterModelPopover();
   switchComposer(id);
@@ -3311,6 +3321,7 @@ function clearActiveConversation() {
   renderTerminalSession();
   state.detail = null;
   state.isRunning = false;
+  renderComposerMetrics();
   renderConversationLists();
   renderHeroState();
 }
@@ -4259,9 +4270,8 @@ function renderTimeline() {
   const tl = $('timeline');
   const older = d.hasOlder ? '<button type="button" class="btn btn-ghost" data-history="before">查看更早消息</button>' : '';
   const newer = d.hasNewer ? '<button type="button" class="btn btn-ghost" data-history="after">查看后续消息</button>' : '';
-  const savedTraceScrolls = thinkingTrace.captureTimeline();
   tl.innerHTML = older + d.messages.map(renderMessageCard).join('') + newer;
-  thinkingTrace.restoreTimeline(tl, savedTraceScrolls);
+  thinkingTrace.restoreTimeline(tl);
   tl.scrollTop = tl.scrollHeight;
   updateScrollBottomButton();
 }
@@ -4296,6 +4306,10 @@ function formatMsgTime(iso) {
 
 const liveMsgPhases = new Map(); // msgId -> { phase, startedAtMs }
 let liveElapsedTicker = null;
+let composerRunStartedAt = 0;
+let composerUsageRequestVersion = 0;
+let composerUsageRefreshTimer = null;
+let composerUsageState = { conversationId: '', data: null, pending: false, loaded: false, failed: false };
 
 function ensureLiveElapsedTicker() {
   if (liveElapsedTicker) return;
@@ -4315,6 +4329,7 @@ function ensureLiveElapsedTicker() {
       const ss = String(secs % 60).padStart(2, '0');
       el.textContent = `${mm}:${ss}`;
     }
+    if (state.isRunning) renderComposerRunSummary();
   }, 1000);
 }
 
@@ -4408,7 +4423,7 @@ function livePhaseLabel(msg, tools) {
   if (active) return `正在${classifyToolCall(active).verb}`;
   if (phase === 'responding' || (msg.content && !phase)) return '正在输出回复';
   if (phase === 'tool' || (!phase && tools.length)) return '正在整合结果';
-  return '正在思考';
+  return '思考中';
 }
 
 function buildLiveActivityHtml(msg) {
@@ -4442,9 +4457,6 @@ function renderMessageCard(m) {
     ? `<span class="msg-model-pill" title="${escapeHtml(modelDisplayName(m.modelUsed))}">${escapeHtml(shortModelLabel(m.modelUsed))}</span>`
     : '';
   const timeHtml = m.createdAt ? `<span class="msg-time">${escapeHtml(formatMsgTime(m.createdAt))}</span>` : '';
-  const statusLabel = m.status === 'streaming' ? '输出中…'
-    : m.status === 'error' ? '错误'
-    : m.status === 'cancelled' ? '已取消' : '';
 
   const totalTok = (m.inputTokens || 0) + (m.outputTokens || 0);
   const metricParts = [];
@@ -4488,8 +4500,6 @@ function renderMessageCard(m) {
             : `<span class="msg-file-pill">📄 ${escapeHtml(a.fileName)}</span>`
       ).join('')}</div>`
     : '';
-
-  const statusHtml = statusLabel ? `<span class="msg-status ${escapeHtml(m.status)}">${statusLabel}</span>` : '';
 
   if (m.senderType === 'user') {
     return `<article class="${cls}" data-msg-id="${m.id}">` +
@@ -4554,6 +4564,11 @@ function renderMessageCard(m) {
         `</div>` +
       `</div>`;
 
+  const traceHtml = thinkingTrace.summary(m, buildLiveActivityHtml(m));
+  const statusLabel = m.status === 'streaming' && !traceHtml ? livePhaseLabel(m, messageTools(m))
+    : m.status === 'error' ? '错误'
+    : m.status === 'cancelled' ? '已取消' : '';
+  const statusHtml = statusLabel ? `<span class="msg-status ${escapeHtml(m.status)}">${escapeHtml(statusLabel)}</span>` : '';
   const directModelMeta = '';
   const hasFooterMeta = !!(metricsHtml || timeHtml || statusHtml);
   const priorityCls = canRetry ? ' has-priority-action' : '';
@@ -4563,7 +4578,7 @@ function renderMessageCard(m) {
 
   return `<article class="${cls}${isGroup ? ' group-agent-msg' : ''}" data-msg-id="${m.id}" style="--sender-color:${escapeHtml(m.senderColor || '#6366F1')}">` +
     headHtml +
-    thinkingTrace.summary(m, buildLiveActivityHtml(m)) +
+    traceHtml +
     `<div class="msg-body">${renderMarkdown(m.content || '')}</div>` +
     attachHtml +
     archivedHtml +
@@ -4604,18 +4619,26 @@ function updateMessageElement(msg, patchKind = 'full') {
       const body = existing.querySelector('.msg-body');
       if (body) body.innerHTML = renderMarkdown(msg.content || '');
     }
-    const label = existing.querySelector('.live-phase-title');
+    // One animation frame can contain text, thinking and tools in any order.
+    const title = existing.querySelector('.trace-title');
+    const tools = messageTools(msg);
+    if (!title && (tools.length || msg.thinking?.trim())) {
+      existing.querySelector('.msg-head').insertAdjacentHTML('afterend', thinkingTrace.summary(msg, buildLiveActivityHtml(msg)));
+      existing.querySelector('.msg-status.streaming')?.remove();
+    } else if (title && title.textContent === '执行轨迹' && msg.thinking?.trim()) {
+      title.textContent = '思考过程';
+    }
+    const label = existing.querySelector('.live-phase-title, .msg-status.streaming');
     if (label) {
-      const value = livePhaseLabel(msg, messageTools(msg));
+      const value = livePhaseLabel(msg, tools);
       if (value !== label.textContent) label.textContent = value;
     }
     thinkingTrace.restore(msg, existing);
   } else {
-    const savedTraceScroll = thinkingTrace.capture(msg.id);
     const html = renderMessageCard(msg);
     if (existing) existing.outerHTML = html;
     else tl.insertAdjacentHTML('beforeend', html);
-    thinkingTrace.restore(msg, tl.querySelector(`[data-msg-id="${msg.id}"]`), stickToBottom, savedTraceScroll);
+    thinkingTrace.restore(msg, tl.querySelector(`[data-msg-id="${msg.id}"]`));
   }
   if (stickToBottom) tl.scrollTop = tl.scrollHeight;
   updateScrollBottomButton();
@@ -4677,6 +4700,7 @@ function connectSse(convId) {
     state.detail = next;
     state.isRunning = next.running;
     renderActiveConversation();
+    scheduleComposerUsageRefresh();
     if (!atBottom) tl.scrollTop = scroll;
   });
   function upsertMessage(msg) {
@@ -4730,6 +4754,7 @@ function connectSse(convId) {
     const data = JSON.parse(e.data);
     const wasRunning = state.isRunning;
     state.isRunning = !!data.running;
+    if (wasRunning && !state.isRunning) scheduleComposerUsageRefresh();
     const convItem = state.conversations.find((c) => c.conversation.id === convId);
     if (convItem) convItem.running = state.isRunning;
     updateRunningUi();
@@ -4756,6 +4781,10 @@ function connectSse(convId) {
     const msg = findMsg(messageId);
     if (!msg) return;
     msg.content += delta;
+    if (state.isRunning) {
+      const streaming = (state.detail?.messages || []).filter(item => item.senderType === 'agent' && item.status === 'streaming');
+      renderComposerRunStatus(streaming);
+    }
     scheduleRedraw(msg, 'text');
   });
 
@@ -4782,6 +4811,7 @@ function connectSse(convId) {
     const msg = findMsg(messageId);
     if (!msg) return;
     thinkingTrace.toolUpdate(msg, tool);
+    if (e.type === 'tool_call') renderComposerRunSummary();
     const prev = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
     liveMsgPhases.set(messageId, { ...prev, phase: 'tool' });
     scheduleRedraw(msg, 'tool');
@@ -4795,6 +4825,7 @@ function connectSse(convId) {
     redraws.delete(msg.id);
     upsertMessage(msg);
     updateRunningUi();
+    scheduleComposerUsageRefresh();
     dispatchHub?.sync({ isGroup: state.detail?.conversation?.kind === 'group', isRunning: state.isRunning, detail: state.detail });
   });
 
@@ -4805,6 +4836,7 @@ function connectSse(convId) {
       state.detail.messages = state.detail.messages.filter((m) => m.id !== messageId);
     }
     document.querySelector(`[data-msg-id="${messageId}"]`)?.remove();
+    scheduleComposerUsageRefresh();
     updateScrollBottomButton();
   });
 
@@ -4991,6 +5023,131 @@ function findMsg(id) {
   return state.detail?.messages.find((m) => m.id === id) || null;
 }
 
+function compactTokenCount(value) {
+  const count = Math.max(0, Number(value) || 0);
+  if (count >= 1_000_000) return (count / 1_000_000).toFixed(1) + 'M';
+  if (count >= 10_000) return Math.round(count / 1000) + 'K';
+  if (count >= 1_000) return (count / 1000).toFixed(1) + 'K';
+  return Math.round(count).toLocaleString();
+}
+
+function formatComposerElapsed(milliseconds) {
+  const seconds = Math.max(0, Math.floor((Number(milliseconds) || 0) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  if (hours > 0) return hours + ':' + String(minutes).padStart(2, '0') + ':' + String(remainder).padStart(2, '0');
+  return minutes + ':' + String(remainder).padStart(2, '0');
+}
+
+function renderComposerRunStatus(streamingMessages) {
+  const label = $('runningIndicatorText');
+  if (!label || !state.isRunning) return;
+  const replying = streamingMessages.filter(msg => String(msg.content || '').trim());
+  const active = replying.length ? replying : streamingMessages;
+  const names = [...new Set(active.map(msg => msg.senderName).filter(Boolean))];
+  const prefix = names.length ? names.join('、') + ' ' : '';
+  label.textContent = replying.length ? prefix + '正在回复…' : prefix + '思考中…';
+}
+
+function refreshComposerUsage(force = false) {
+  const conversationId = state.activeId;
+  if (!conversationId || !state.detail?.conversation) return;
+  if (!force && composerUsageState.conversationId === conversationId &&
+      (composerUsageState.pending || composerUsageState.loaded)) return;
+
+  const requestVersion = ++composerUsageRequestVersion;
+  const previousData = composerUsageState.conversationId === conversationId ? composerUsageState.data : null;
+  composerUsageState = { conversationId, data: previousData, pending: true, loaded: false, failed: false };
+  renderComposerUsageDetails();
+  api('/api/stats?conversationId=' + encodeURIComponent(conversationId), { silent: true })
+    .then(data => {
+      if (requestVersion !== composerUsageRequestVersion || state.activeId !== conversationId) return;
+      composerUsageState = { conversationId, data, pending: false, loaded: true, failed: false };
+      renderComposerMetrics();
+    })
+    .catch(() => {
+      if (requestVersion !== composerUsageRequestVersion || state.activeId !== conversationId) return;
+      composerUsageState = { conversationId, data: previousData, pending: false, loaded: true, failed: true };
+      renderComposerMetrics();
+    });
+}
+
+function scheduleComposerUsageRefresh() {
+  clearTimeout(composerUsageRefreshTimer);
+  composerUsageRefreshTimer = setTimeout(() => {
+    composerUsageRefreshTimer = null;
+    refreshComposerUsage(true);
+  }, 220);
+}
+
+function renderComposerUsageDetails() {
+  const detail = state.detail;
+  const messages = Array.isArray(detail?.messages) ? detail.messages : [];
+  const stats = composerUsageState.conversationId === state.activeId ? composerUsageState.data : null;
+  const inputTokens = Number(stats?.totalInputTokens ?? messages.reduce((total, msg) => total + (Number(msg.inputTokens) || 0), 0));
+  const outputTokens = Number(stats?.totalOutputTokens ?? messages.reduce((total, msg) => total + (Number(msg.outputTokens) || 0), 0));
+  const totalTokens = inputTokens + outputTokens;
+  const turns = Number(stats?.totalTurns ?? messages.filter(msg => msg.senderType === 'agent' && msg.status !== 'streaming').length);
+  const durationMs = Number(stats?.totalDurationMs ?? messages.reduce((total, msg) => total + (Number(msg.durationMs) || 0), 0));
+  const costUsd = Number(stats?.totalCostUsd ?? messages.reduce((total, msg) => total + (Number(msg.costUsd) || 0), 0));
+  const set = (id, value) => { if ($(id)) $(id).textContent = value; };
+
+  set('conversationUsageLabel', totalTokens > 0 ? compactTokenCount(totalTokens) + ' tok' : '用量详情');
+  set('conversationUsageTotal', composerUsageState.pending && !stats ? '读取中…' : totalTokens.toLocaleString() + ' tok');
+  set('conversationUsageInput', inputTokens.toLocaleString());
+  set('conversationUsageOutput', outputTokens.toLocaleString());
+  set('conversationUsageTurns', turns.toLocaleString());
+  set('conversationUsageDuration', durationMs > 0 ? formatComposerElapsed(durationMs) : '—');
+  set('conversationUsageRate', durationMs > 0 && outputTokens > 0
+    ? Math.round(outputTokens / (durationMs / 1000)).toLocaleString() + ' tok/s' : '—');
+  set('conversationUsageCost', costUsd > 0 ? '$' + costUsd.toFixed(4) : '—');
+
+  const agents = Array.isArray(stats?.byAgent) ? stats.byAgent : [];
+  $('conversationUsageAgents').innerHTML = agents.length
+    ? '<div class="conversation-usage-agents-title">按智能体</div>' + agents.map(agent =>
+      '<div class="conversation-usage-agent"><span>' + escapeHtml(agent.agentName || '智能体') + ' · ' + (Number(agent.turns) || 0) + ' 轮</span>' +
+      '<span>' + ((Number(agent.totalInputTokens) || 0) + (Number(agent.totalOutputTokens) || 0)).toLocaleString() + ' tok</span></div>'
+    ).join('')
+    : composerUsageState.failed && !stats ? '<div class="conversation-usage-unavailable">暂时无法读取会话用量</div>' : '';
+}
+
+function renderComposerMetrics() {
+  const panel = $('conversationMetrics');
+  if (!panel) return;
+  const activeConversation = !!state.activeId && !!state.detail?.conversation;
+  panel.hidden = !activeConversation;
+  if (!activeConversation) {
+    $('conversationUsageDetails').open = false;
+    return;
+  }
+
+  refreshComposerUsage();
+  renderComposerRunSummary();
+  renderComposerUsageDetails();
+}
+
+function renderComposerRunSummary() {
+  if (!state.detail) return;
+  const summary = $('conversationRunSummary');
+  if (state.isRunning) {
+    const replies = getLastTurnMessages(state.detail).filter(msg => msg.senderType === 'agent');
+    const elapsed = composerRunStartedAt ? Date.now() - composerRunStartedAt : 0;
+    const toolCount = replies.reduce((total, msg) => total + messageTools(msg).length, 0);
+    summary.textContent = replies.length
+      ? '本轮 ' + replies.length + ' 个回复 · ' + toolCount + ' 次工具 · ' + formatComposerElapsed(elapsed)
+      : '本轮正在调度 · ' + formatComposerElapsed(elapsed);
+  } else {
+    const messages = state.detail.messages || [];
+    const stats = composerUsageState.conversationId === state.activeId ? composerUsageState.data : null;
+    const turns = Number(stats?.totalTurns ?? messages.filter(msg => msg.senderType === 'agent' && msg.status !== 'streaming').length);
+    const durationMs = Number(stats?.totalDurationMs ?? messages.reduce((total, msg) => total + (Number(msg.durationMs) || 0), 0));
+    summary.textContent = turns > 0
+      ? '本会话 ' + turns.toLocaleString() + ' 轮回复' + (durationMs > 0 ? ' · ' + formatComposerElapsed(durationMs) : '')
+      : '本会话暂无回复';
+  }
+}
+
 function updateRunningUi() {
   $('groupActiveNames').textContent = state.isRunning ? (state.detail?.messages || [])
     .filter(m => m.status === 'streaming').map(m => m.senderName).join(' · ') : '';
@@ -5016,13 +5173,15 @@ function updateRunningUi() {
   }
   renderQueuedMessages();
   const streamingMsgs = (state.detail?.messages || []).filter((m) => m.senderType === 'agent' && m.status === 'streaming');
-  const labelEl = $('runningIndicatorText');
-  if (labelEl && state.isRunning) {
-    const streaming = streamingMsgs.map((m) => m.senderName);
-    labelEl.textContent = streaming.length > 0
-      ? `${[...new Set(streaming)].join('、')} 正在回复…`
-      : '正在调度思考…';
+  if (state.isRunning && !composerRunStartedAt) {
+    const starts = streamingMsgs.map(msg => Date.parse(msg.createdAt)).filter(Number.isFinite);
+    composerRunStartedAt = starts.length ? Math.min(...starts) : Date.now();
+  } else if (!state.isRunning) {
+    composerRunStartedAt = 0;
   }
+  renderComposerRunStatus(streamingMsgs);
+  renderComposerMetrics();
+  if (state.isRunning) ensureLiveElapsedTicker();
   document.querySelectorAll('#groupBannerRoster .group-roster-pill').forEach((pill) => {
     const shell = pill.querySelector('.avatar-shell');
     if (!shell) return;
@@ -9633,6 +9792,7 @@ function bindEvents() {
     tl.scrollTo({ top: tl.scrollHeight, behavior: 'smooth' });
   };
   $('timeline').addEventListener('scroll', updateScrollBottomButton);
+  $('timeline').addEventListener('toggle', updateScrollBottomButton, true);
 
   const tryCloseModal = (modalEl) => {
     if (!modalEl || modalEl.hidden) return false;
@@ -9710,6 +9870,11 @@ function bindEvents() {
       }
       $('ideMenu').hidden = true;
       if (modalLayerManager?.tryCloseTop(tryCloseModal)) {
+        return;
+      }
+      if ($('conversationUsageDetails').open) {
+        $('conversationUsageDetails').open = false;
+        $('conversationUsageDetails').querySelector('summary').focus();
         return;
       }
       if (!$('appShell').classList.contains('drawer-collapsed') && document.activeElement === document.body) {
@@ -11897,6 +12062,8 @@ function bindEvents() {
     }
   });
   document.addEventListener('click', (e) => {
+    const usage = $('conversationUsageDetails');
+    if (usage.open && !usage.contains(e.target)) usage.open = false;
     const effPop = $('effortPopover');
     if (effPop && !effPop.hidden && !effPop.contains(e.target) && !e.target.closest('[data-open-effort]')) {
       closeEffortPopover();

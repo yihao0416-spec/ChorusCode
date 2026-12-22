@@ -384,7 +384,7 @@ export function initAmbientVisuals() {
 
 // ---- Group Chat Turn Node Extraction (Shared by Floating Dock & Archived Card) ----
 
-function getLastTurnMessages(detail) {
+export function getLastTurnMessages(detail) {
   const msgs = detail?.messages;
   if (!Array.isArray(msgs) || msgs.length === 0) return [];
   let lastUserIdx = -1;

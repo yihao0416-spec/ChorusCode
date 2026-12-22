@@ -87,7 +87,6 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     cancel(view);
     view.failed = false;
     view.translate = state.settings.autoTranslateThinking !== false;
-    populateModels(view.model);
     refreshLanguage(view);
   }
 
@@ -102,8 +101,9 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
 
   function summary(msg, activity) {
     const tools = messageTools(msg);
-    if (!tools.length && !msg.thinking && msg.status !== 'streaming') return '';
-    let label = msg.thinking || !tools.length ? '思考过程' : '执行轨迹';
+    const hasThinking = typeof msg.thinking === 'string' && msg.thinking.trim().length > 0;
+    if (!hasThinking && !tools.length) return '';
+    let label = hasThinking ? '思考过程' : '执行轨迹';
     if (msg.status !== 'streaming' && tools.length) {
       const verbs = new Set(tools.map(t => classifyToolCall(t).verb));
       label += ' · ' + [...verbs].slice(0, 4).join('、');
@@ -151,64 +151,36 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   }
 
   function showThought(view, row) {
-    const text = view.translate && row.translations.get(view.model.value) || view.msg.thinking.slice(row.start, row.end);
-    row.preview.textContent = preview(text);
-    if (row.element.open) {
-      let body = row.element.querySelector('.trace-body');
-      if (!body) {
-        body = document.createElement('div');
-        body.className = 'trace-body';
-        row.element.append(body);
-      }
-      body.textContent = text;
-    } else {
-      row.element.querySelector('.trace-body')?.remove();
-    }
+    const prefix = view.translate ? row.translations.get(defaultModel()) : null;
+    row.body.textContent = (prefix?.text || '') + view.msg.thinking.slice(prefix?.end ?? row.start, row.end);
   }
 
   function appendThought(view, start, end, fragment) {
+    if (start >= end) return;
     const text = view.msg.thinking;
-    while (start < end) {
-      let row = view.tail;
-      if (!row) {
-        const element = rowElement('thought', '思考');
-        row = { start, end: start, element, preview: element.querySelector('.trace-preview'), translations: new Map() };
-        view.tail = row;
-        view.thoughts.push(row);
-        element.addEventListener('toggle', () => showThought(view, row));
-        fragment.append(element);
-      }
-      // Limit very long unbroken paragraphs to half a translation batch. Do not split a UTF-16 pair.
-      let next = Math.min(row.start + 3000, end);
-      if (next < end && /[\uDC00-\uDFFF]/.test(text[next])) next--;
-      const translated = row.translations.size > 0;
-      row.translations.clear();
-      row.translatable = undefined;
-      if (translated || row.end - row.start < 300) {
-        row.end = next;
-        showThought(view, row);
-      } else {
-        const body = row.element.open && row.element.querySelector('.trace-body');
-        if (body) body.firstChild.appendData(text.slice(start, next));
-        row.end = next;
-      }
-      if (next < end || next - row.start >= 3000) view.tail = null;
-      start = next;
+    let row = view.tail;
+    if (!row) {
+      const element = document.createElement('div');
+      element.className = 'trace-thought-block';
+      element.dataset.kind = 'thought';
+      const body = document.createElement('div');
+      body.className = 'trace-thought-text';
+      element.append(body);
+      row = { start, end: start, body, translations: new Map() };
+      view.tail = row;
+      view.thoughts.push(row);
+      fragment.append(element);
     }
+    row.end = end;
+    row.translatable = undefined;
+    if (row.body.lastChild) row.body.lastChild.appendData(text.slice(start, end));
+    else row.body.textContent = text.slice(start, end);
   }
 
   function advance(view, end, fragment) {
     if (end <= view.cursor) return;
     const text = view.msg.thinking;
     let start = view.cursor;
-    // A blank line may straddle two streaming deltas. Revisit just the trailing whitespace.
-    const delta = text.slice(start, end);
-    for (const match of delta.matchAll(/\r?\n[ \t]*\r?\n/g)) {
-      const stop = view.cursor + match.index;
-      if (stop > start) appendThought(view, start, stop, fragment);
-      view.tail = null;
-      start = stop + match[0].length;
-    }
     if (!view.tail) while (start < end && /\s/.test(text[start])) start++;
     const stop = start + text.slice(start, end).trimEnd().length;
     appendThought(view, start, stop, fragment);
@@ -270,7 +242,7 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   }
 
   function refreshLanguage(view) {
-    view.toggle.textContent = view.translate ? '看原文' : '翻译为中文';
+    view.toggle.textContent = view.translate ? '查看原文' : '翻译为中文';
     view.retry.hidden = !view.failed;
     for (const row of view.thoughts) showThought(view, row);
     schedule(view);
@@ -284,39 +256,46 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   async function translate(view) {
     view.timer = null;
     if (!view.box.isConnected || !view.box.open || !view.translate || view.conversationId !== state.activeId) return;
-    const key = view.model.value;
-    const rows = [];
+    const key = defaultModel();
+    const jobs = [];
     let budget = 6000;
     for (const row of view.thoughts) {
-      if (row.translations.has(key)) continue;
+      // Requests run sequentially. Keep the translated prefix as new text streams in.
+      const start = row.translations.get(key)?.end ?? row.start;
+      if (start === row.end) continue;
       if (row === view.tail && view.msg.status === 'streaming' && performance.now() - view.lastDelta < 1000) {
-        if (!rows.length) schedule(view);
+        if (!jobs.length) schedule(view);
         break;
       }
-      row.translatable ??= needsTranslation(view.msg.thinking.slice(row.start, row.end));
+      row.translatable ??= needsTranslation(view.msg.thinking.slice(start, row.end));
       if (!row.translatable) continue;
-      if (row.end - row.start > budget || rows.length === 12) break;
-      budget -= row.end - row.start;
-      rows.push(row);
+      let length = Math.min(row.end - start, budget);
+      const codeUnit = view.msg.thinking.charCodeAt(start + length);
+      if (start + length < row.end && codeUnit >= 0xDC00 && codeUnit <= 0xDFFF) length--;
+      if (!length) break;
+      jobs.push({ row, start, length });
+      budget -= length;
+      if (start + length < row.end || !budget || jobs.length >= 12) break;
     }
-    if (!rows.length) return;
+    if (!jobs.length) return;
     const [agentId, model] = JSON.parse(key);
-    const segments = rows.map(r => ({ start: r.start, length: r.end - r.start }));
+    const segments = jobs.map(job => ({ start: job.start, length: job.length }));
     const controller = new AbortController();
     view.request = controller;
     view.status.textContent = '翻译中…';
     try {
-      const result = await api(`/api/conversations/${encodeURIComponent(view.conversationId)}/messages/${view.msg.id}/translate-thinking`, {
+      const url = '/api/conversations/' + encodeURIComponent(view.conversationId) + '/messages/' + view.msg.id + '/translate-thinking';
+      const result = await api(url, {
         method: 'POST', signal: controller.signal, silent: true,
         body: JSON.stringify(agentId ? { agentId, model, segments } : { segments })
       });
       if (controller.signal.aborted) return;
-      if (result?.translations?.length !== rows.length || !result.translations.every(s => typeof s === 'string' && s.trim()))
+      if (result?.translations?.length !== jobs.length || !result.translations.every(s => typeof s === 'string' && s.trim()))
         throw new Error('译文不完整');
-      rows.forEach((row, i) => {
-        if (row.end - row.start !== segments[i].length) return;
-        row.translations.set(key, result.translations[i]);
-        showThought(view, row);
+      jobs.forEach((job, index) => {
+        const prefix = job.row.translations.get(key)?.text || '';
+        job.row.translations.set(key, { end: job.start + job.length, text: prefix + result.translations[index] });
+        showThought(view, job.row);
       });
       view.status.textContent = '';
     } catch (error) {
@@ -336,7 +315,6 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   function createView(box, msg) {
     box.insertAdjacentHTML('beforeend', `<div class="trace-toolbar">
       <div class="trace-language">
-        <select class="trace-model" aria-label="本条消息的翻译模型" title="本条消息的翻译模型"></select>
         <button type="button" class="trace-toggle"></button>
         <span role="status"></span><button type="button" class="trace-retry" hidden>重试</button>
       </div>
@@ -348,11 +326,11 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     const view = {
       box, msg, conversationId: state.activeId, tools: [], thoughts: [], dirty: new Set(), cursor: 0,
       list: box.querySelector('.trace-list'), filter: box.querySelector('.trace-filter'),
-      language: box.querySelector('.trace-language'), model: box.querySelector('.trace-model'),
+      language: box.querySelector('.trace-language'),
       status: box.querySelector('[role="status"]'), toggle: box.querySelector('.trace-toggle'), retry: box.querySelector('.trace-retry')
     };
     view.filter.onchange = () => { view.list.dataset.filter = view.filter.value; };
-    view.model.onchange = view.retry.onclick = view.toggle.onclick = event => {
+    view.retry.onclick = view.toggle.onclick = event => {
       cancel(view);
       view.failed = false;
       view.translate = event.target === view.toggle ? !view.translate : true;
@@ -385,35 +363,23 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     for (const id of views.keys()) discard(id);
   }
 
-  function capture(id) {
-    const view = views.get(id);
-    return view ? view.list.scrollTop : null;
-  }
-
-  function captureTimeline() {
-    return new Map([...views].map(([id, view]) => [id, view.list.scrollTop]));
-  }
-
-  function restore(msg, card, follow = false, savedScrollTop = null) {
+  function restore(msg, card) {
     const view = views.get(msg.id);
     if (!view) return;
     const box = card?.querySelector('.thinking-box');
     if (!box || view.conversationId !== state.activeId) return discard(msg.id);
-    const finishing = view.msg.status === 'streaming' && msg.status !== 'streaming';
-    const scrollTop = savedScrollTop ?? view.list.scrollTop;
     if (box !== view.box) {
       view.box.dataset.streaming = box.dataset.streaming;
       view.box.firstElementChild.replaceWith(box.firstElementChild);
       box.replaceWith(view.box);
     }
     update(view, msg);
-    if (view.box.open) view.list.scrollTop = finishing && follow ? view.list.scrollHeight : scrollTop;
   }
 
-  function restoreTimeline(timeline, savedScrolls = null) {
+  function restoreTimeline(timeline) {
     for (const id of views.keys()) {
       const msg = findMsg(id);
-      if (msg) restore(msg, timeline.querySelector(`[data-msg-id="${id}"]`), false, savedScrolls?.get(id));
+      if (msg) restore(msg, timeline.querySelector(`[data-msg-id="${id}"]`));
       else discard(id);
     }
   }
@@ -422,5 +388,5 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     for (const view of views.values()) configure(view);
   }
 
-  return { bind, summary, restore, restoreTimeline, capture, captureTimeline, toolUpdate, discard, clear, readSettings, populateModels, settingsChanged };
+  return { bind, summary, restore, restoreTimeline, toolUpdate, discard, clear, readSettings, populateModels, settingsChanged };
 }
