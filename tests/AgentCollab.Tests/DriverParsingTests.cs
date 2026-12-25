@@ -64,6 +64,18 @@ public class DriverParsingTests
         Assert.Equal(AgentEventKind.ToolCall, cmdStart[0].Kind);
         Assert.Equal("dotnet --version", cmdStart[0].ToolInput);
 
+        var cmdDoneOk = CodexCliDriver.ParseLine("""{"type":"item.completed","item":{"id":"cmd1","type":"command_execution","command":"dotnet --version","aggregated_output":"9.0","exit_code":0}}""");
+        Assert.Single(cmdDoneOk);
+        Assert.Equal(AgentEventKind.ToolResult, cmdDoneOk[0].Kind);
+        Assert.Equal(0, cmdDoneOk[0].ExitCode);
+        Assert.False(cmdDoneOk[0].IsError);
+
+        var cmdDoneFail = CodexCliDriver.ParseLine("""{"type":"item.completed","item":{"id":"cmd2","type":"command_execution","command":"exit 1","aggregated_output":"err","exit_code":1}}""");
+        Assert.Single(cmdDoneFail);
+        Assert.Equal(AgentEventKind.ToolResult, cmdDoneFail[0].Kind);
+        Assert.Equal(1, cmdDoneFail[0].ExitCode);
+        Assert.True(cmdDoneFail[0].IsError);
+
         var msg = CodexCliDriver.ParseLine("""{"type":"item.completed","item":{"id":"msg1","type":"agent_message","text":"Codex OK"}}""");
         Assert.Single(msg);
         Assert.Equal(AgentEventKind.TextDelta, msg[0].Kind);
@@ -154,6 +166,28 @@ public class DriverParsingTests
         Assert.Single(tc);
         Assert.Equal(AgentEventKind.ToolCall, tc[0].Kind);
         Assert.Equal("ReadFile", tc[0].ToolName);
+
+        using var doc3 = JsonDocument.Parse("""{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"in_progress","title":"Bash","rawInput":{"command":"dotnet test"}}}""");
+        var tcUpdate = AcpAgentDriver.ParseSessionUpdate(doc3.RootElement);
+        Assert.Single(tcUpdate);
+        Assert.Equal(AgentEventKind.ToolCall, tcUpdate[0].Kind);
+        Assert.Equal("Bash", tcUpdate[0].ToolName);
+        Assert.Contains("dotnet test", tcUpdate[0].ToolInput);
+
+        using var doc4 = JsonDocument.Parse("""{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc1","status":"failed","content":{"type":"text","text":"failed\n[exit code: 1]"}}}""");
+        var tcFailBracket = AcpAgentDriver.ParseSessionUpdate(doc4.RootElement);
+        Assert.Single(tcFailBracket);
+        Assert.Equal(AgentEventKind.ToolResult, tcFailBracket[0].Kind);
+        Assert.Null(tcFailBracket[0].ToolName);
+        Assert.True(tcFailBracket[0].IsError);
+        Assert.Equal(1, tcFailBracket[0].ExitCode);
+
+        using var doc5 = JsonDocument.Parse("""{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc2","status":"failed","rawOutput":{"exitCode":3,"output":"oops"}}}""");
+        var tcFailJson = AcpAgentDriver.ParseSessionUpdate(doc5.RootElement);
+        Assert.Single(tcFailJson);
+        Assert.Equal(AgentEventKind.ToolResult, tcFailJson[0].Kind);
+        Assert.True(tcFailJson[0].IsError);
+        Assert.Equal(3, tcFailJson[0].ExitCode);
     }
 
     [Fact]

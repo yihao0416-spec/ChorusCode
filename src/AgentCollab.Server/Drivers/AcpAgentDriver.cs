@@ -288,11 +288,22 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             {
                 var id = update.TryGetProperty("toolCallId", out var idp) ? idp.GetString() ?? "" : "";
                 var status = update.TryGetProperty("status", out var sp) ? sp.GetString() : "";
+                var rawTitle = update.TryGetProperty("title", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+                var title = string.IsNullOrWhiteSpace(rawTitle) ? null : rawTitle;
+                var rawInput = update.TryGetProperty("rawInput", out var ip) ? ip.GetRawText() : null;
                 if (status is "completed" or "failed")
                 {
-                    var title = update.TryGetProperty("title", out var tp) ? tp.GetString() ?? "tool" : "tool";
-                    var output = update.TryGetProperty("rawOutput", out var op) ? op.GetRawText() : ExtractContentText(update) ?? "";
-                    list.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: id, ToolName: title, ToolOutput: output, IsError: status == "failed"));
+                    var hasRawOutput = update.TryGetProperty("rawOutput", out var op);
+                    var output = hasRawOutput ? op.GetRawText() : ExtractContentText(update) ?? "";
+                    var exitCode = Orchestration.MessageTrace.TryReadExitCode(update)
+                        ?? (hasRawOutput ? Orchestration.MessageTrace.TryReadExitCode(op) : null)
+                        ?? Orchestration.MessageTrace.TryParseExitCode(output, status == "failed");
+                    var failed = status == "failed" || (exitCode is int code && code != 0);
+                    list.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: id, ToolName: title, ToolInput: rawInput, ToolOutput: output, IsError: failed, ExitCode: exitCode));
+                }
+                else if (title is not null || (!string.IsNullOrWhiteSpace(rawInput) && rawInput != "{}"))
+                {
+                    list.Add(new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: id, ToolName: title, ToolInput: rawInput));
                 }
                 break;
             }

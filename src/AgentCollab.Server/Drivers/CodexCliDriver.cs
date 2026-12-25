@@ -241,7 +241,7 @@ public sealed class CodexCliDriver : IAgentDriver
                         {
                             var output = item.TryGetProperty("aggregated_output", out var op) ? op.GetString() ?? "" : "";
                             var exitCode = item.TryGetProperty("exit_code", out var ec) && ec.ValueKind == JsonValueKind.Number ? ec.GetInt32() : 0;
-                            results.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: itemId, ToolName: "bash", ToolInput: cmd, ToolOutput: output, IsError: exitCode != 0));
+                            results.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: itemId, ToolName: "bash", ToolInput: cmd, ToolOutput: output, IsError: exitCode != 0, ExitCode: exitCode));
                         }
                     }
                     else if (itemType == "web_search")

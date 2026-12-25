@@ -189,7 +189,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.51' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.52' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -4362,51 +4362,60 @@ function classifyToolCall(t) {
   const nameRaw = String(t?.name || 'tool');
   const n = nameRaw.toLowerCase();
   const inputStr = String(t?.input || '');
-  const paths = extractFileChangeSummary(inputStr);
+  const trimmedInput = inputStr.trim();
+  const effectiveInput = trimmedInput === '{}' ? '' : trimmedInput;
+  const colonIdx = nameRaw.indexOf(':');
+  const colonFallback = !effectiveInput && colonIdx > 0 ? nameRaw.slice(colonIdx + 1).trim() : '';
+  const paths = extractFileChangeSummary(effectiveInput);
   const firstFile = paths[0] ? basename(paths[0]) : '';
 
   if (/web_?search|search_?web|google_search/.test(n) || /web_?fetch|fetch_?url|read_url|open_url/.test(n)) {
-    let target = inputStr;
+    let target = effectiveInput;
     try {
-      const data = JSON.parse(inputStr);
-      target = data?.query || data?.url || data?.queries?.join(', ') || data?.Query || data?.Url || inputStr;
+      const data = JSON.parse(effectiveInput);
+      target = data?.query || data?.url || data?.queries?.join(', ') || data?.Query || data?.Url || effectiveInput;
     } catch {}
-    return n.includes('search') ? { cat: 'web', verb: '网页搜索', target } : { cat: 'fetch', verb: '网页获取', target };
+    return n.includes('search')
+      ? { cat: 'web', verb: '网页搜索', target: target || colonFallback }
+      : { cat: 'fetch', verb: '网页获取', target: target || colonFallback };
   }
   if (n.includes('file_change') || n.includes('edit') || n.includes('write') || n.includes('replace_file') || n.includes('patch') || n === 'multiedit') {
-    const target = paths.length > 1 ? `${firstFile} 等 ${paths.length} 个文件` : (firstFile || '工作区文件');
+    const target = paths.length > 1 ? `${firstFile} 等 ${paths.length} 个文件` : (firstFile || colonFallback || '');
     return { cat: 'edit', icon: '✏️', verb: '修改文件', target };
   }
   if (n.includes('read') || n.includes('view_file') || n === 'cat') {
-    return { cat: 'read', icon: '📖', verb: '读取文件', target: firstFile || '文件内容' };
+    return { cat: 'read', icon: '📖', verb: '读取文件', target: firstFile || colonFallback || '' };
   }
   if (n.includes('grep') || n.includes('glob') || n.includes('find') || n.includes('search') || n.includes('list_dir')) {
     let query = firstFile;
-    if (!query) {
+    if (!query && effectiveInput) {
       try {
-        const obj = JSON.parse(inputStr);
+        const obj = JSON.parse(effectiveInput);
         query = obj?.pattern || obj?.query || obj?.Query || obj?.Pattern || '';
       } catch {}
     }
-    return { cat: 'search', icon: '🔍', verb: '检索代码', target: query || '项目目录' };
+    return { cat: 'search', icon: '🔍', verb: '检索代码', target: query || colonFallback || '' };
   }
-  if (n === 'bash' || n.includes('command') || n.includes('shell') || n.includes('terminal')) {
-    let command = inputStr.trim();
+  if (n === 'bash' || n.includes('command') || n.includes('shell') || n.includes('terminal') || n.includes('pwsh') || n.includes('powershell')) {
+    let command = effectiveInput;
     let description = '';
-    try {
-      const obj = JSON.parse(inputStr);
-      command = String(obj?.command || obj?.CommandLine || inputStr).trim();
-      description = String(obj?.description || '').trim();
-    } catch {}
+    if (effectiveInput) {
+      try {
+        const obj = JSON.parse(effectiveInput);
+        command = String(obj?.command || obj?.CommandLine || obj?.cmd || '').trim();
+        description = String(obj?.description || obj?.summary || obj?.label || '').trim();
+      } catch {}
+    }
     if (/(?:^|[;&|\s])(?:rg|grep|git\s+grep|findstr|fd)(?:\s|$)/i.test(command)) {
-      return { cat: 'search', icon: '🔍', verb: '检索代码', target: (description || command).slice(0, 300) };
+      return { cat: 'search', icon: '🔍', verb: '检索代码', target: (description || command || colonFallback).slice(0, 300) };
     }
     if (/(?:^|[;&|\s])(?:Get-Content|gc|cat|type|sed|head|tail)(?:\s|$)/i.test(command)) {
-      return { cat: 'read', icon: '📖', verb: '读取文件', target: (description || firstFile || command).slice(0, 300) };
+      return { cat: 'read', icon: '📖', verb: '读取文件', target: (description || firstFile || command || colonFallback).slice(0, 300) };
     }
-    return { cat: 'cmd', icon: '⚡', verb: '执行命令', target: (description || command).slice(0, 300) || 'Shell' };
+    return { cat: 'cmd', icon: '⚡', verb: '运行命令', target: (description || command || colonFallback).slice(0, 300) };
   }
-  return { cat: 'tool', icon: '🔌', verb: nameRaw, target: firstFile || '' };
+  const verb = colonIdx > 0 && !effectiveInput ? nameRaw.slice(0, colonIdx).trim() : nameRaw;
+  return { cat: 'tool', icon: '🔌', verb, target: firstFile || colonFallback || '' };
 }
 
 function renderToolRefs(inputStr) {

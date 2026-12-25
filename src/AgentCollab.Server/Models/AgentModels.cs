@@ -139,7 +139,8 @@ public sealed record AgentStreamEvent(
     bool IsError = false,
     double? CostUsd = null,
     int? InputTokens = null,
-    int? OutputTokens = null
+    int? OutputTokens = null,
+    int? ExitCode = null
 )
 {
     internal bool UsageEstimated { get; init; }
@@ -171,4 +172,5 @@ public sealed record ToolCallEntry
     public string Output { get; set; } = string.Empty;
     public string Status { get; set; } = "running";
     public bool IsError { get; set; }
+    public int? ExitCode { get; set; }
 }
