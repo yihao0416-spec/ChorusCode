@@ -189,7 +189,7 @@ const state = {
   drawerWide: false,
   agentFilter: 'all',
   installAbortCtrl: null,
-  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.52' },
+  systemInfo: { isDesktop: false, dataDir: '', dbPath: '', userProfileDir: '', version: '0.1.53' },
   updateState: null,
   mentionHero: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 },
   mentionDock: { open: false, mode: 'mention', startIndex: -1, items: [], activeIdx: 0 }
@@ -4592,10 +4592,12 @@ function renderMessageCard(m) {
     ? buildArchivedSummaryCardHtml(state.detail, m.id)
     : '';
 
+  const standaloneBodyHtml = traceHtml ? '' : `<div class="msg-body">${renderMarkdown(m.content || '')}</div>`;
+
   return `<article class="${cls}${isGroup ? ' group-agent-msg' : ''}" data-msg-id="${m.id}" style="--sender-color:${escapeHtml(m.senderColor || '#6366F1')}">` +
     headHtml +
     traceHtml +
-    `<div class="msg-body">${renderMarkdown(m.content || '')}</div>` +
+    standaloneBodyHtml +
     attachHtml +
     archivedHtml +
     (canRetry ? agentSwitch.errorActions(m) : '') +
@@ -4631,25 +4633,36 @@ function updateMessageElement(msg, patchKind = 'full') {
   const existing = document.querySelector(`[data-msg-id="${msg.id}"]`);
 
   if (existing && patchKind !== 'full' && msg.status === 'streaming') {
-    if (patchKind === 'text') {
-      const body = existing.querySelector('.msg-body');
-      if (body) body.innerHTML = renderMarkdown(msg.content || '');
-    }
-    // One animation frame can contain text, thinking and tools in any order.
-    const title = existing.querySelector('.trace-title');
     const tools = messageTools(msg);
-    if (!title && (tools.length || msg.thinking?.trim())) {
-      existing.querySelector('.msg-head').insertAdjacentHTML('afterend', thinkingTrace.summary(msg, buildLiveActivityHtml(msg)));
-      existing.querySelector('.msg-status.streaming')?.remove();
-    } else if (title && title.textContent === '执行轨迹' && msg.thinking?.trim()) {
-      title.textContent = '思考过程';
+    const hasTrace = thinkingTrace.hasTrace(msg);
+    if (!hasTrace) {
+      if (patchKind === 'text') {
+        const body = existing.querySelector(':scope > .msg-body');
+        if (body) body.innerHTML = renderMarkdown(msg.content || '');
+      }
+      const label = existing.querySelector('.msg-status.streaming');
+      if (label) {
+        const value = livePhaseLabel(msg, tools);
+        if (value !== label.textContent) label.textContent = value;
+      }
+    } else {
+      // One animation frame can contain text, thinking and tools in any order.
+      let title = existing.querySelector('.trace-title');
+      if (!title) {
+        existing.querySelector(':scope > .msg-body')?.remove();
+        existing.querySelector('.msg-status.streaming')?.remove();
+        existing.querySelector('.msg-head')?.insertAdjacentHTML('afterend', thinkingTrace.summary(msg, buildLiveActivityHtml(msg)));
+        title = existing.querySelector('.trace-title');
+      } else if (title.textContent === '执行轨迹' && msg.thinking?.trim()) {
+        title.textContent = '思考过程';
+      }
+      const label = existing.querySelector('.live-phase-title, .msg-status.streaming');
+      if (label) {
+        const value = livePhaseLabel(msg, tools);
+        if (value !== label.textContent) label.textContent = value;
+      }
+      thinkingTrace.restore(msg, existing);
     }
-    const label = existing.querySelector('.live-phase-title, .msg-status.streaming');
-    if (label) {
-      const value = livePhaseLabel(msg, tools);
-      if (value !== label.textContent) label.textContent = value;
-    }
-    thinkingTrace.restore(msg, existing);
   } else {
     const html = renderMessageCard(msg);
     if (existing) existing.outerHTML = html;
@@ -4791,12 +4804,13 @@ function connectSse(convId) {
   });
 
   listen('text_delta', (e) => {
-    const { messageId, delta } = JSON.parse(e.data);
+    const { messageId, delta, sepLen = 0 } = JSON.parse(e.data);
     const prevPhase = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
     liveMsgPhases.set(messageId, { ...prevPhase, phase: 'responding' });
     const msg = findMsg(messageId);
     if (!msg) return;
     msg.content += delta;
+    thinkingTrace.textDelta(msg, delta, sepLen);
     if (state.isRunning) {
       const streaming = (state.detail?.messages || []).filter(item => item.senderType === 'agent' && item.status === 'streaming');
       renderComposerRunStatus(streaming);
@@ -4809,6 +4823,7 @@ function connectSse(convId) {
     const msg = findMsg(messageId);
     if (!msg) return;
     msg.thinking = (msg.thinking || '') + delta;
+    thinkingTrace.thinkingDelta(msg, delta);
     const prev = liveMsgPhases.get(messageId) || { startedAtMs: Date.now() };
     if (prev.phase !== 'thinking') liveMsgPhases.set(messageId, { ...prev, phase: 'thinking' });
     scheduleRedraw(msg, 'thinking');
@@ -12141,7 +12156,7 @@ function bindEvents() {
 }
 
 const thinkingTrace = createThinkingTrace({ state, api: (...args) => api(...args), findMsg, getExecutableAgents,
-  buildAgentModelOptionsHtml, classifyToolCall, renderToolRefs, escapeHtml });
+  buildAgentModelOptionsHtml, classifyToolCall, renderToolRefs, renderMarkdown, escapeHtml });
 const failoverSettings = createFailoverSettings({ state, escapeHtml, getExecutableAgents });
 const agentSwitch = createAgentSwitch({ state, api: (...args) => api(...args), escapeHtml, showToast,
   getExecutableAgents, buildAgentModelOptionsHtml, getAgentSupportedEfforts, refreshActiveConversation, loadConversations });

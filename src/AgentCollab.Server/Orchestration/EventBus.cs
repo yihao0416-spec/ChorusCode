@@ -5,7 +5,7 @@ using AgentCollab.Server.Models;
 
 namespace AgentCollab.Server.Orchestration;
 
-public sealed record MessageDelta(long MessageId, string Delta);
+public sealed record MessageDelta(long MessageId, string Delta, int SepLen = 0);
 public sealed record ToolUpdate(long MessageId, ToolCallEntry Tool);
 
 public sealed class EventBus
@@ -33,6 +33,7 @@ public sealed class EventBus
                     msg.Content = partial.Text.ToString();
                     msg.Thinking = partial.Thinking.ToString();
                     msg.ToolCallsJson = JsonSerializer.Serialize(partial.Tools.Values, JsonSerializerOptions.Web);
+                    msg.BlocksJson = JsonSerializer.Serialize(partial.Blocks, JsonSerializerOptions.Web);
                 }
                 channel.Writer.TryWrite(new("sync", detail));
             }
@@ -56,10 +57,24 @@ public sealed class EventBus
                     _streaming.Remove(message.Id);
                     break;
                 case MessageDelta delta when _streaming.TryGetValue(delta.MessageId, out var partial):
-                    (type == "text_delta" ? partial.Text : partial.Thinking).Append(delta.Delta);
+                    if (type == "text_delta")
+                    {
+                        var start = partial.Text.Length + delta.SepLen;
+                        var len = Math.Max(0, delta.Delta.Length - delta.SepLen);
+                        partial.Text.Append(delta.Delta);
+                        AppendSpanBlock(partial.Blocks, "text", start, len);
+                    }
+                    else
+                    {
+                        var start = partial.Thinking.Length;
+                        partial.Thinking.Append(delta.Delta);
+                        AppendSpanBlock(partial.Blocks, "thinking", start, delta.Delta.Length);
+                    }
                     break;
                 case ToolUpdate update when _streaming.TryGetValue(update.MessageId, out var partial):
                     partial.Tools[update.Tool.Id] = update.Tool;
+                    if (partial.SeenToolIds.Add(update.Tool.Id))
+                        partial.Blocks.Add(new MessageBlock("tool", ToolId: update.Tool.Id));
                     break;
             }
             if (type is "room_status" or "approval_requested" or "approval_resolved" or "task_updated" or "message_completed" or "message_deleted" or "run_progress"
@@ -87,11 +102,22 @@ public sealed class EventBus
         }
     }
 
+    private static void AppendSpanBlock(List<MessageBlock> blocks, string kind, int start, int length)
+    {
+        if (length <= 0) return;
+        if (blocks.Count > 0 && blocks[^1].Kind == kind && blocks[^1].Start + blocks[^1].Length == start)
+            blocks[^1] = blocks[^1] with { Length = blocks[^1].Length + length };
+        else
+            blocks.Add(new MessageBlock(kind, start, length));
+    }
+
     private sealed class PartialMessage
     {
         public StringBuilder Text { get; } = new();
         public StringBuilder Thinking { get; } = new();
         public Dictionary<string, ToolCallEntry> Tools { get; } = [];
+        public List<MessageBlock> Blocks { get; } = [];
+        public HashSet<string> SeenToolIds { get; } = [];
     }
 
     private sealed class Subscription(EventBus owner, string id, Channel<SseEvent> channel) : IDisposable

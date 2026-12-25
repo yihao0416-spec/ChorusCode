@@ -174,3 +174,5 @@ public sealed record ToolCallEntry
     public bool IsError { get; set; }
     public int? ExitCode { get; set; }
 }
+
+public sealed record MessageBlock(string Kind, int Start = 0, int Length = 0, string? ToolId = null);

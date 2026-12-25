@@ -1126,6 +1126,7 @@ public sealed partial class GroupChatOrchestrator
                 Content = m.Content,
                 Thinking = m.Thinking,
                 ToolCallsJson = m.ToolCallsJson,
+                BlocksJson = m.BlocksJson,
                 AttachmentsJson = m.AttachmentsJson,
                 Status = m.Status,
                 HopDepth = m.HopDepth,
@@ -2036,7 +2037,7 @@ public sealed partial class GroupChatOrchestrator
             Attachments: trustedImages
         );
 
-        var sawToolSinceLastText = false;
+        var sawProcessSinceLastText = false;
         try
         {
             await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(runReq, () => _switching.ContainsKey(conv.Id)))
@@ -2061,19 +2062,23 @@ public sealed partial class GroupChatOrchestrator
                         if (textDelta.Length > 0)
                         {
                             var needBreak = content.Length > 0 &&
-                                (sawToolSinceLastText || effectiveAgent.Driver == AgentDriverType.Codex) &&
+                                (sawProcessSinceLastText || effectiveAgent.Driver == AgentDriverType.Codex) &&
                                 content[^1] != '\n' &&
                                 !textDelta.StartsWith('\n');
+                            var sepLen = needBreak ? 2 : 0;
                             var emitted = needBreak ? "\n\n" + textDelta : textDelta;
-                            sawToolSinceLastText = false;
+                            sawProcessSinceLastText = false;
+                            var textStart = content.Length + sepLen;
                             content.Append(emitted);
-                            _bus.Publish(conv.Id, "text_delta", new MessageDelta(placeholder.Id, emitted));
+                            trace.RecordText(textStart, textDelta.Length);
+                            _bus.Publish(conv.Id, "text_delta", new MessageDelta(placeholder.Id, emitted, SepLen: sepLen));
                         }
                         break;
                     case AgentEventKind.ThinkingDelta:
                     case AgentEventKind.ToolCall:
                     case AgentEventKind.ToolResult:
-                        if (evt.Kind != AgentEventKind.ThinkingDelta) sawToolSinceLastText = true;
+                        if (evt.Kind != AgentEventKind.ThinkingDelta || !string.IsNullOrEmpty(evt.Text))
+                            sawProcessSinceLastText = true;
                         trace.Append(placeholder.Id, evt);
                         break;
                     case AgentEventKind.TurnCompleted:
@@ -2100,7 +2105,7 @@ public sealed partial class GroupChatOrchestrator
         }
 
         sw.Stop();
-        FlushRedactedDelta(conv.Id, placeholder.Id, "text_delta", textCarry, content, redaction);
+        FlushRedactedDelta(conv.Id, placeholder.Id, "text_delta", textCarry, content, redaction, trace);
         trace.Flush(placeholder.Id);
         var finalContent = content.ToString();
         var status = ct.IsCancellationRequested ? MessageStatuses.Cancelled
@@ -2119,8 +2124,10 @@ public sealed partial class GroupChatOrchestrator
         if (estimated && outputTokens == 0 && content.Length > 0) outputTokens = Math.Max(1, content.Length / 3);
 
         var toolsJson = JsonSerializer.Serialize(trace.Tools, JsonOpts);
+        var blocksJson = trace.SerializeBlocks(finalContent, JsonOpts);
         _db.UpdateMessage(placeholder.Id, finalContent, trace.Thinking, toolsJson, status, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd,
-            status == MessageStatuses.Completed && advance != null ? () => advance(member.Id, placeholder.Id, finalContent) : null);
+            status == MessageStatuses.Completed && advance != null ? () => advance(member.Id, placeholder.Id, finalContent) : null,
+            blocksJson: blocksJson);
         if (temporaryProvider) _acpDriver.CloseMemberSession(conv.Id, runtimeId, agent.Id);
         else _db.UpdateMemberRuntime(member.Id, lastSeenMessageId: Math.Max(highestSeenBeforeTurn, placeholder.Id));
         if (pending != null && status == MessageStatuses.Completed) _db.CompleteTransfer(member.Id);
@@ -2138,11 +2145,14 @@ public sealed partial class GroupChatOrchestrator
         string eventType,
         StringBuilder carry,
         StringBuilder target,
-        CredentialRedactionScope redaction)
+        CredentialRedactionScope redaction,
+        MessageTrace? trace = null)
     {
         var delta = redaction.Flush(carry);
         if (delta.Length == 0) return;
+        var start = target.Length;
         target.Append(delta);
+        if (eventType == "text_delta") trace?.RecordText(start, delta.Length);
         _bus.Publish(conversationId, eventType, new MessageDelta(messageId, delta));
     }
 

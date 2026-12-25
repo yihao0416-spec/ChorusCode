@@ -1,4 +1,5 @@
 const toolCache = new WeakMap();
+const blockCache = new WeakMap();
 
 export function messageTools(msg) {
   if (!msg) return [];
@@ -19,6 +20,72 @@ export function messageTools(msg) {
     toolCache.set(msg, { items, indexes: new Map(items.map((tool, i) => [tool.id, i])) });
   }
   return toolCache.get(msg).items;
+}
+
+function parseBlocksJson(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map(b => ({
+        kind: String(b.kind ?? b.Kind ?? '').toLowerCase(),
+        start: Number(b.start ?? b.Start ?? 0),
+        length: Number(b.length ?? b.Length ?? 0),
+        toolId: b.toolId ?? b.ToolId ?? null
+      }))
+      .filter(b => b.kind === 'thinking' || b.kind === 'tool' || b.kind === 'text');
+  } catch {
+    return [];
+  }
+}
+
+function ensureLiveBlockState(msg) {
+  if (!blockCache.has(msg)) {
+    const blocks = parseBlocksJson(msg.blocksJson);
+    const toolIds = new Set(blocks.filter(b => b.kind === 'tool' && b.toolId).map(b => b.toolId));
+    blockCache.set(msg, { blocks, toolIds });
+  }
+  return blockCache.get(msg);
+}
+
+function appendSpan(blocks, kind, start, length) {
+  if (length <= 0) return;
+  const last = blocks[blocks.length - 1];
+  if (last && last.kind === kind && last.start + last.length === start) {
+    last.length += length;
+  } else {
+    blocks.push({ kind, start, length, toolId: null });
+  }
+}
+
+function synthesizeLegacyBlocks(msg) {
+  const blocks = [];
+  const thinking = String(msg.thinking || '');
+  const content = String(msg.content || '');
+  const tools = messageTools(msg);
+  let cursor = 0;
+  for (const tool of tools) {
+    const offset = Number.isInteger(tool.thinkingOffset)
+      ? Math.min(thinking.length, Math.max(cursor, tool.thinkingOffset))
+      : thinking.length;
+    if (offset > cursor) appendSpan(blocks, 'thinking', cursor, offset - cursor);
+    cursor = offset;
+    blocks.push({ kind: 'tool', start: 0, length: 0, toolId: tool.id });
+  }
+  if (thinking.length > cursor) appendSpan(blocks, 'thinking', cursor, thinking.length - cursor);
+  if (content.trim().length > 0) blocks.push({ kind: 'text', start: 0, length: content.length, toolId: null });
+  return blocks;
+}
+
+function getBlocks(msg) {
+  if (!msg) return [];
+  if (msg.status === 'streaming' && blockCache.has(msg)) {
+    return blockCache.get(msg).blocks;
+  }
+  const persisted = parseBlocksJson(msg.blocksJson);
+  if (persisted.length > 0) return persisted;
+  return synthesizeLegacyBlocks(msg);
 }
 
 const icons = {
@@ -93,6 +160,41 @@ function latestCompletedParagraphFirstLine(text) {
   }
 }
 
+function reasoningFragments(rawText, baseOffset, isRunning, allowTail = false, maxChars = 3600) {
+  const result = [];
+  const src = String(rawText || '');
+  const separator = /\r?\n(?:[\t ]*\r?\n)+/g;
+  let start = 0;
+  while (true) {
+    const match = separator.exec(src);
+    const sepIndex = match ? match.index : src.length;
+    const sepText = match ? match[0] : '';
+    let localOffset = start;
+    let remaining = src.slice(start, sepIndex);
+    while (remaining.length > maxChars) {
+      let cut = maxChars;
+      if (/[\uD800-\uDBFF]/.test(remaining.charAt(cut - 1))) cut -= 1;
+      const wsMatch = remaining.slice(0, cut).search(/\s+\S*$/);
+      if (wsMatch > 0) cut = wsMatch;
+      const piece = remaining.slice(0, cut);
+      remaining = remaining.slice(cut);
+      const suffix = remaining.match(/^\s+/)?.[0] ?? '';
+      remaining = remaining.slice(suffix.length);
+      result.push({ start: baseOffset + localOffset, length: piece.length, text: piece, suffix, complete: true });
+      localOffset += piece.length + suffix.length;
+    }
+    result.push({
+      start: baseOffset + localOffset,
+      length: remaining.length,
+      text: remaining,
+      suffix: sepText,
+      complete: match !== null || !isRunning || allowTail
+    });
+    if (match === null) return result;
+    start = match.index + match[0].length;
+  }
+}
+
 function extractExitCode(tool) {
   if (Number.isInteger(tool?.exitCode) && tool.exitCode !== 0) return tool.exitCode;
   const output = String(tool?.output || '');
@@ -123,45 +225,89 @@ function extractExitCode(tool) {
 }
 
 function needsTranslation(text) {
-  const prose = text.replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+/g, ' ');
+  const prose = String(text || '').replace(/```[\s\S]*?```|`[^`]*`|https?:\/\/\S+/g, ' ');
   if (/[\u3040-\u30ff\uac00-\ud7af\u0400-\u052f\u0600-\u06ff]/u.test(prose)) return true;
   if (/\p{Script=Han}/u.test(prose)) return /(?:[a-z]{2,}\s+){2}[a-z]{2,}/i.test(prose);
   return /\p{L}/u.test(prose);
 }
 
 export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, buildAgentModelOptionsHtml,
-  classifyToolCall, renderToolRefs, escapeHtml }) {
+  classifyToolCall, renderToolRefs, renderMarkdown, escapeHtml }) {
   const views = new Map();
   const closedByUser = new Set();
-  const modelKey = (agentId, model) => JSON.stringify([agentId || '', model || '']);
-  const defaultModel = () => modelKey(state.settings.thinkingTranslationAgentId, state.settings.thinkingTranslationModel);
+  const modelKey = (provider, agentId, model) => JSON.stringify([provider || 'bing', agentId || '', model || '']);
+
+  function resolvedProvider() {
+    const explicit = String(state.settings.thinkingTranslationProvider || '').trim().toLowerCase();
+    if (explicit === 'bing' || explicit === 'google' || explicit === 'agent') return explicit;
+    return state.settings.thinkingTranslationAgentId ? 'agent' : 'bing';
+  }
+
+  const defaultModel = () => {
+    const provider = resolvedProvider();
+    return provider === 'agent'
+      ? modelKey('agent', state.settings.thinkingTranslationAgentId, state.settings.thinkingTranslationModel)
+      : modelKey(provider, '', '');
+  };
 
   function populateModels(select, selected = defaultModel()) {
-    select.replaceChildren(new Option('当前消息模型', modelKey('', '')));
-    const [agentId, model] = JSON.parse(selected);
+    select.replaceChildren();
+    const freeGroup = document.createElement('optgroup');
+    freeGroup.label = '免费翻译（免额度 · 推荐）';
+    freeGroup.append(
+      new Option('Bing 免费翻译（推荐）', modelKey('bing', '', '')),
+      new Option('Google 免费翻译', modelKey('google', '', ''))
+    );
+    select.append(freeGroup);
+
+    const modelGroup = document.createElement('optgroup');
+    modelGroup.label = '模型翻译（消耗额度）';
+    modelGroup.append(new Option('当前消息模型', modelKey('agent', '', '')));
+    const [selProvider, selAgentId, selModel] = JSON.parse(selected);
     for (const agent of getExecutableAgents()) {
-      const group = document.createElement('optgroup');
-      group.label = agent.name;
       const source = document.createElement('select');
-      source.innerHTML = buildAgentModelOptionsHtml(agent, agentId === agent.id ? model : '', false, '默认模型').html;
+      source.innerHTML = buildAgentModelOptionsHtml(agent, selProvider === 'agent' && selAgentId === agent.id ? selModel : '', false, '默认模型').html;
       for (const option of source.options) {
         const provider = option.parentElement.label?.replace(/^提供方 · /, '');
         const prefix = option.value.startsWith('relay::') && provider ? `${provider} / ` : '';
-        group.append(new Option(`${agent.name} · ${prefix}${option.text}`, modelKey(agent.id, option.value)));
+        modelGroup.append(new Option(`${agent.name} · ${prefix}${option.text}`, modelKey('agent', agent.id, option.value)));
       }
-      select.append(group);
     }
+    select.append(modelGroup);
     select.value = selected;
-    if (select.selectedIndex < 0) select.add(new Option('原翻译模型不可用', selected, false, true));
+    if (select.selectedIndex < 0) select.add(new Option('原翻译引擎不可用', selected, false, true));
   }
 
   function readSettings() {
-    const [agentId, model] = JSON.parse(document.getElementById('settingTranslationModel').value);
+    const [provider, agentId, model] = JSON.parse(document.getElementById('settingTranslationModel').value);
     return {
       autoTranslateThinking: document.getElementById('settingTranslateThinking').checked,
-      thinkingTranslationAgentId: agentId,
-      thinkingTranslationModel: model
+      thinkingTranslationProvider: provider || 'bing',
+      thinkingTranslationAgentId: provider === 'agent' ? (agentId || '') : '',
+      thinkingTranslationModel: provider === 'agent' ? (model || '') : ''
     };
+  }
+
+  function hasTrace(msg) {
+    if (!msg) return false;
+    const tools = messageTools(msg);
+    const hasThinking = typeof msg.thinking === 'string' && msg.thinking.trim().length > 0;
+    return hasThinking || tools.length > 0;
+  }
+
+  function textDelta(msg, delta, sepLen = 0) {
+    if (!msg || !delta) return;
+    const live = ensureLiveBlockState(msg);
+    const start = (msg.content?.length || 0) - delta.length + sepLen;
+    const length = Math.max(0, delta.length - sepLen);
+    appendSpan(live.blocks, 'text', start, length);
+  }
+
+  function thinkingDelta(msg, delta) {
+    if (!msg || !delta) return;
+    const live = ensureLiveBlockState(msg);
+    const start = (msg.thinking?.length || 0) - delta.length;
+    appendSpan(live.blocks, 'thinking', start, delta.length);
   }
 
   function toolUpdate(msg, tool) {
@@ -170,13 +316,26 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     const index = indexes.get(tool.id) ?? items.length;
     items[index] = tool;
     indexes.set(tool.id, index);
-    views.get(msg.id)?.dirty.add(index);
+    if (msg.status === 'streaming') {
+      const live = ensureLiveBlockState(msg);
+      if (!live.toolIds.has(tool.id)) {
+        live.toolIds.add(tool.id);
+        live.blocks.push({ kind: 'tool', start: 0, length: 0, toolId: tool.id });
+      }
+    }
+    views.get(msg.id)?.dirtyToolIds.add(tool.id);
+  }
+
+  function isCollapsed(msg) {
+    const existing = views.get(msg.id);
+    if (existing) return existing.collapsed;
+    return closedByUser.has(msg.id);
   }
 
   function summary(msg, activity) {
+    if (!hasTrace(msg)) return '';
     const tools = messageTools(msg);
     const hasThinking = typeof msg.thinking === 'string' && msg.thinking.trim().length > 0;
-    if (!hasThinking && !tools.length) return '';
     let label = hasThinking ? '思考过程' : '执行轨迹';
     if (msg.status !== 'streaming' && tools.length) {
       const verbs = new Set(tools.map(t => classifyToolCall(t).verb));
@@ -184,14 +343,14 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       if (verbs.size > 4) label += '等';
       if (tools.some(t => t.isError || t.status === 'error')) label += ' · 有失败';
     }
-    const existingView = views.get(msg.id);
-    const shouldOpen = existingView ? existingView.box.open : !closedByUser.has(msg.id);
-    const openAttr = shouldOpen ? ' open' : '';
-    return `<details class="thinking-box" data-streaming="${msg.status === 'streaming'}"${openAttr}>` +
-      '<summary>' +
-        `<span class="trace-box-chevron" aria-hidden="true"><svg viewBox="0 0 16 16">${icons.chevronDown}</svg></span>` +
-        `<span class="trace-title">${escapeHtml(label)}</span>${activity}` +
-      '</summary></details>';
+    const collapsed = isCollapsed(msg);
+    return `<div class="thinking-box" data-streaming="${msg.status === 'streaming'}" data-collapsed="${collapsed}">` +
+      '<div class="thinking-box-header">' +
+        `<button type="button" class="thinking-box-toggle" aria-expanded="${!collapsed}">` +
+          `<span class="trace-box-chevron" aria-hidden="true"><svg viewBox="0 0 16 16">${icons.chevronDown}</svg></span>` +
+          `<span class="trace-title">${escapeHtml(label)}</span>${activity}` +
+        '</button>' +
+      '</div></div>';
   }
 
   function renderToolBody(row) {
@@ -226,19 +385,8 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     if (body.childElementCount) row.element.append(body);
   }
 
-  function showTool(view, index, tool, fragment) {
+  function updateToolRow(view, row, tool) {
     const info = classifyToolCall(tool);
-    let row = view.tools[index];
-    if (!row) {
-      const el = rowElement(info.cat, info.verb);
-      row = { element: el, kind: info.cat };
-      view.tools.push(row);
-      el.addEventListener('toggle', () => {
-        if (el.open) renderToolBody(row);
-        else el.querySelector('.trace-body')?.remove();
-      });
-      fragment.append(el);
-    }
     row.tool = tool;
     const el = row.element;
     if (el.dataset.kind !== info.cat) {
@@ -272,13 +420,16 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       statusEl.className = 'trace-status';
       statusEl.textContent = '';
     }
-
     if (el.open) renderToolBody(row);
+  }
+
+  function isThoughtRunning(view, row) {
+    return view.msg.status === 'streaming' && view.lastItem === row;
   }
 
   function updateThoughtPreview(view, row) {
     const raw = (view.msg.thinking || '').slice(row.start, row.end);
-    const isRunning = view.msg.status === 'streaming' && row === view.tail && view.lastStepIsThought;
+    const isRunning = isThoughtRunning(view, row);
     row.element.dataset.running = isRunning ? 'true' : 'false';
     const line = isRunning
       ? (latestCompletedParagraphFirstLine(raw) || firstNonEmptyLine(raw))
@@ -287,21 +438,45 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     row.element.dataset.hasPreview = line ? 'true' : 'false';
   }
 
+  function getRowCache(row, key) {
+    let cache = row.translations.get(key);
+    if (!cache) {
+      cache = new Map();
+      row.translations.set(key, cache);
+    }
+    return cache;
+  }
+
   function showThoughtText(view, row) {
     if (!row.textEl) return;
-    const prefix = row.translate ? row.translations.get(defaultModel()) : null;
-    row.textEl.textContent = (prefix?.text || '') + (view.msg.thinking || '').slice(prefix?.end ?? row.start, row.end);
+    const raw = (view.msg.thinking || '').slice(row.start, row.end);
+    const showOriginal = !row.translate || row.failed;
+    if (showOriginal) {
+      row.textEl.textContent = raw;
+      return;
+    }
+    const cache = row.translations.get(defaultModel());
+    if (!cache || cache.size === 0) {
+      row.textEl.textContent = raw;
+      return;
+    }
+    const fragments = reasoningFragments(raw, row.start, isThoughtRunning(view, row), true);
+    row.textEl.textContent = fragments.map(f => (cache.get(f.text) ?? f.text) + f.suffix).join('');
   }
 
   function syncThoughtControls(view, row) {
     if (!row.langBar) return;
     const raw = (view.msg.thinking || '').slice(row.start, row.end);
-    const hasTranslatable = row.translations.size > 0 || row.failed || (row.translatable ?? needsTranslation(raw));
+    const cache = row.translations.get(defaultModel());
+    const hasTranslatable = (cache && cache.size > 0) || row.failed || (row.translatable ?? needsTranslation(raw));
     row.langBar.hidden = !hasTranslatable;
-    row.toggleBtn.textContent = row.translate ? '查看原文' : '翻译为中文';
+    const showOriginal = !row.translate || row.failed;
+    row.toggleBtn.textContent = showOriginal ? '翻译为中文' : '查看原文';
+    row.toggleBtn.disabled = row.failed;
     row.retryBtn.hidden = !row.failed;
     if (view.activeRow === row && view.request) {
       row.statusEl.textContent = '翻译中…';
+      row.statusEl.title = '';
     } else if (row.failed) {
       row.statusEl.textContent = '翻译失败';
       row.statusEl.title = row.failReason || '';
@@ -329,9 +504,8 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       row.retryBtn = body.querySelector('.trace-retry');
       row.textEl = body.querySelector('.trace-thought-text');
       row.toggleBtn.onclick = () => {
+        if (row.failed) return;
         row.translate = !row.translate;
-        row.failed = false;
-        row.failReason = '';
         if (view.activeRow === row) cancel(view);
         syncThoughtControls(view, row);
         showThoughtText(view, row);
@@ -362,120 +536,203 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     if (view.activeRow === row) cancel(view);
   }
 
-  function appendThought(view, start, end, fragment) {
-    if (start >= end) return;
-    const text = view.msg.thinking || '';
-    let row = view.tail;
-    if (!row) {
-      const element = rowElement('thought', '思考');
-      row = {
-        start,
-        end: start,
-        element,
-        preview: element.querySelector('.trace-preview'),
-        translations: new Map(),
-        translate: state.settings.autoTranslateThinking !== false,
-        failed: false,
-        failReason: '',
-        langBar: null,
-        toggleBtn: null,
-        statusEl: null,
-        retryBtn: null,
-        textEl: null
-      };
-      element.addEventListener('toggle', () => {
-        if (element.open) {
-          ensureThoughtBody(view, row);
-          schedule(view);
-        } else {
-          clearThoughtBody(view, row);
-        }
-      });
-      view.tail = row;
-      view.thoughts.push(row);
-      fragment.append(element);
+  function createThoughtItem(view, start, end, savedState = null) {
+    const element = rowElement('thought', '思考');
+    const row = {
+      kind: 'thinking',
+      start,
+      end,
+      element,
+      preview: element.querySelector('.trace-preview'),
+      translations: savedState?.translations || new Map(),
+      translate: savedState?.translate ?? (state.settings.autoTranslateThinking !== false),
+      failed: false,
+      failReason: '',
+      translatable: undefined,
+      langBar: null,
+      toggleBtn: null,
+      statusEl: null,
+      retryBtn: null,
+      textEl: null
+    };
+    element.addEventListener('toggle', () => {
+      if (element.open) {
+        ensureThoughtBody(view, row);
+        schedule(view);
+      } else {
+        clearThoughtBody(view, row);
+      }
+    });
+    if (savedState?.open) {
+      element.open = true;
+      ensureThoughtBody(view, row);
     }
-    row.end = end;
-    row.translatable = undefined;
-    view.lastStepIsThought = true;
-    updateThoughtPreview(view, row);
-    if (row.textEl) {
-      if (row.textEl.lastChild) row.textEl.lastChild.appendData(text.slice(start, end));
-      else row.textEl.textContent = text.slice(start, end);
-      syncThoughtControls(view, row);
-    }
+    return row;
   }
 
-  function advance(view, end, fragment) {
-    if (end <= view.cursor) return;
-    const text = view.msg.thinking || '';
-    let start = view.cursor;
-    if (!view.tail) while (start < end && /\s/.test(text[start])) start++;
-    const stop = start + text.slice(start, end).trimEnd().length;
-    appendThought(view, start, stop, fragment);
-    view.cursor = stop;
-    view.lastDelta = performance.now();
+  function createToolItem(view, tool, savedOpen = false) {
+    const info = classifyToolCall(tool);
+    const element = rowElement(info.cat, info.verb);
+    const row = { kind: 'tool', toolId: tool.id, tool, element };
+    element.addEventListener('toggle', () => {
+      if (element.open) renderToolBody(row);
+      else element.querySelector('.trace-body')?.remove();
+    });
+    updateToolRow(view, row, tool);
+    if (savedOpen) {
+      element.open = true;
+      renderToolBody(row);
+    }
+    return row;
   }
 
-  function refreshAllThoughtPreviews(view) {
-    for (const row of view.thoughts) updateThoughtPreview(view, row);
+  function createTextItem(start, end, sliceText) {
+    const element = document.createElement('div');
+    element.className = 'msg-body msg-text-block';
+    element.dataset.kind = 'text';
+    element.innerHTML = renderMarkdown(sliceText);
+    return { kind: 'text', start, end, element, renderedText: sliceText };
+  }
+
+  function computeDisplayEntries(msg) {
+    const blocks = getBlocks(msg);
+    const thinking = String(msg.thinking || '');
+    const content = String(msg.content || '');
+    const toolsById = new Map(messageTools(msg).map(t => [t.id, t]));
+    const entries = [];
+    for (const b of blocks) {
+      if (b.kind === 'thinking') {
+        const end = Math.min(thinking.length, b.start + b.length);
+        if (b.start >= end) continue;
+        let s = b.start;
+        while (s < end && /\s/.test(thinking[s])) s++;
+        const e = s + thinking.slice(s, end).trimEnd().length;
+        if (e > s) entries.push({ kind: 'thinking', start: s, end: e });
+      } else if (b.kind === 'tool') {
+        const tool = b.toolId ? toolsById.get(b.toolId) : null;
+        if (tool) entries.push({ kind: 'tool', toolId: tool.id, tool });
+      } else if (b.kind === 'text') {
+        const end = Math.min(content.length, b.start + b.length);
+        if (b.start >= end) continue;
+        const slice = content.slice(b.start, end).trim();
+        if (slice) entries.push({ kind: 'text', start: b.start, end, slice });
+      }
+    }
+    return entries;
   }
 
   function update(view, msg) {
-    const tools = messageTools(msg);
-    const length = msg.thinking?.length || 0;
-    const wasStreaming = view.msg.status === 'streaming';
-    if (view.msg !== msg) {
-      const reset = !(msg.thinking || '').startsWith((view.msg.thinking || '').slice(0, view.cursor)) ||
-        view.tools.some(({ tool }, i) => tools[i]?.id !== tool.id || tools[i]?.thinkingOffset !== tool.thinkingOffset);
-      if (reset) {
-        cancel(view);
-        view.list.replaceChildren();
-        view.cursor = 0;
-        view.thoughts = [];
-        view.tools = [];
-        view.tail = null;
-        view.lastStepIsThought = false;
-      } else {
-        for (let i = 0; i < view.tools.length; i++) {
-          const prev = view.tools[i].tool;
-          const next = tools[i];
-          if (prev.status === 'running' || prev.output !== next.output || prev.input !== next.input ||
+    const prevStreaming = view.msg.status === 'streaming';
+    const prevThinking = String(view.msg.thinking || '');
+    const nextThinking = String(msg.thinking || '');
+    const prevLast = view.lastItem;
+    view.msg = msg;
+
+    const entries = computeDisplayEntries(msg);
+    const prefixCompatible = entries.length >= view.items.length && view.items.every((item, i) => {
+      const e = entries[i];
+      if (!e || item.kind !== e.kind) return false;
+      if (item.kind === 'thinking') {
+        return item.start === e.start &&
+          nextThinking.slice(item.start, item.end) === prevThinking.slice(item.start, item.end);
+      }
+      if (item.kind === 'tool') return item.toolId === e.toolId;
+      return item.start === e.start;
+    });
+
+    let thoughtChanged = false;
+    if (!prefixCompatible) {
+      cancel(view);
+      const savedThoughts = new Map();
+      const savedTools = new Map();
+      for (const item of view.items) {
+        if (item.kind === 'thinking') {
+          savedThoughts.set(item.start, {
+            open: item.element.open,
+            translations: item.translations,
+            translate: item.translate
+          });
+        } else if (item.kind === 'tool') {
+          savedTools.set(item.toolId, item.element.open);
+        }
+      }
+      view.list.replaceChildren();
+      view.items = [];
+      view.thoughts = [];
+      const fragment = document.createDocumentFragment();
+      for (const e of entries) {
+        let item;
+        if (e.kind === 'thinking') {
+          item = createThoughtItem(view, e.start, e.end, savedThoughts.get(e.start));
+          view.thoughts.push(item);
+        } else if (e.kind === 'tool') {
+          item = createToolItem(view, e.tool, savedTools.get(e.toolId));
+        } else {
+          item = createTextItem(e.start, e.end, e.slice);
+        }
+        view.items.push(item);
+        fragment.append(item.element);
+      }
+      if (fragment.childElementCount) view.list.append(fragment);
+      thoughtChanged = true;
+    } else {
+      for (let i = 0; i < view.items.length; i++) {
+        const item = view.items[i];
+        const e = entries[i];
+        if (item.kind === 'thinking') {
+          if (item.end !== e.end) {
+            item.end = e.end;
+            item.translatable = undefined;
+            thoughtChanged = true;
+            if (item.textEl) {
+              showThoughtText(view, item);
+              syncThoughtControls(view, item);
+            }
+          }
+        } else if (item.kind === 'tool') {
+          const prev = item.tool;
+          const next = e.tool;
+          if (view.dirtyToolIds.has(item.toolId) ||
+              prev.status === 'running' || prev.output !== next.output || prev.input !== next.input ||
               prev.name !== next.name || prev.status !== next.status || prev.isError !== next.isError ||
               prev.exitCode !== next.exitCode) {
-            view.dirty.add(i);
+            updateToolRow(view, item, next);
+          }
+        } else if (item.kind === 'text') {
+          if (item.end !== e.end || item.renderedText !== e.slice) {
+            item.end = e.end;
+            item.renderedText = e.slice;
+            item.element.innerHTML = renderMarkdown(e.slice);
           }
         }
       }
-      view.msg = msg;
+      const fragment = document.createDocumentFragment();
+      for (let i = view.items.length; i < entries.length; i++) {
+        const e = entries[i];
+        let item;
+        if (e.kind === 'thinking') {
+          item = createThoughtItem(view, e.start, e.end);
+          view.thoughts.push(item);
+          thoughtChanged = true;
+        } else if (e.kind === 'tool') {
+          item = createToolItem(view, e.tool);
+        } else {
+          item = createTextItem(e.start, e.end, e.slice);
+        }
+        view.items.push(item);
+        fragment.append(item.element);
+      }
+      if (fragment.childElementCount) view.list.append(fragment);
     }
-    if (!view.box.open) return;
 
-    const fragment = document.createDocumentFragment();
-    for (const index of view.dirty) {
-      if (index < view.tools.length) showTool(view, index, tools[index], fragment);
+    view.dirtyToolIds.clear();
+    if (thoughtChanged) view.lastDelta = performance.now();
+    view.lastItem = view.items[view.items.length - 1] || null;
+    if (thoughtChanged || prevLast !== view.lastItem || (prevStreaming && msg.status !== 'streaming')) {
+      for (const row of view.thoughts) updateThoughtPreview(view, row);
     }
-    view.dirty.clear();
-
-    const prevTail = view.tail;
-    while (view.tools.length < tools.length) {
-      const index = view.tools.length;
-      const tool = tools[index];
-      // Old tool JSON has no offsets. Keep its historical order after the thinking text.
-      const offset = Number.isInteger(tool.thinkingOffset) ? Math.min(length, Math.max(view.cursor, tool.thinkingOffset)) : length;
-      advance(view, offset, fragment);
-      view.cursor = offset;
-      view.tail = null;
-      view.lastStepIsThought = false;
-      showTool(view, index, tool, fragment);
-    }
-    advance(view, length, fragment);
-    if (fragment.childElementCount) view.list.append(fragment);
-
-    if (prevTail !== view.tail || (wasStreaming && msg.status !== 'streaming')) {
-      refreshAllThoughtPreviews(view);
-    }
-    view.filter.hidden = tools.length < 2;
+    const toolCount = messageTools(msg).length;
+    view.filter.hidden = view.collapsed || toolCount < 2;
     schedule(view);
   }
 
@@ -491,77 +748,79 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     if (prevRow) syncThoughtControls(view, prevRow);
   }
 
-  function schedule(view) {
-    if (!view.box.open || view.request || view.timer || !view.thoughts.length) return;
-    const hasPending = view.thoughts.some(row => row.element.open && row.translate && !row.failed &&
-      (row.translations.get(defaultModel())?.end ?? row.start) < row.end);
-    if (!hasPending) return;
-    view.timer = setTimeout(() => translate(view), view.msg.status === 'streaming' ? 350 : 60);
-  }
-
-  async function translate(view) {
-    view.timer = null;
-    if (!view.box.isConnected || !view.box.open || view.conversationId !== state.activeId) return;
+  function nextTranslationJob(view, allowTail) {
     const key = defaultModel();
-    const jobs = [];
-    let budget = 6000;
     let waitingTail = false;
     for (const row of view.thoughts) {
       if (!row.element.open || !row.translate || row.failed) continue;
-      // Requests run sequentially. Keep the translated prefix as new text streams in.
-      const start = row.translations.get(key)?.end ?? row.start;
-      if (start === row.end) continue;
-      if (row === view.tail && view.lastStepIsThought && view.msg.status === 'streaming' && performance.now() - view.lastDelta < 1000) {
-        waitingTail = true;
-        break;
+      const raw = (view.msg.thinking || '').slice(row.start, row.end);
+      const cache = row.translations.get(key);
+      const running = isThoughtRunning(view, row);
+      const fragments = reasoningFragments(raw, row.start, running, allowTail);
+      for (const frag of fragments) {
+        if (!frag.text.trim()) continue;
+        if (cache?.has(frag.text)) continue;
+        if (!frag.complete) {
+          waitingTail = true;
+          continue;
+        }
+        if (!needsTranslation(frag.text)) continue;
+        return { job: { row, frag, key }, waitingTail: false };
       }
-      row.translatable ??= needsTranslation((view.msg.thinking || '').slice(start, row.end));
-      if (!row.translatable) {
-        syncThoughtControls(view, row);
-        continue;
-      }
-      let length = Math.min(row.end - start, budget);
-      const codeUnit = (view.msg.thinking || '').charCodeAt(start + length);
-      if (start + length < row.end && codeUnit >= 0xDC00 && codeUnit <= 0xDFFF) length--;
-      if (!length) break;
-      jobs.push({ row, start, length });
-      budget -= length;
-      if (start + length < row.end || !budget || jobs.length >= 12) break;
     }
-    if (!jobs.length) {
+    return { job: null, waitingTail };
+  }
+
+  function schedule(view) {
+    if (view.collapsed || view.request || view.timer || !view.thoughts.length) return;
+    const { job, waitingTail } = nextTranslationJob(view, false);
+    if (job) {
+      view.timer = setTimeout(() => translate(view), view.msg.status === 'streaming' ? 180 : 40);
+    } else if (waitingTail) {
+      const waitMs = Math.max(200, 1200 - (performance.now() - view.lastDelta));
+      view.timer = setTimeout(() => translate(view, true), waitMs);
+    }
+  }
+
+  async function translate(view, allowTail = false) {
+    view.timer = null;
+    if (!view.box.isConnected || view.collapsed || view.conversationId !== state.activeId) return;
+    const { job, waitingTail } = nextTranslationJob(view, allowTail || view.msg.status !== 'streaming');
+    if (!job) {
       if (waitingTail) {
-        view.timer = setTimeout(() => translate(view), 350);
+        const waitMs = Math.max(250, 1200 - (performance.now() - view.lastDelta));
+        view.timer = setTimeout(() => translate(view, true), waitMs);
       }
       return;
     }
-    const [agentId, model] = JSON.parse(key);
-    const segments = jobs.map(job => ({ start: job.start, length: job.length }));
+
+    const { row, frag, key } = job;
+    const [provider, agentId, model] = JSON.parse(key);
+    const body = { provider, segments: [{ start: frag.start, length: frag.length }] };
+    if (provider === 'agent' && agentId) {
+      body.agentId = agentId;
+      if (model) body.model = model;
+    }
+
     const controller = new AbortController();
     view.request = controller;
-    view.activeRow = jobs[0].row;
-    syncThoughtControls(view, view.activeRow);
+    view.activeRow = row;
+    syncThoughtControls(view, row);
     try {
       const url = '/api/conversations/' + encodeURIComponent(view.conversationId) + '/messages/' + view.msg.id + '/translate-thinking';
-      const result = await api(url, {
-        method: 'POST', signal: controller.signal, silent: true,
-        body: JSON.stringify(agentId ? { agentId, model, segments } : { segments })
-      });
+      const result = await api(url, { method: 'POST', signal: controller.signal, silent: true, body: JSON.stringify(body) });
       if (controller.signal.aborted) return;
-      if (result?.translations?.length !== jobs.length || !result.translations.every(s => typeof s === 'string' && s.trim()))
-        throw new Error('译文不完整');
-      jobs.forEach((job, index) => {
-        const prefix = job.row.translations.get(key)?.text || '';
-        job.row.translations.set(key, { end: job.start + job.length, text: prefix + result.translations[index] });
-        showThoughtText(view, job.row);
-        syncThoughtControls(view, job.row);
-      });
+      const translated = result?.translations?.[0];
+      if (typeof translated !== 'string' || !translated.trim()) throw new Error('译文为空');
+      getRowCache(row, key).set(frag.text, translated);
+      showThoughtText(view, row);
+      syncThoughtControls(view, row);
     } catch (error) {
       if (controller.signal.aborted) return;
-      for (const job of jobs) {
-        job.row.failed = true;
-        job.row.failReason = error.message;
-        syncThoughtControls(view, job.row);
-      }
+      row.failed = true;
+      row.failReason = error?.message || '翻译失败';
+      showThoughtText(view, row);
+      syncThoughtControls(view, row);
     } finally {
       if (view.request === controller) {
         const prev = view.activeRow;
@@ -604,12 +863,11 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       box,
       msg,
       conversationId: state.activeId,
-      tools: [],
+      collapsed: box.dataset.collapsed === 'true',
+      items: [],
       thoughts: [],
-      dirty: new Set(),
-      cursor: 0,
-      tail: null,
-      lastStepIsThought: false,
+      dirtyToolIds: new Set(),
+      lastItem: null,
       lastDelta: 0,
       timer: null,
       request: null,
@@ -618,28 +876,35 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       filter: null
     };
     view.filter = createFilterSelect(view);
-    box.firstElementChild?.append(view.filter);
+    box.querySelector('.thinking-box-header')?.append(view.filter);
     box.append(list);
     views.set(msg.id, view);
     return view;
   }
 
+  function setCollapsed(view, collapsed) {
+    view.collapsed = collapsed;
+    if (collapsed) closedByUser.add(view.msg.id);
+    else closedByUser.delete(view.msg.id);
+    view.box.dataset.collapsed = String(collapsed);
+    view.box.querySelector('.thinking-box-toggle')?.setAttribute('aria-expanded', String(!collapsed));
+    view.filter.hidden = collapsed || messageTools(view.msg).length < 2;
+    if (collapsed) cancel(view);
+    else schedule(view);
+  }
+
   function bind(timeline) {
-    timeline.addEventListener('toggle', event => {
-      const box = event.target;
-      if (!box.matches('.thinking-box')) return;
-      const msgEl = box.closest('[data-msg-id]');
+    timeline.addEventListener('click', event => {
+      const btn = event.target.closest('.thinking-box-toggle');
+      if (!btn) return;
+      const msgEl = btn.closest('[data-msg-id]');
       const msg = msgEl ? findMsg(Number(msgEl.dataset.msgId)) : null;
       if (!msg) return;
-      const view = views.get(msg.id);
-      if (box.open) {
-        closedByUser.delete(msg.id);
-        update(view || createView(box, msg), msg);
-      } else {
-        closedByUser.add(msg.id);
-        if (view) cancel(view);
-      }
-    }, true);
+      const box = btn.closest('.thinking-box');
+      if (!box) return;
+      const view = views.get(msg.id) || createView(box, msg);
+      setCollapsed(view, !view.collapsed);
+    });
   }
 
   function discard(id) {
@@ -661,26 +926,22 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       return;
     }
     let view = views.get(msg.id);
-    if (!view) {
-      if (box.open) update(createView(box, msg), msg);
-      return;
-    }
-    if (view.conversationId !== state.activeId) {
-      discard(msg.id);
-      if (box.open) update(createView(box, msg), msg);
+    if (!view || view.conversationId !== state.activeId) {
+      if (view) { cancel(view); views.delete(msg.id); }
+      view = createView(box, msg);
+      update(view, msg);
       return;
     }
     if (box !== view.box) {
-      const keepOpen = view.box.open;
-      if (keepOpen) closedByUser.delete(msg.id);
-      else closedByUser.add(msg.id);
       view.box.dataset.streaming = box.dataset.streaming;
-      const newSummary = box.firstElementChild;
-      if (newSummary) {
-        newSummary.append(view.filter);
-        view.box.firstElementChild.replaceWith(newSummary);
+      const newHeader = box.querySelector('.thinking-box-header');
+      const oldHeader = view.box.querySelector('.thinking-box-header');
+      if (newHeader && oldHeader) {
+        newHeader.append(view.filter);
+        oldHeader.replaceWith(newHeader);
       }
-      view.box.open = keepOpen;
+      view.box.dataset.collapsed = String(view.collapsed);
+      view.box.querySelector('.thinking-box-toggle')?.setAttribute('aria-expanded', String(!view.collapsed));
       box.replaceWith(view.box);
     }
     update(view, msg);
@@ -719,5 +980,9 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     }
   }
 
-  return { bind, summary, restore, restoreTimeline, toolUpdate, discard, clear, readSettings, populateModels, settingsChanged };
+  return {
+    bind, hasTrace, summary, restore, restoreTimeline,
+    textDelta, thinkingDelta, toolUpdate,
+    discard, clear, readSettings, populateModels, settingsChanged
+  };
 }

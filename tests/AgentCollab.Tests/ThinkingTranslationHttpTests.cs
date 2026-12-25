@@ -24,8 +24,10 @@ public sealed class ThinkingTranslationHttpTests
             var settings = await client.GetFromJsonAsync<AppSettings>("/api/settings");
             Assert.NotNull(settings);
             Assert.True(settings.AutoTranslateThinking);
+            Assert.Equal(ThinkingTranslationProviders.Bing, settings.ThinkingTranslationProvider);
 
             settings.AutoTranslateThinking = false;
+            settings.ThinkingTranslationProvider = ThinkingTranslationProviders.Agent;
             settings.ThinkingTranslationAgentId = "codex";
             settings.ThinkingTranslationModel = "gpt-5";
             using var saved = await client.PutAsJsonAsync("/api/settings", settings);
@@ -33,6 +35,7 @@ public sealed class ThinkingTranslationHttpTests
             var reloaded = await client.GetFromJsonAsync<AppSettings>("/api/settings");
             Assert.NotNull(reloaded);
             Assert.False(reloaded.AutoTranslateThinking);
+            Assert.Equal(ThinkingTranslationProviders.Agent, reloaded.ThinkingTranslationProvider);
             Assert.Equal("codex", reloaded.ThinkingTranslationAgentId);
             Assert.Equal("gpt-5", reloaded.ThinkingTranslationModel);
 

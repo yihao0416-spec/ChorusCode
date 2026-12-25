@@ -365,6 +365,7 @@ public sealed partial class DelegationService
                 ReasoningEffort: effort
             );
 
+            var sawProcessSinceLastText = false;
             await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(req))
             {
                 var evt = CredentialRedactor.Redact(rawEvent, redaction);
@@ -382,13 +383,24 @@ public sealed partial class DelegationService
                         var textDelta = redaction.RedactDelta(evt.Text, textCarry);
                         if (textDelta.Length > 0)
                         {
-                            content.Append(textDelta);
-                            _bus.Publish(childConv.Id, "text_delta", new MessageDelta(agentMsg.Id, textDelta));
+                            var needBreak = content.Length > 0 &&
+                                (sawProcessSinceLastText || agent.Driver == AgentDriverType.Codex) &&
+                                content[^1] != '\n' &&
+                                !textDelta.StartsWith('\n');
+                            var sepLen = needBreak ? 2 : 0;
+                            var emitted = needBreak ? "\n\n" + textDelta : textDelta;
+                            sawProcessSinceLastText = false;
+                            var textStart = content.Length + sepLen;
+                            content.Append(emitted);
+                            trace.RecordText(textStart, textDelta.Length);
+                            _bus.Publish(childConv.Id, "text_delta", new MessageDelta(agentMsg.Id, emitted, SepLen: sepLen));
                         }
                         break;
                     case AgentEventKind.ThinkingDelta:
                     case AgentEventKind.ToolCall:
                     case AgentEventKind.ToolResult:
+                        if (evt.Kind != AgentEventKind.ThinkingDelta || !string.IsNullOrEmpty(evt.Text))
+                            sawProcessSinceLastText = true;
                         trace.Append(agentMsg.Id, evt);
                         break;
                     case AgentEventKind.TurnCompleted:
@@ -410,7 +422,7 @@ public sealed partial class DelegationService
             }
 
             sw.Stop();
-            FlushRedactedDelta(childConv.Id, agentMsg.Id, "text_delta", textCarry, content, redaction);
+            FlushRedactedDelta(childConv.Id, agentMsg.Id, "text_delta", textCarry, content, redaction, trace);
             trace.Flush(agentMsg.Id);
             var finalContent = content.ToString();
             var toolsJson = JsonSerializer.Serialize(trace.Tools, JsonSerializerOptions.Web);
@@ -423,7 +435,8 @@ public sealed partial class DelegationService
             if (estimated && inputTokens == 0) inputTokens = Math.Max(1, prompt.Length / 3);
             if (estimated && outputTokens == 0 && content.Length > 0) outputTokens = Math.Max(1, content.Length / 3);
 
-            _db.UpdateMessage(agentMsg.Id, finalContent, trace.Thinking, toolsJson, msgStatus, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd);
+            var blocksJson = trace.SerializeBlocks(finalContent, JsonSerializerOptions.Web);
+            _db.UpdateMessage(agentMsg.Id, finalContent, trace.Thinking, toolsJson, msgStatus, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd, blocksJson: blocksJson);
             _db.UpdateMemberRuntime(childMember.Id, lastSeenMessageId: agentMsg.Id);
             var completedMsg = _db.GetMessage(agentMsg.Id)!;
             _db.RecordUsage(completedMsg, agent, firstTokenMs, estimated, costKnown, errText);
@@ -451,7 +464,7 @@ public sealed partial class DelegationService
         {
             var cancelled = cts.IsCancellationRequested;
             sw.Stop();
-            FlushRedactedDelta(childConv.Id, agentMsg?.Id ?? 0, "text_delta", textCarry, content, redaction);
+            FlushRedactedDelta(childConv.Id, agentMsg?.Id ?? 0, "text_delta", textCarry, content, redaction, trace);
             trace.Flush(agentMsg?.Id ?? 0);
             var errorMessage = redaction.Redact(ex.Message) ?? "执行失败";
             if (agentMsg is not null)
@@ -463,7 +476,8 @@ public sealed partial class DelegationService
                 _db.UpdateMessage(agentMsg.Id, finalContent, trace.Thinking,
                     JsonSerializer.Serialize(trace.Tools, JsonSerializerOptions.Web),
                     cancelled ? MessageStatuses.Cancelled : MessageStatuses.Error,
-                    sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd);
+                    sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd,
+                    blocksJson: trace.SerializeBlocks(finalContent, JsonSerializerOptions.Web));
                 _bus.Publish(childConv.Id, "message_completed", _db.GetMessage(agentMsg.Id)!);
             }
             _db.UpdateTask(task.Id, cancelled ? TaskStatuses.Cancelled : TaskStatuses.Failed, cancelled ? "任务已取消。" : errorMessage);
@@ -489,12 +503,15 @@ public sealed partial class DelegationService
         string eventType,
         StringBuilder carry,
         StringBuilder target,
-        CredentialRedactionScope redaction)
+        CredentialRedactionScope redaction,
+        MessageTrace? trace = null)
     {
         if (messageId == 0) { carry.Clear(); return; }
         var delta = redaction.Flush(carry);
         if (delta.Length == 0) return;
+        var start = target.Length;
         target.Append(delta);
+        if (eventType == "text_delta") trace?.RecordText(start, delta.Length);
         _bus.Publish(conversationId, eventType, new MessageDelta(messageId, delta));
     }
 

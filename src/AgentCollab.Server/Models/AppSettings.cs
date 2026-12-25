@@ -25,6 +25,23 @@ public static class PermissionPolicies
         IsValid(value) ? value! : Auto;
 }
 
+public static class ThinkingTranslationProviders
+{
+    public const string Bing = "bing";
+    public const string Google = "google";
+    public const string Agent = "agent";
+
+    public static bool IsValid(string? value) =>
+        value is Bing or Google or Agent;
+
+    public static string Normalize(string? value, string? agentId = null)
+    {
+        var v = (value ?? string.Empty).Trim().ToLowerInvariant();
+        if (IsValid(v)) return v;
+        return string.IsNullOrWhiteSpace(agentId) ? Bing : Agent;
+    }
+}
+
 public static class StartupViews
 {
     public const string New = "new";
@@ -139,6 +156,7 @@ public sealed class AppSettings
     public bool AccentGlow { get; set; } = true;
     public bool CompactMessages { get; set; }
     public bool AutoTranslateThinking { get; set; } = true;
+    public string ThinkingTranslationProvider { get; set; } = ThinkingTranslationProviders.Bing;
     public string ThinkingTranslationAgentId { get; set; } = string.Empty;
     public string ThinkingTranslationModel { get; set; } = string.Empty;
     public bool SendOnEnter { get; set; } = true;
@@ -172,6 +190,7 @@ public sealed class AppSettings
         AccentGlow = AccentGlow,
         CompactMessages = CompactMessages,
         AutoTranslateThinking = AutoTranslateThinking,
+        ThinkingTranslationProvider = ThinkingTranslationProviders.Normalize(ThinkingTranslationProvider, ThinkingTranslationAgentId),
         ThinkingTranslationAgentId = (ThinkingTranslationAgentId ?? string.Empty).Trim(),
         ThinkingTranslationModel = string.IsNullOrWhiteSpace(ThinkingTranslationAgentId) ? string.Empty : (ThinkingTranslationModel ?? string.Empty).Trim(),
         SendOnEnter = SendOnEnter,

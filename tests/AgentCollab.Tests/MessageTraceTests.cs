@@ -63,4 +63,39 @@ public sealed class MessageTraceTests
         Assert.True(t3.IsError);
         Assert.Equal("error", t3.Status);
     }
+
+    [Fact]
+    public void TraceRecordsInterleavedChronologicalBlocksAndReconcilesAppendedError()
+    {
+        var bus = new EventBus();
+        var conversationId = "trace-interleaved";
+        bus.Publish(conversationId, "message_started", new ChatMessage { Id = 3, ConversationId = conversationId });
+        var trace = new MessageTrace(bus, conversationId, CredentialRedactor.For(new AgentConfig()));
+
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: "step-"));
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: "one"));
+        trace.RecordText(0, 6);
+        trace.RecordText(6, 5);
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: "t1", ToolName: "Read", ToolInput: "a.cs"));
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: "t1", ToolOutput: "ok"));
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: "step-two") { StartsThinkingBlock = true });
+        trace.RecordText(13, 8);
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: "t2", ToolName: "bash", ToolInput: "dotnet test"));
+        trace.Append(3, new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: "t2", ToolOutput: "ok"));
+        trace.RecordText(23, 4);
+        trace.Flush(3);
+
+        Assert.Equal(7, trace.Blocks.Count);
+        Assert.Equal(["thinking", "text", "tool", "thinking", "text", "tool", "text"], trace.Blocks.Select(b => b.Kind));
+        Assert.Equal(0, trace.Blocks[0].Start);
+        Assert.Equal(8, trace.Blocks[0].Length); // "step-one"
+        Assert.Equal(0, trace.Blocks[1].Start);
+        Assert.Equal(11, trace.Blocks[1].Length); // merged 6 + 5
+
+        var serialized = trace.SerializeBlocks("0123456789A\n\n01234567\n\n0123\n\n[错误] boom", System.Text.Json.JsonSerializerOptions.Web);
+        var reconciled = System.Text.Json.JsonSerializer.Deserialize<List<MessageBlock>>(serialized, System.Text.Json.JsonSerializerOptions.Web)!;
+        Assert.Equal(8, reconciled.Count);
+        Assert.Equal("text", reconciled[^1].Kind);
+        Assert.Equal("[错误] boom", "0123456789A\n\n01234567\n\n0123\n\n[错误] boom".Substring(reconciled[^1].Start, reconciled[^1].Length));
+    }
 }

@@ -197,6 +197,12 @@ public sealed partial class AppDatabase
                     require_stage_approval INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS thinking_translations (
+                    cache_key TEXT PRIMARY KEY,
+                    translated TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """;
             cmd.ExecuteNonQuery();
 
@@ -208,6 +214,7 @@ public sealed partial class AppDatabase
             EnsureColumnExists(conn, "messages", "model_used", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "messages", "model_route", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "messages", "sender_member_id", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumnExists(conn, "messages", "blocks_json", "TEXT NOT NULL DEFAULT '[]'");
             EnsureColumnExists(conn, "agents", "auth_status", "TEXT NOT NULL DEFAULT 'unknown'");
             EnsureColumnExists(conn, "agents", "auth_summary", "TEXT NOT NULL DEFAULT ''");
             EnsureColumnExists(conn, "agents", "custom_base_url", "TEXT NOT NULL DEFAULT ''");
@@ -990,7 +997,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = $"""
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route, blocks_json
             FROM messages
             WHERE conversation_id = $convId AND id > $afterId AND id < $beforeId
             ORDER BY id {(newestFirst ? "DESC" : "ASC")} LIMIT $limit;
@@ -1056,7 +1063,7 @@ public sealed partial class AppDatabase
         cmd.CommandText = """
             SELECT id, conversation_id, sender_type, sender_agent_id, sender_name, sender_color,
                    content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route
+                   attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, sender_member_id, model_route, blocks_json
             FROM messages WHERE id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", messageId);
@@ -1084,11 +1091,11 @@ public sealed partial class AppDatabase
                 INSERT INTO messages (
                     conversation_id, sender_type, sender_agent_id, sender_member_id, sender_name, sender_color,
                     content, thinking, tool_calls_json, status, hop_depth, parent_message_id, created_at,
-                    attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, model_route
+                    attachments_json, duration_ms, input_tokens, output_tokens, cost_usd, model_used, model_route, blocks_json
                 ) VALUES (
                     $convId, $senderType, $senderAgentId, $senderMemberId, $senderName, $senderColor,
                     $content, $thinking, $toolCallsJson, $status, $hopDepth, $parentMessageId, $createdAt,
-                    $attachmentsJson, $durationMs, $inputTokens, $outputTokens, $costUsd, $modelUsed, $modelRoute
+                    $attachmentsJson, $durationMs, $inputTokens, $outputTokens, $costUsd, $modelUsed, $modelRoute, $blocksJson
                 );
                 SELECT last_insert_rowid();
                 """;
@@ -1112,6 +1119,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$costUsd", msg.CostUsd);
             cmd.Parameters.AddWithValue("$modelUsed", msg.ModelUsed ?? string.Empty);
             cmd.Parameters.AddWithValue("$modelRoute", msg.ModelRoute ?? string.Empty);
+            cmd.Parameters.AddWithValue("$blocksJson", msg.BlocksJson ?? "[]");
             var id = (long)(cmd.ExecuteScalar() ?? 0L);
             tx?.Commit();
             msg.Id = id;
@@ -1129,7 +1137,8 @@ public sealed partial class AppDatabase
         int inputTokens = 0,
         int outputTokens = 0,
         double costUsd = 0,
-        Func<RunProgress>? advanceRun = null)
+        Func<RunProgress>? advanceRun = null,
+        string? blocksJson = null)
     {
         lock (_writeLock)
         {
@@ -1146,7 +1155,8 @@ public sealed partial class AppDatabase
                     duration_ms = $durationMs,
                     input_tokens = $inputTokens,
                     output_tokens = $outputTokens,
-                    cost_usd = $costUsd
+                    cost_usd = $costUsd,
+                    blocks_json = COALESCE($blocks, blocks_json)
                 WHERE id = $id;
                 """;
             cmd.Parameters.AddWithValue("$id", messageId);
@@ -1158,6 +1168,7 @@ public sealed partial class AppDatabase
             cmd.Parameters.AddWithValue("$inputTokens", inputTokens);
             cmd.Parameters.AddWithValue("$outputTokens", outputTokens);
             cmd.Parameters.AddWithValue("$costUsd", costUsd);
+            cmd.Parameters.AddWithValue("$blocks", blocksJson is null ? DBNull.Value : blocksJson);
             cmd.ExecuteNonQuery();
             if (advanceRun != null)
             {
@@ -1233,7 +1244,8 @@ public sealed partial class AppDatabase
             CostUsd = r.IsDBNull(17) ? 0 : r.GetDouble(17),
             ModelUsed = r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : string.Empty,
             SenderMemberId = r.FieldCount > 19 && !r.IsDBNull(19) ? r.GetString(19) : string.Empty,
-            ModelRoute = r.FieldCount > 20 && !r.IsDBNull(20) ? r.GetString(20) : string.Empty
+            ModelRoute = r.FieldCount > 20 && !r.IsDBNull(20) ? r.GetString(20) : string.Empty,
+            BlocksJson = r.FieldCount > 21 && !r.IsDBNull(21) ? r.GetString(21) : "[]"
         };
     }
 
@@ -1466,6 +1478,51 @@ public sealed partial class AppDatabase
         cmd.Parameters.AddWithValue("$value", json);
         cmd.ExecuteNonQuery();
         return normalized;
+    }
+
+    // ---- Thinking Translation Cache ----
+
+    public string? GetCachedTranslation(string cacheKey)
+    {
+        if (string.IsNullOrEmpty(cacheKey)) return null;
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT translated FROM thinking_translations WHERE cache_key = $key LIMIT 1;";
+        cmd.Parameters.AddWithValue("$key", cacheKey);
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public void SaveCachedTranslation(string cacheKey, string translated)
+    {
+        if (string.IsNullOrEmpty(cacheKey) || string.IsNullOrEmpty(translated)) return;
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO thinking_translations (cache_key, translated, created_at)
+                VALUES ($key, $translated, $createdAt)
+                ON CONFLICT(cache_key) DO UPDATE SET translated = excluded.translated, created_at = excluded.created_at;
+                """;
+            cmd.Parameters.AddWithValue("$key", cacheKey);
+            cmd.Parameters.AddWithValue("$translated", translated);
+            cmd.Parameters.AddWithValue("$createdAt", DateTimeOffset.UtcNow.ToString("O"));
+            cmd.ExecuteNonQuery();
+
+            cmd.CommandText = "SELECT COUNT(*) FROM thinking_translations;";
+            cmd.Parameters.Clear();
+            var count = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
+            if (count > 4000)
+            {
+                cmd.CommandText = """
+                    DELETE FROM thinking_translations WHERE cache_key IN (
+                        SELECT cache_key FROM thinking_translations ORDER BY created_at ASC LIMIT $drop
+                    );
+                    """;
+                cmd.Parameters.AddWithValue("$drop", count - 4000);
+                cmd.ExecuteNonQuery();
+            }
+        }
     }
 
     // ---- Checkpoints ----

@@ -112,6 +112,7 @@ public sealed class ChatMessage
     public string Content { get; set; } = string.Empty;
     public string Thinking { get; set; } = string.Empty;
     public string ToolCallsJson { get; set; } = "[]";
+    public string BlocksJson { get; set; } = "[]";
     public string AttachmentsJson { get; set; } = "[]";
     public string Status { get; set; } = MessageStatuses.Completed;
     public string FailureKind { get; set; } = string.Empty;

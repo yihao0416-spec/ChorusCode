@@ -1,4 +1,4 @@
-"""Exercise real SSE handlers, DSH-style trace rows, lazy translation and scroll behavior."""
+"""Exercise interleaved chronological trace blocks, DSH paragraph translation, collapse, and scroll."""
 from playwright.sync_api import sync_playwright
 from model_providers import install_fixture
 
@@ -16,7 +16,7 @@ def setup(page, *, initial_thought=True):
         if (!url.endsWith('/translate-thinking')) return {};
         const body = JSON.parse(options.body);
         requests.push({url, body, signal: options.signal});
-        if (window.fail) throw Error('模拟失败');
+        if (window.fail) throw Error('Bing 翻译请求失败 (HTTP 429)');
         if (window.hold) await new Promise(resolve => options.signal.addEventListener('abort', resolve));
         return { translations: body.segments.map(s => '译文 ' + s.start) };
       };
@@ -28,8 +28,9 @@ def setup(page, *, initial_thought=True):
       await openRoom('fixture');
       window.emit = (kind, payload) => state.eventSource.dispatchEvent(new MessageEvent(kind, {data:JSON.stringify(payload)}));
       window.msg = { id: 31, senderType: 'agent', senderAgentId: 'codex', senderMemberId: 'm1',
-        senderName: 'Codex', conversationId: 'fixture', content: '', thinking: '', toolCallsJson: '[]', status: 'streaming' };
+        senderName: 'Codex', conversationId: 'fixture', content: '', thinking: '', toolCallsJson: '[]', blocksJson: '[]', status: 'streaming' };
       window.think = delta => { msg.thinking += delta; emit('thinking_delta', {messageId: msg.id, delta}); };
+      window.say = (delta, sepLen = 0) => { msg.content += delta; emit('text_delta', {messageId: msg.id, delta, sepLen}); };
       window.tools = [];
       window.tool = (name, input, opts = {}) => {
         const t = { id: 'call-' + tools.length, name, input, thinkingOffset: msg.thinking.length, status: 'running' };
@@ -44,7 +45,9 @@ def setup(page, *, initial_thought=True):
         return t;
       };
       window.finish = () => {
-        msg.status = 'completed'; msg.content = '已完成'; msg.toolCallsJson = JSON.stringify(tools);
+        msg.status = 'completed';
+        msg.toolCallsJson = JSON.stringify(tools);
+        if (!msg.content) msg.content = '已完成';
         emit('message_completed', msg);
       };
       emit('message_started', msg);
@@ -52,7 +55,7 @@ def setup(page, *, initial_thought=True):
     }""")
     if initial_thought:
         page.evaluate("think('**Check** the current configuration.')")
-        page.wait_for_selector('.thinking-box[open] .trace-row[data-kind="thought"]')
+        page.wait_for_selector('.thinking-box[data-collapsed="false"] .trace-row[data-kind="thought"]')
 
 
 def verify_first_stream_events(page):
@@ -61,20 +64,43 @@ def verify_first_stream_events(page):
     page.wait_for_function("document.querySelector('.msg-status')?.textContent.includes('重试')")
     assert page.locator('.thinking-box').count() == 0
     page.evaluate("tool('Read', 'example.txt')")
-    assert page.locator('.thinking-box').evaluate('el => el.open')
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
     assert page.locator('.trace-title').inner_text() == '执行轨迹'
     page.wait_for_selector('.trace-row[data-kind="read"]')
-    page.evaluate("think('开始检查'); emit('text_delta', {messageId:31,delta:'正文'})")
+    page.evaluate("think('开始检查'); say('正文')")
     page.wait_for_selector('.trace-row[data-kind="thought"]')
     assert page.locator('.trace-title').inner_text() == '思考过程'
     assert page.locator('.msg-body').inner_text() == '正文'
     assert page.evaluate('requests.length') == 0
 
+
+def verify_interleaved_order_and_collapse_keeps_prose(page):
     setup(page, initial_thought=False)
-    page.evaluate("think('检查配置'); emit('text_delta', {messageId:31,delta:'回复'})")
-    assert page.locator('.thinking-box').evaluate('el => el.open')
-    assert page.locator('.trace-title').inner_text() == '思考过程'
-    assert page.evaluate('requests.length') == 0
+    page.evaluate("""() => {
+      think('First check config.');
+      say('先检查配置。');
+      tool('Read', 'src/config.ts');
+      think('Now inspect tests.');
+      say('\\n\\n已完成修复。', 2);
+    }""")
+    page.wait_for_selector('.trace-list > .msg-text-block')
+    kinds = page.locator('.trace-list > [data-kind]').evaluate_all("els => els.map(el => el.dataset.kind)")
+    assert kinds == ['thought', 'text', 'read', 'thought', 'text'], kinds
+    texts = page.locator('.trace-list > .msg-text-block').all_inner_texts()
+    assert texts == ['先检查配置。', '已完成修复。'], texts
+
+    # Collapsing the process header hides ONLY .trace-row items, keeping all prose visible!
+    page.locator('.thinking-box-toggle').click()
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'true'
+    assert page.locator('.trace-row[data-kind="thought"]').first.is_hidden()
+    assert page.locator('.trace-row[data-kind="read"]').first.is_hidden()
+    assert page.locator('.trace-list > .msg-text-block').nth(0).is_visible()
+    assert page.locator('.trace-list > .msg-text-block').nth(1).is_visible()
+
+    # Re-expanding brings process rows back in the same chronological order.
+    page.locator('.thinking-box-toggle').click()
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
+    assert page.locator('.trace-row[data-kind="read"]').first.is_visible()
 
 
 def verify_group_sticky_header(page):
@@ -86,9 +112,8 @@ def verify_group_sticky_header(page):
       think('长文本演示。'.repeat(3000));
     }""")
     page.wait_for_selector('#floatingDispatchDock')
-    header = page.locator('.thinking-box > summary')
-    assert page.locator('.thinking-box').evaluate('el => el.open')
-    # Expand the thought row so the message is tall enough to scroll under the dock.
+    header = page.locator('.thinking-box-header')
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
     page.locator('.trace-row[data-kind="thought"] > summary').click()
     page.wait_for_selector('.trace-thought-text')
     page.evaluate("$('timeline').scrollTop = 900")
@@ -107,17 +132,15 @@ def verify_group_sticky_header(page):
         }"""), mode
     page.locator('#btnScrollBottom').click()
     page.wait_for_function("$('timeline').scrollHeight - $('timeline').scrollTop - $('timeline').clientHeight < 2")
-    header.click()
-    assert not page.locator('.thinking-box').evaluate('el => el.open')
+    page.locator('.thinking-box-toggle').click()
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'true'
 
 
 def verify(page):
     setup(page)
     assert page.evaluate('hadNoPrematureThought')
     assert page.locator('.thinking-box').count() == 1
-    assert page.locator('.thinking-box').evaluate('el => el.open')
-    assert page.locator('.thinking-box .trace-model').count() == 0
-    # Collapsed thought row strips ** markers in single-line preview and triggers ZERO translation requests.
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
     assert page.locator('.trace-row[data-kind="thought"] .trace-preview').first.inner_text() == 'Check the current configuration.'
     assert page.evaluate('requests.length') == 0
 
@@ -132,7 +155,6 @@ def verify(page):
     }""")
     page.wait_for_timeout(120)
     assert page.evaluate('card.isConnected')
-    # Still ZERO translation requests while all thought rows remain collapsed.
     assert page.evaluate('requests.length') == 0
     assert page.locator('.trace-list > .trace-row[data-kind]').evaluate_all("els => els.map(el => el.dataset.kind)") == [
         'thought', 'cmd', 'thought', 'edit', 'web', 'search', 'read'
@@ -141,7 +163,6 @@ def verify(page):
     cmd_row = page.locator('.trace-row[data-kind="cmd"]').first
     assert cmd_row.locator('.trace-kind').inner_text() == '运行命令'
     assert '退出码 1' in cmd_row.locator('.trace-status').inner_text()
-    # Exit code badge sits snugly right beside summary text (within 24px), not far right edge.
     gap = cmd_row.evaluate("""el => {
       const head = el.querySelector('.trace-head-text').getBoundingClientRect();
       const pill = el.querySelector('.trace-status').getBoundingClientRect();
@@ -149,24 +170,25 @@ def verify(page):
     }""")
     assert 0 <= gap <= 24, f'Unexpected gap between summary and exit badge: {gap}'
 
-    # Expand ONLY the first thought row: triggers lazy translation for THAT row only.
+    # Expand ONLY the first thought row: uses default Bing free provider and translates lazily.
     first_thought = page.locator('.trace-row[data-kind="thought"]').first
     first_thought.locator('> summary').click()
     page.wait_for_function('requests.length === 1')
+    assert page.evaluate('requests[0].body.provider') == 'bing'
     assert page.evaluate('requests[0].body.segments') == [{'start': 0, 'length': 36}], str(page.evaluate('requests'))
     assert first_thought.locator('.trace-thought-text').inner_text() == '译文 0'
 
-    # Expand the failed command row: shows IO card with command input and error output.
+    # Expand failed command row -> IO card.
     cmd_row.locator('> summary').click()
     page.wait_for_function("document.querySelectorAll('.trace-io-card').length === 1")
     assert 'dotnet test' in cmd_row.locator('.trace-io-card').inner_text()
 
-    # Toggle original / translated inside the thought row and verify cache reuse across collapse/reopen.
+    # Toggle original / translated and verify cache reuse across collapse/reopen.
     first_thought.locator('.trace-toggle').click()
     assert first_thought.locator('.trace-thought-text').inner_text() == '**Check** the current configuration.'
     assert first_thought.locator('.trace-toggle').inner_text() == '翻译为中文'
     first_thought.locator('.trace-toggle').click()
-    page.wait_for_timeout(450)
+    page.wait_for_timeout(300)
     assert page.evaluate('requests.length') == 1
     assert first_thought.locator('.trace-thought-text').inner_text() == '译文 0'
     first_thought.locator('> summary').click()
@@ -175,9 +197,23 @@ def verify(page):
     assert page.evaluate('requests.length') == 1
     assert first_thought.locator('.trace-thought-text').inner_text() == '译文 0'
 
-    # Filter select lives inside outer summary and clicking it must NOT collapse .thinking-box.
+    # Failure disables toggle (DSH TranslationBody semantics), shows error + retry.
+    second_thought = page.locator('.trace-row[data-kind="thought"]').nth(1)
+    page.evaluate('window.fail = true')
+    second_thought.locator('> summary').click()
+    page.wait_for_function("document.querySelectorAll('.trace-row-lang [role=status]')[1]?.textContent === '翻译失败'")
+    assert second_thought.locator('.trace-toggle').is_disabled()
+    assert second_thought.locator('.trace-retry').is_visible()
+    assert '429' in (second_thought.locator('.trace-row-lang [role=status]').get_attribute('title') or '')
+    page.evaluate('window.fail = false')
+    second_thought.locator('.trace-retry').click()
+    page.wait_for_function("document.querySelectorAll('.trace-row[data-kind=\"thought\"]')[1]?.querySelector('.trace-thought-text')?.textContent.startsWith('译文 ')")
+    assert second_thought.locator('.trace-thought-text').inner_text().startswith('译文 ')
+    assert not second_thought.locator('.trace-toggle').is_disabled()
+
+    # Clicking filter must NOT collapse .thinking-box.
     page.locator('.trace-filter').click()
-    assert page.locator('.thinking-box').evaluate('el => el.open')
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
 
     # Stress test 1000+ rows.
     first_thought.locator('.trace-toggle').click()
@@ -190,10 +226,10 @@ def verify(page):
     }""")
     page.wait_for_function("document.querySelectorAll('.trace-list > .trace-row[data-kind]').length === 1007")
     assert page.evaluate("row.isConnected && getComputedStyle(document.querySelector('.trace-list')).maxHeight === 'none'")
-    assert page.locator('.thinking-box > summary').evaluate('el => getComputedStyle(el).position === "sticky"')
+    assert page.locator('.thinking-box-header').evaluate('el => getComputedStyle(el).position === "sticky"')
     page.evaluate("$('timeline').scrollTop = 150")
     page.wait_for_function("$('timeline').scrollTop === 150")
-    page.evaluate("think('最后一段'); emit('text_delta', {messageId:31,delta:'回复'});")
+    page.evaluate("think('最后一段'); say('回复');")
     page.wait_for_timeout(100)
     assert page.evaluate("$('timeline').scrollTop") == 150
     page.evaluate('finish()')
@@ -201,7 +237,7 @@ def verify(page):
     assert listing.evaluate("el => getComputedStyle(el).overflowY === 'visible' && el.scrollHeight === el.clientHeight")
     assert page.locator('#timeline').evaluate('el => el.scrollHeight > el.clientHeight')
     assert page.evaluate("document.querySelectorAll('.trace-list > .trace-row[data-kind]').length") == 1008
-    assert page.locator('.thinking-box').evaluate('el => el.open')
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
     assert cmd_row.evaluate('el => el.open')
     page.locator('#timeline').evaluate('el => el.scrollTop = el.scrollHeight')
     assert page.locator('#timeline').evaluate('el => el.scrollTop > 400')
@@ -209,15 +245,13 @@ def verify(page):
     assert page.locator('#timeline').evaluate('el => el.scrollTop > 400')
     assert cmd_row.evaluate('el => el.open')
 
-    # Manual outer collapse stays collapsed across subsequent streaming/sync events.
-    page.locator('.thinking-box > summary').click()
-    assert not page.locator('.thinking-box').evaluate('el => el.open')
+    # Manual collapse persists across sync events.
+    page.locator('.thinking-box-toggle').click()
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'true'
     page.evaluate("state.detail.messages=[msg]; state.detail.running=false; emit('sync', state.detail)")
-    assert not page.locator('.thinking-box').evaluate('el => el.open')
-    page.locator('.thinking-box > summary').click()
-    assert page.locator('.thinking-box').evaluate('el => el.open')
-    page.wait_for_timeout(200)
-    assert page.evaluate('requests.length') == 1
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'true'
+    page.locator('.thinking-box-toggle').click()
+    assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
 
 
 def verify_composer_metrics(page):
@@ -228,10 +262,7 @@ def verify_composer_metrics(page):
     assert status.is_visible()
     assert status.inner_text() == 'Codex 思考中…'
     assert status.bounding_box()['y'] < composer.bounding_box()['y']
-    page.evaluate("""() => {
-      msg.content = 'Streaming answer';
-      emit('text_delta', {messageId:msg.id, delta:'Streaming answer'});
-    }""")
+    page.evaluate("say('Streaming answer')")
     assert status.inner_text() == 'Codex 正在回复…'
     assert metrics.is_visible()
     assert metrics.locator('#conversationRunSummary').inner_text().startswith('本轮 1 个回复')
@@ -250,27 +281,25 @@ def verify_composer_metrics(page):
     page.evaluate("""() => {
       tool('Read', 'example.txt');
       finish();
-      emit('message_started', {...msg, id:32, status:'streaming', content:'', thinking:'', toolCallsJson:'[]'});
+      emit('message_started', {...msg, id:32, status:'streaming', content:'', thinking:'', toolCallsJson:'[]', blocksJson:'[]'});
     }""")
     assert '本轮 2 个回复 · 1 次工具' in metrics.locator('#conversationRunSummary').inner_text()
 
 
-def verify_long_thought_uses_one_block_and_chunked_translation(page):
+def verify_paragraph_sequential_translation(page):
     setup(page)
     thought_row = page.locator('.trace-row[data-kind="thought"]').first
     thought_row.locator('> summary').click()
     page.evaluate("""() => {
-      window.longThought = 'Long reasoning sentence. '.repeat(600);
-      think(longThought);
+      think('\\n\\nSecond paragraph text.\\n\\nThird paragraph text.');
+      finish();
     }""")
     page.wait_for_function("requests.length === 3 && document.querySelector('.trace-row-lang [role=status]')?.textContent === ''", timeout=5000)
     assert page.locator('.trace-row[data-kind="thought"]').count() == 1
-    assert [request['body']['segments'][0]['length'] for request in page.evaluate('requests')] == [6000, 6000, 3035]
-    assert thought_row.locator('.trace-thought-text').inner_text().startswith('译文 0译文 6000译文 12000')
-    page.evaluate("think('More thoughts follow here.')")
-    page.wait_for_function('requests.length === 4')
-    assert page.evaluate('requests[3].body.segments') == [{'start': 15035, 'length': 27}]
-    assert thought_row.locator('.trace-thought-text').inner_text() == '译文 0译文 6000译文 12000译文 15035'
+    assert [r['body']['segments'][0]['start'] for r in page.evaluate('requests')] == [0, 38, 62]
+    assert '译文 0' in thought_row.locator('.trace-thought-text').inner_text()
+    assert '译文 38' in thought_row.locator('.trace-thought-text').inner_text()
+    assert '译文 62' in thought_row.locator('.trace-thought-text').inner_text()
 
 
 if __name__ == '__main__':
@@ -282,11 +311,12 @@ if __name__ == '__main__':
         page.on('pageerror', lambda error: errors.append(str(error)))
         try:
             verify_first_stream_events(page)
+            verify_interleaved_order_and_collapse_keeps_prose(page)
             verify_group_sticky_header(page)
             verify(page)
             verify_composer_metrics(page)
-            verify_long_thought_uses_one_block_and_chunked_translation(page)
+            verify_paragraph_sequential_translation(page)
             assert not errors, errors
-            print('PASS thinking timeline, DSH rows, exit code pill, lazy translation, scroll, composer status and usage')
+            print('PASS interleaved trace, DSH paragraph translation, Bing default, collapse keeps prose, exit pill, scroll')
         finally:
             browser.close()
