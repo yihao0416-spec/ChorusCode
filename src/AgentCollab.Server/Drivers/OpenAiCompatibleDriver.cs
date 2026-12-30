@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -11,6 +12,7 @@ namespace AgentCollab.Server.Drivers;
 public sealed class OpenAiCompatibleDriver : IAgentDriver
 {
     private const long MaxInlineImageBytes = 10 * 1024 * 1024;
+    private const string CancelledText = "已取消执行。";
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(10) };
     private static readonly HttpClient ProbeHttp = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(15) };
 
@@ -18,161 +20,214 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
 
     public async IAsyncEnumerable<AgentStreamEvent> RunTurnAsync(AgentRunRequest request)
     {
+        var ct = request.CancellationToken;
+        if (ct.IsCancellationRequested)
+        {
+            yield return new AgentStreamEvent(AgentEventKind.Error, Text: CancelledText);
+            yield break;
+        }
+
         var config = request.Agent;
         if (!TryGetEndpoints(config.CustomBaseUrl, out var endpoint, out _))
         {
             yield return new AgentStreamEvent(AgentEventKind.Error, Text: "API Base URL 无效，请检查 /v1/chat/completions 地址。");
             yield break;
         }
-        var model = string.IsNullOrWhiteSpace(config.DefaultModel) ? config.CliDefaultModel : config.DefaultModel;
-        if (string.IsNullOrWhiteSpace(model))
+        var configuredModel = string.IsNullOrWhiteSpace(config.DefaultModel) ? config.CliDefaultModel : config.DefaultModel;
+        if (string.IsNullOrWhiteSpace(configuredModel))
         {
             yield return new AgentStreamEvent(AgentEventKind.Error, Text: "未选择模型，请先在 AI 中转站设置中选择或填写默认模型。");
             yield break;
         }
 
+        var model = configuredModel.Trim();
+        var redaction = CredentialRedactor.For(config);
         var effortPlan = ReasoningEffortResolver.ResolveForAgent(config, request.ReasoningEffort);
         var userContent = BuildUserMessageContent(request.Prompt, request.Attachments);
-        var includeOptional = true;
-        HttpResponseMessage? response = null;
-        string? requestError = null;
-        string? fallbackErrBody = null;
-        int lastStatus = 0;
-
-        for (var attempt = 0; attempt < 2; attempt++)
+        var payload = new Dictionary<string, object>
         {
-            var payload = BuildChatRequestPayload(
-                model.Trim(),
-                userContent,
-                stream: true,
-                includeOptionalFields: includeOptional,
-                reasoningEffort: includeOptional ? effortPlan.EffortFlag : null);
+            ["model"] = model, ["stream"] = true,
+            ["messages"] = new[] { new { role = "user", content = userContent } },
+            ["stream_options"] = new { include_usage = true }
+        };
+        if (!string.IsNullOrWhiteSpace(effortPlan.EffortFlag))
+            payload["reasoning_effort"] = effortPlan.EffortFlag;
 
-            response = null;
-            requestError = null;
-            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            if (!string.IsNullOrWhiteSpace(config.CustomApiKey))
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.CustomApiKey);
-            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-
+        // Only a rejection of optional fields may be retried, before any response is streamed.
+        for (var attempt = 0; ; attempt++)
+        {
+            HttpResponseMessage? response = null;
+            string? error = null;
             try
             {
-                response = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, request.CancellationToken);
+                using var req = CreateRequest(endpoint, config, ModelProviderProtocols.OpenAiCompletions, payload);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(Http.Timeout);
+                response = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                if (!response.IsSuccessStatusCode)
+                {
+                    var detail = await response.Content.ReadAsStringAsync(deadline.Token);
+                    if (attempt == 0 && (int)response.StatusCode == 400 && ShouldRetryWithoutOptionalParams(detail))
+                    {
+                        response.Dispose();
+                        payload.Remove("reasoning_effort");
+                        payload.Remove("stream_options");
+                        continue;
+                    }
+                    var safe = redaction.Redact(detail) ?? "";
+                    error = $"中转站返回 HTTP {(int)response.StatusCode}：{safe[..Math.Min(safe.Length, 1000)]}";
+                }
             }
-            catch (OperationCanceledException) when (request.CancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) { error = ct.IsCancellationRequested ? CancelledText : "连接中转站超时。"; }
+            catch (Exception ex) { error = $"中转站连接失败：{redaction.Redact(ex.Message)}"; }
+
+            using (response)
             {
-                requestError = "已取消执行。";
+                if (error != null || response is null)
+                    yield return new AgentStreamEvent(AgentEventKind.Error, Text: error);
+                else
+                    await foreach (var evt in ReadReplyAsync(response.Content, model, redaction, ct))
+                        yield return evt;
             }
-            catch (Exception ex)
-            {
-                requestError = CredentialRedactor.Redact(ex.Message, config);
-            }
-
-            if (requestError is not null)
-            {
-                yield return new AgentStreamEvent(AgentEventKind.Error, Text: requestError == "已取消执行。" ? requestError : $"中转站连接失败：{requestError}");
-                yield break;
-            }
-
-            var candidate = response!;
-            if (candidate.IsSuccessStatusCode)
-                break;
-
-            lastStatus = (int)candidate.StatusCode;
-            var errBody = await candidate.Content.ReadAsStringAsync(request.CancellationToken);
-            candidate.Dispose();
-            response = null;
-
-            // Graceful downgrade if relay rejects stream_options / reasoning_effort with HTTP 400
-            if (includeOptional && lastStatus == 400 && ShouldRetryWithoutOptionalParams(errBody))
-            {
-                includeOptional = false;
-                continue;
-            }
-
-            fallbackErrBody = CredentialRedactor.Redact(errBody, config);
-            break;
-        }
-
-        if (response is null)
-        {
-            var snippet = fallbackErrBody ?? string.Empty;
-            yield return new AgentStreamEvent(AgentEventKind.Error, Text: $"中转站返回 HTTP {lastStatus}：{snippet[..Math.Min(snippet.Length, 1000)]}");
             yield break;
-        }
-
-        using (response)
-        {
-            await foreach (var evt in ReadReplyAsync(response.Content, config, request.CancellationToken))
-                yield return evt;
         }
     }
 
-    private static async IAsyncEnumerable<AgentStreamEvent> ReadReplyAsync(HttpContent body, AgentConfig config,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    private static HttpRequestMessage CreateRequest(Uri uri, AgentConfig config, string protocol, object payload)
     {
-        var emittedThinkingPhase = false;
-        var hasText = false;
-        var finished = false;
+        var request = new HttpRequestMessage(HttpMethod.Post, uri);
+        var key = config.CustomApiKey;
+        if (protocol == ModelProviderProtocols.AnthropicMessages)
+            request.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
+        if (!string.IsNullOrWhiteSpace(key))
+        {
+            if (protocol == ModelProviderProtocols.AnthropicMessages) request.Headers.TryAddWithoutValidation("x-api-key", key);
+            else if (protocol == ModelProviderProtocols.Gemini) request.Headers.TryAddWithoutValidation("x-goog-api-key", key);
+            else request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        }
+        if (protocol == ModelProviderProtocols.OpenAiCompletions)
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload));
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+        return request;
+    }
+
+    private static async IAsyncEnumerable<AgentStreamEvent> ReadReplyAsync(HttpContent body, string model,
+        CredentialRedactionScope redaction, [EnumeratorCancellation] CancellationToken ct)
+    {
         int? inputTokens = null;
         int? outputTokens = null;
-        var mediaType = body.Headers.ContentType?.MediaType ?? "";
-        var json = mediaType.Contains("json", StringComparison.OrdinalIgnoreCase);
-        using var stream = await body.ReadAsStreamAsync(ct);
-        using var reader = new StreamReader(stream);
-        while (true)
+        const string htmlError = "收到 HTML 页面，请检查中转站地址或维护状态";
+        var isHtml = string.Equals(body.Headers.ContentType?.MediaType, "text/html", StringComparison.OrdinalIgnoreCase);
+        string? failure = isHtml ? htmlError : null;
+        var thinkingCarry = new StringBuilder();
+        var textCarry = new StringBuilder();
+        var thinkingStarted = false;
+        var hasText = false;
+        var finished = false;
+
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var frames = ReadPayloadsAsync(body, idle.Token).GetAsyncEnumerator();
+        while (failure is null && !ct.IsCancellationRequested)
         {
-            string? line;
-            string? error = null;
-            try { line = json ? await reader.ReadToEndAsync(ct) : await reader.ReadLineAsync(ct); }
-            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            try
             {
-                line = null;
-                error = "响应传输中断";
+                // ResponseHeadersRead stops the HTTP timeout when the headers arrive.
+                idle.CancelAfter(Http.Timeout);
+                if (!await frames.MoveNextAsync()) break;
+                idle.CancelAfter(Timeout.InfiniteTimeSpan);
             }
-            if (error != null) { yield return Failure(error); yield break; }
-            if (line == null || (json && string.IsNullOrWhiteSpace(line))) break;
-            var payload = line.Trim();
-            if (payload.StartsWith('<') || mediaType == "text/html")
+            catch (OperationCanceledException) { failure = "响应读取超时"; break; }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or ObjectDisposedException)
             {
-                yield return Failure("收到 HTML 页面，请检查中转站地址或维护状态");
+                failure = "响应传输中断";
+                break;
+            }
+            if (ct.IsCancellationRequested) break;
+            var (payload, eventName, isSse) = frames.Current;
+            if (string.IsNullOrWhiteSpace(payload)) continue;
+            if (IsHtmlPayload(payload)) { failure = htmlError; break; }
+            if (payload.AsSpan().Trim().SequenceEqual("[DONE]")) { finished = true; break; }
+
+            var part = ParseChatChunkOrResponse(payload, eventName, redaction);
+            if (part.Error != null) { failure = part.Error; break; }
+            inputTokens = part.InputTokens ?? inputTokens;
+            outputTokens = part.OutputTokens ?? outputTokens;
+            finished |= part.Finished || !isSse;
+            if (part.Thinking is { Length: > 0 } reasoning)
+            {
+                if (!thinkingStarted) yield return new AgentStreamEvent(AgentEventKind.Phase, Text: "thinking");
+                thinkingStarted = true;
+                var safe = redaction.RedactDelta(reasoning, thinkingCarry);
+                if (safe.Length > 0) yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: safe);
+            }
+            if (part.Content is { Length: > 0 } content)
+            {
+                hasText |= !string.IsNullOrWhiteSpace(content);
+                var safe = redaction.RedactDelta(content, textCarry);
+                if (safe.Length > 0) yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: safe);
+            }
+            if (!isSse) break;
+        }
+
+        if (thinkingCarry.Length > 0)
+            yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: redaction.Flush(thinkingCarry));
+        if (textCarry.Length > 0)
+            yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: redaction.Flush(textCarry));
+        if (!hasText) failure ??= "未收到有效的模型回复";
+        if (!finished) failure ??= "流式响应中断，未收到结束事件";
+        var error = ct.IsCancellationRequested ? CancelledText : failure == null ? null : $"{model} · {failure}";
+        yield return new AgentStreamEvent(error == null ? AgentEventKind.TurnCompleted : AgentEventKind.Error,
+            Text: error, InputTokens: inputTokens, OutputTokens: outputTokens);
+    }
+
+    private static bool IsHtmlPayload(string payload) => payload.AsSpan().TrimStart().StartsWith("<");
+
+    private static async IAsyncEnumerable<(string Payload, string? EventName, bool IsSse)> ReadPayloadsAsync(
+        HttpContent body, [EnumeratorCancellation] CancellationToken ct)
+    {
+        using var reader = new StreamReader(await body.ReadAsStreamAsync(ct), Encoding.UTF8, true, 16384);
+        // Some relays use a generic content type, so detect the framing from the first field.
+        var data = new StringBuilder();
+        string? eventName = null;
+        var sawSse = false;
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            var span = line.AsSpan().TrimStart();
+            if (span.IsEmpty)
+            {
+                if (data.Length > 0) yield return (data.ToString(), eventName, true);
+                data.Clear();
+                eventName = null;
+                continue;
+            }
+            if (span.StartsWith(":") || span.StartsWith("id:") || span.StartsWith("retry:")) continue;
+            if (span.StartsWith("event:"))
+            {
+                eventName = span[6..].Trim().ToString();
+                sawSse = true;
+            }
+            else if (span.StartsWith("data:") || span.SequenceEqual("data"))
+            {
+                sawSse = true;
+                var value = span.Length > 5 ? span[5..].Trim().ToString() : "";
+                // Keep multiline JSON intact, but accept relays that omit blank lines between objects.
+                if (data.Length > 0 && data[^1] == '}' && (value.StartsWith('{') || value == "[DONE]"))
+                {
+                    yield return (data.ToString(), eventName, true);
+                    data.Clear();
+                    eventName = null;
+                }
+                if (data.Length > 0) data.Append('\n');
+                data.Append(value);
+            }
+            else if (!sawSse)
+            {
+                yield return (IsHtmlPayload(line) ? line : line + "\n" + await reader.ReadToEndAsync(ct), null, false);
                 yield break;
             }
-            var sse = payload.StartsWith("data:", StringComparison.Ordinal);
-            if (sse) payload = payload[5..].Trim();
-            if (payload == "[DONE]") { finished = true; break; }
-            if (!json && (payload.Length == 0 || payload.StartsWith(':') || payload.StartsWith("event:") || payload.StartsWith("id:") || payload.StartsWith("retry:"))) continue;
-            var parsed = ParseChatChunkOrResponse(payload, config);
-            if (parsed.Error != null) { yield return Failure(parsed.Error); yield break; }
-            finished |= parsed.Finished || json;
-            if (!string.IsNullOrEmpty(parsed.Thinking))
-            {
-                if (!emittedThinkingPhase) yield return new AgentStreamEvent(AgentEventKind.Phase, Text: "thinking");
-                emittedThinkingPhase = true;
-                yield return new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: parsed.Thinking);
-            }
-            if (!string.IsNullOrEmpty(parsed.Content))
-            {
-                hasText |= !string.IsNullOrWhiteSpace(parsed.Content);
-                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: parsed.Content);
-            }
-            inputTokens = parsed.InputTokens ?? inputTokens;
-            outputTokens = parsed.OutputTokens ?? outputTokens;
-            if (json) break;
         }
-        if (!hasText || !finished)
-        {
-            yield return Failure(hasText ? "流式响应中断，未收到结束事件" : "未收到有效的模型回复");
-            yield break;
-        }
-
-        AgentStreamEvent Failure(string reason) => new(AgentEventKind.Error, Text: $"{config.DefaultModel} · {reason}", InputTokens: inputTokens, OutputTokens: outputTokens);
-
-        yield return new AgentStreamEvent(
-            AgentEventKind.TurnCompleted,
-            InputTokens: inputTokens,
-            OutputTokens: outputTokens);
+        if (data.Length > 0) yield return (data.ToString(), eventName, true);
     }
 
     internal static async Task<(bool Ok, int StatusCode, long LatencyMs, string ModelUsed, string Message)> TestConnectionAsync(
@@ -212,68 +267,18 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
 
         try
         {
-            Uri targetUri = chatUri;
-            object payload;
-            if (protocol == ModelProviderProtocols.AnthropicMessages)
+            var targetUri = chatUri;
+            if (protocol == ModelProviderProtocols.Gemini)
+                targetUri = new Uri($"{chatUri.AbsoluteUri.TrimEnd('/')}/{Uri.EscapeDataString(model)}:generateContent");
+            var messages = new[] { new { role = "user", content = "ping" } };
+            object payload = protocol switch
             {
-                payload = new
-                {
-                    model,
-                    max_tokens = 8,
-                    messages = new[] { new { role = "user", content = "ping" } }
-                };
-            }
-            else if (protocol == ModelProviderProtocols.OpenAiResponses)
-            {
-                payload = new
-                {
-                    model,
-                    input = "ping",
-                    max_output_tokens = 16
-                };
-            }
-            else if (protocol == ModelProviderProtocols.Gemini)
-            {
-                var baseUriStr = chatUri.AbsoluteUri.TrimEnd('/');
-                targetUri = new Uri($"{baseUriStr}/{Uri.EscapeDataString(model)}:generateContent");
-                payload = new
-                {
-                    contents = new[] { new { parts = new[] { new { text = "ping" } } } }
-                };
-            }
-            else
-            {
-                payload = new
-                {
-                    model,
-                    stream = true,
-                    max_tokens = 8,
-                    messages = new[] { new { role = "user", content = "ping" } }
-                };
-            }
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, targetUri);
-            if (!string.IsNullOrWhiteSpace(config.CustomApiKey))
-            {
-                if (protocol == ModelProviderProtocols.AnthropicMessages)
-                {
-                    req.Headers.TryAddWithoutValidation("x-api-key", config.CustomApiKey);
-                    req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
-                }
-                else if (protocol == ModelProviderProtocols.Gemini)
-                {
-                    req.Headers.TryAddWithoutValidation("x-goog-api-key", config.CustomApiKey);
-                }
-                else
-                {
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.CustomApiKey);
-                }
-            }
-            else if (protocol == ModelProviderProtocols.AnthropicMessages)
-            {
-                req.Headers.TryAddWithoutValidation("anthropic-version", "2023-06-01");
-            }
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                ModelProviderProtocols.AnthropicMessages => new { model, max_tokens = 8, messages },
+                ModelProviderProtocols.OpenAiResponses => new { model, input = "ping", max_output_tokens = 16 },
+                ModelProviderProtocols.Gemini => new { contents = new[] { new { parts = new[] { new { text = "ping" } } } } },
+                _ => new { model, stream = true, max_tokens = 8, messages }
+            };
+            using var req = CreateRequest(targetUri, config, protocol, payload);
 
             using var resp = await ProbeHttp.SendAsync(req, ct);
             var code = (int)resp.StatusCode;
@@ -281,10 +286,16 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             {
                 if (protocol == ModelProviderProtocols.OpenAiCompletions)
                 {
-                    await foreach (var evt in ReadReplyAsync(resp.Content, config.WithModelOverride(model), ct))
+                    await foreach (var evt in ReadReplyAsync(resp.Content, model, CredentialRedactor.For(config), ct))
+                    {
                         if (evt.Kind == AgentEventKind.Error)
+                        {
+                            ct.ThrowIfCancellationRequested();
                             return (false, code, sw.ElapsedMilliseconds, model, $"HTTP {code} 可达，{evt.Text}");
-                    var mode = resp.Content.Headers.ContentType?.MediaType == "text/event-stream" ? "支持流式输出" : "可对话，返回普通 JSON";
+                        }
+                    }
+                    var mode = resp.Content.Headers.ContentType?.MediaType?.Equals("text/event-stream", StringComparison.OrdinalIgnoreCase) == true
+                        ? "支持流式输出" : "可对话，返回普通 JSON";
                     return (true, code, sw.ElapsedMilliseconds, model, $"连接成功（{model} · {mode} · {sw.ElapsedMilliseconds}ms）");
                 }
                 var raw = await resp.Content.ReadAsStringAsync(ct);
@@ -320,76 +331,32 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
         }
     }
 
-    private static Dictionary<string, object?> BuildChatRequestPayload(
-        string model,
-        object userContent,
-        bool stream,
-        bool includeOptionalFields,
-        string? reasoningEffort)
-    {
-        var dict = new Dictionary<string, object?>
-        {
-            ["model"] = model,
-            ["stream"] = stream,
-            ["messages"] = new object[]
-            {
-                new Dictionary<string, object?>
-                {
-                    ["role"] = "user",
-                    ["content"] = userContent
-                }
-            }
-        };
-        if (includeOptionalFields)
-        {
-            if (stream)
-                dict["stream_options"] = new { include_usage = true };
-            if (!string.IsNullOrWhiteSpace(reasoningEffort))
-                dict["reasoning_effort"] = reasoningEffort;
-        }
-        return dict;
-    }
-
     private static object BuildUserMessageContent(string prompt, IReadOnlyList<AttachmentRef>? attachments)
     {
-        if (attachments is null || attachments.Count == 0)
-            return prompt;
-
-        var imageParts = new List<object>();
+        if (attachments is not { Count: > 0 }) return prompt;
+        var parts = new List<object> { new { type = "text", text = prompt } };
         foreach (var att in attachments)
         {
             if (!string.Equals(att.Kind, "image", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(att.LocalPath))
                 continue;
+            var mime = GetImageMimeType(att.LocalPath);
+            if (mime is null) continue;
             try
             {
-                if (!File.Exists(att.LocalPath)) continue;
-                var info = new FileInfo(att.LocalPath);
-                if (info.Length <= 0 || info.Length > MaxInlineImageBytes) continue;
-                var mime = GetImageMimeType(att.LocalPath);
-                if (mime is null) continue;
-                var bytes = File.ReadAllBytes(att.LocalPath);
-                var dataUrl = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
-                imageParts.Add(new
-                {
-                    type = "image_url",
-                    image_url = new { url = dataUrl }
-                });
+                using var file = File.OpenRead(att.LocalPath);
+                var length = file.Length;
+                if (length <= 0 || length > MaxInlineImageBytes) continue;
+                var bytes = new byte[(int)length];
+                file.ReadExactly(bytes);
+                var url = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
+                parts.Add(new { type = "image_url", image_url = new { url } });
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
-                // Skip unreadable attachment without failing the turn
+                // A missing or unreadable image must not discard the user's text.
             }
         }
-
-        if (imageParts.Count == 0)
-            return prompt;
-
-        var parts = new List<object>(imageParts.Count + 1)
-        {
-            new { type = "text", text = prompt }
-        };
-        parts.AddRange(imageParts);
-        return parts;
+        return parts.Count == 1 ? prompt : parts;
     }
 
     private static string? GetImageMimeType(string path) =>
@@ -402,21 +369,21 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             _ => null
         };
 
-    private static bool ShouldRetryWithoutOptionalParams(string errBody)
+    private static bool ShouldRetryWithoutOptionalParams(string? errBody)
     {
         if (string.IsNullOrWhiteSpace(errBody)) return false;
-        var lower = errBody.ToLowerInvariant();
-        return lower.Contains("reasoning_effort")
-            || lower.Contains("stream_options")
-            || lower.Contains("include_usage")
-            || lower.Contains("extra_forbidden")
-            || lower.Contains("unrecognized")
-            || lower.Contains("unknown field");
+        return errBody.Contains("reasoning_effort", StringComparison.OrdinalIgnoreCase)
+            || errBody.Contains("stream_options", StringComparison.OrdinalIgnoreCase)
+            || errBody.Contains("include_usage", StringComparison.OrdinalIgnoreCase)
+            || errBody.Contains("extra_forbidden", StringComparison.OrdinalIgnoreCase)
+            || errBody.Contains("unrecognized", StringComparison.OrdinalIgnoreCase)
+            || errBody.Contains("unknown field", StringComparison.OrdinalIgnoreCase);
     }
 
     private static (string? Thinking, string? Content, int? InputTokens, int? OutputTokens, bool Finished, string? Error) ParseChatChunkOrResponse(
         string jsonPayload,
-        AgentConfig config)
+        string? eventName,
+        CredentialRedactionScope redaction)
     {
         string? thinking = null;
         var finished = false;
@@ -430,10 +397,20 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 return (null, null, null, null, false, "中转站响应格式错误");
-            if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+
+            var hasError = root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null;
+            var isErrorEvent = string.Equals(eventName, "error", StringComparison.Ordinal) ||
+                (root.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String &&
+                 type.GetString() is "error" or "response.failed");
+            if (hasError || isErrorEvent)
             {
-                var detail = error.ValueKind == JsonValueKind.Object ? ExtractStringField(error, "message", config) : null;
-                return (null, null, null, null, false, detail ?? "中转站返回错误事件");
+                string? detail = null;
+                if (hasError)
+                    detail = error.ValueKind == JsonValueKind.Object ? ExtractStringField(error, "message") : ExtractText(error);
+                detail ??= ExtractStringField(root, "message") ?? ExtractStringField(root, "error");
+                detail = redaction.Redact(detail);
+                return (null, null, null, null, false,
+                    string.IsNullOrWhiteSpace(detail) ? "中转站返回错误事件" : detail);
             }
 
             if (root.TryGetProperty("choices", out var choices) &&
@@ -443,16 +420,12 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
             {
                 var choice = choices[0];
                 finished = choice.TryGetProperty("finish_reason", out var end) && end.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(end.GetString());
-                if (choice.TryGetProperty("delta", out var obj) && obj.ValueKind == JsonValueKind.Object)
+                var delta = choice.TryGetProperty("delta", out var obj) && obj.ValueKind == JsonValueKind.Object;
+                if (delta || (choice.TryGetProperty("message", out obj) && obj.ValueKind == JsonValueKind.Object))
                 {
-                    thinking = ExtractReasoningString(obj, config);
-                    content = ExtractStringField(obj, "content", config);
-                }
-                else if (choice.TryGetProperty("message", out var msgObj) && msgObj.ValueKind == JsonValueKind.Object)
-                {
-                    finished = true;
-                    thinking = ExtractReasoningString(msgObj, config);
-                    content = ExtractStringField(msgObj, "content", config);
+                    finished |= !delta;
+                    thinking = ExtractStringField(obj, "reasoning_content") ?? ExtractStringField(obj, "reasoning");
+                    content = ExtractStringField(obj, "content") ?? ExtractStringField(obj, "refusal");
                 }
             }
 
@@ -469,24 +442,38 @@ public sealed class OpenAiCompatibleDriver : IAgentDriver
         return (thinking, content, inputTokens, outputTokens, finished, null);
     }
 
-    private static string? ExtractReasoningString(JsonElement obj, AgentConfig config) =>
-        ExtractStringField(obj, "reasoning_content", config)
-        ?? ExtractStringField(obj, "reasoning", config);
 
-    private static string? ExtractStringField(JsonElement obj, string field, AgentConfig config)
+
+    private static string? ExtractStringField(JsonElement obj, string field) =>
+        obj.TryGetProperty(field, out var prop) ? ExtractText(prop) : null;
+
+    private static string? ExtractText(JsonElement value)
     {
-        if (!obj.TryGetProperty(field, out var prop) || prop.ValueKind != JsonValueKind.String)
-            return null;
-        var val = prop.GetString();
-        return string.IsNullOrEmpty(val) ? null : CredentialRedactor.Redact(val, config);
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            var text = value.GetString();
+            return string.IsNullOrEmpty(text) ? null : text;
+        }
+        if (value.ValueKind != JsonValueKind.Array) return null;
+
+        StringBuilder? combined = null;
+        foreach (var part in value.EnumerateArray())
+        {
+            var text = part.ValueKind == JsonValueKind.String
+                ? part.GetString()
+                : part.ValueKind == JsonValueKind.Object ? ExtractStringField(part, "text") : null;
+            if (!string.IsNullOrEmpty(text)) (combined ??= new StringBuilder()).Append(text);
+        }
+        return combined?.ToString();
     }
 
     private static bool TryGetInt(JsonElement obj, string field, out int value)
     {
         value = 0;
-        if (!obj.TryGetProperty(field, out var prop) || prop.ValueKind != JsonValueKind.Number)
-            return false;
-        return prop.TryGetInt32(out value);
+        if (!obj.TryGetProperty(field, out var prop)) return false;
+        if (prop.ValueKind == JsonValueKind.Number) return prop.TryGetInt32(out value) && value >= 0;
+        return prop.ValueKind == JsonValueKind.String &&
+            int.TryParse(prop.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) && value >= 0;
     }
 
     public static string GetEndpoint(string baseUrl) => TryGetEndpoints(baseUrl, out var chat, out _) ? chat.AbsoluteUri : string.Empty;

@@ -130,7 +130,7 @@ public sealed class ThinkingTranslationTests
             var db = new AppDatabase(root);
             var room = new Conversation { Id = "room-free-tr", Title = "FreeTr", Kind = ConversationKinds.Direct };
             db.InsertConversation(room);
-            var msg = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", SenderAgentId = "claude", Thinking = "Hello world" });
+            var msg = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent", SenderAgentId = "claude", Thinking = "Hello world\n\nHello world" });
             var bus = new EventBus();
             var approvals = new ApprovalService(bus);
             var git = new GitWorktreeService(root);
@@ -138,8 +138,9 @@ public sealed class ThinkingTranslationTests
                 new WorkspaceToolService(root), approvals, new AcpAgentDriver(approvals), []);
 
             // Default provider is Bing.
-            var bing1 = await orch.TranslateThinkingAsync(room.Id, msg.Id, new ThinkingTranslationRequest([new ThinkingRange(0, 11)]));
-            Assert.Equal(["你好世界"], bing1);
+            var bing1 = await orch.TranslateThinkingAsync(room.Id, msg.Id, new ThinkingTranslationRequest(
+                [new ThinkingRange(0, 11), new ThinkingRange(11, 2), new ThinkingRange(13, 11)]));
+            Assert.Equal(["你好世界", "\n\n", "你好世界"], bing1);
             Assert.Equal(1, calls);
 
             // Second call hits SQLite cache.

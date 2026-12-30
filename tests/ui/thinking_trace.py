@@ -1,5 +1,5 @@
 """Exercise interleaved chronological trace blocks, DSH paragraph translation, collapse, and scroll."""
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from model_providers import install_fixture
 
 
@@ -73,6 +73,27 @@ def verify_first_stream_events(page):
     assert page.locator('.msg-body').inner_text() == '正文'
     assert page.evaluate('requests.length') == 0
 
+    # A legacy sync can carry text/tool data without persisted block offsets.
+    page.evaluate("""() => {
+      const room = structuredClone(state.detail);
+      room.messages = [{...msg, thinking:'原始摘要', content:'已有正文', blocksJson:'[]'}];
+      emit('sync', room);
+      say('追加内容');
+    }""")
+    page.wait_for_function("document.querySelector('.msg-body')?.textContent.includes('追加内容')")
+    expect(page.locator('.trace-preview').first).to_have_text('原始摘要')
+    expect(page.locator('.msg-body')).to_have_text('已有正文追加内容')
+    page.evaluate("""() => {
+      const room = structuredClone(state.detail);
+      room.messages[0].thinking = '修订摘要';
+      emit('sync',room);
+    }""")
+    expect(page.locator('.trace-preview').first).to_have_text('修订摘要')
+    page.evaluate("finish()")
+    assert page.locator('.thinking-box').get_attribute('data-streaming') == 'false'
+    assert page.locator('.thinking-box-header .live-phase-title, .thinking-box-header .live-elapsed').count() == 0
+    assert ' · ' in page.locator('.trace-title').inner_text()
+
 
 def verify_interleaved_order_and_collapse_keeps_prose(page):
     setup(page, initial_thought=False)
@@ -101,6 +122,33 @@ def verify_interleaved_order_and_collapse_keeps_prose(page):
     page.locator('.thinking-box-toggle').click()
     assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
     assert page.locator('.trace-row[data-kind="read"]').first.is_visible()
+
+
+def verify_dispatch_updates(page):
+    setup(page)
+    page.evaluate("""async () => {
+      const {createDispatchHubController, buildArchivedSummaryCardHtml} = await import('/visuals.js');
+      window.hub = createDispatchHubController();
+      const detail = messages => ({conversation: {kind: 'group'}, messages, members: []});
+      window.showProgress = id => hub.sync({isGroup:true, isRunning:true, detail:detail([{...msg, id}])});
+      showProgress(101);
+      const shared = Array.from({length:6}, (_, i) =>
+        ({...msg, senderMemberId:'role-' + i, status:'completed', id:i + 1}));
+      const archive = document.createElement('div');
+      archive.innerHTML = buildArchivedSummaryCardHtml(detail(shared), 6);
+      window.jumpIds = Array.from(archive.querySelectorAll('[data-jump-msg]'), el => el.dataset.jumpMsg);
+    }""")
+    page.wait_for_selector('.subtask-card[data-jump-msg="101"]')
+    page.evaluate("""() => {
+      window.firstCard = document.querySelector('.subtask-card');
+      showProgress(101);
+    }""")
+    page.wait_for_timeout(200)
+    assert page.evaluate("firstCard === document.querySelector('.subtask-card')")
+    page.evaluate("() => { showProgress(102); showProgress(103); showProgress(104); }")
+    page.wait_for_selector('.subtask-card[data-jump-msg="104"]')
+    assert page.evaluate('jumpIds') == ['1', '2', '3', '4', '5', '6']
+    page.evaluate('hub.hide()')
 
 
 def verify_group_sticky_header(page):
@@ -254,6 +302,32 @@ def verify(page):
     assert page.locator('.thinking-box').get_attribute('data-collapsed') == 'false'
 
 
+def verify_history_trace_scroll_and_filter(page):
+    setup(page, initial_thought=False)
+    page.evaluate("""async () => {
+        const calls = Array.from({length: 24}, (_, i) =>
+          ({id:'read' + i, name:'Read', input:'{"file_path":"file.txt"}', status:'completed'}));
+        const messages = Array.from({length: 50}, (_, i) => ({
+          ...msg, id:100 + i, content:'**答复** ' + i, thinking:'Review the change.',
+          status:'completed', toolCallsJson:JSON.stringify(calls)
+        }));
+        await selectConversation('history', false, {...state.detail, running:false,
+          conversation:{...state.detail.conversation, id:'history'},
+          messages:messages.map(m=>({...m,conversationId:'history'}))});
+    }""")
+    latest = page.locator('#message-149')
+    latest.locator('.trace-filter').select_option('read')
+    latest.locator('.thinking-box-toggle').click()
+    expect(latest.locator('.msg-text-block')).to_be_visible(timeout=1200)
+    assert page.locator('.trace-row').count() < 24 * 10
+    page.evaluate("$('timeline').scrollTop = 0")
+    first = page.locator('#message-100')
+    expect(first.locator('.trace-row')).to_have_count(25)
+    expect(first.locator('.msg-text-block strong')).to_have_text('答复')
+    assert first.locator('.trace-row').last.get_attribute('data-kind') == 'read'
+    assert not page.evaluate('requests.length')
+
+
 def verify_composer_metrics(page):
     setup(page)
     status = page.locator('#runningIndicator')
@@ -302,6 +376,206 @@ def verify_paragraph_sequential_translation(page):
     assert '译文 62' in thought_row.locator('.trace-thought-text').inner_text()
 
 
+def verify_incremental_tail_skips_finished_rows(page):
+    setup(page, initial_thought=False)
+    page.evaluate("""() => {
+      window.earlyTool = tool('Read', 'early.js', {pending: true});
+      for (let i = 0; i < 24; i++) {
+        think('历史思考 ' + i + '。');
+        tool('Read', 'src/file' + i + '.js');
+      }
+      think('尾部持续输出');
+    }""")
+    page.wait_for_function("document.querySelectorAll('.trace-list > [data-kind]').length === 50")
+    page.locator('.trace-row[data-kind="read"]').first.locator('> summary').click()
+    page.wait_for_selector('.trace-io-card')
+
+    result = page.evaluate("""async () => {
+      const rows = document.querySelectorAll('.trace-row');
+      const watched = [rows[1], rows[3], document.querySelector('.trace-list > .trace-row[data-kind="read"]')];
+      let mutations = 0;
+      const observer = new MutationObserver(records => { mutations += records.length; });
+      for (const el of watched) observer.observe(el, {attributes: true, childList: true, characterData: true, subtree: true});
+      for (let i = 0; i < 12; i++) {
+        think('增量' + i + ' ');
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+      observer.disconnect();
+      emit('tool_result', {messageId: msg.id, tool: {...earlyTool, status: 'completed', output: 'early finished'}});
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        mutations,
+        count: document.querySelectorAll('.trace-list > [data-kind]').length,
+        earlyText: document.querySelector('.trace-list > .trace-row[data-kind="read"]').innerText
+      };
+    }""")
+    assert result['mutations'] == 0, result
+    assert result['count'] == 50, result
+    assert 'early finished' in result['earlyText'], result
+    assert '增量11' in page.locator('.trace-row[data-kind="thought"]').last.locator('.trace-preview').inner_text()
+
+
+def verify_reconnect_preserves_translation_and_order(page):
+    setup(page, initial_thought=False)
+    page.evaluate("""() => {
+      window.requests = [];
+      window.holdAfterStart = 0;
+      window.holdRelease = null;
+      window.api = async (url, options) => {
+        if (!url.endsWith('/translate-thinking')) return {};
+        const body = JSON.parse(options.body);
+        requests.push({url, body, signal: options.signal});
+        if (window.fail) throw Error('Bing 翻译请求失败 (HTTP 429)');
+        if (body.segments[0].start > window.holdAfterStart) {
+          window.heldEntry = {body, signal: options.signal};
+          await new Promise(resolve => {
+            window.holdRelease = resolve;
+            options.signal.addEventListener('abort', resolve);
+          });
+        }
+        return {translations: body.segments.map(s => '译文 ' + s.start)};
+      };
+      window.t1 = 'First English paragraph.\\n\\nSecond English paragraph to translate.';
+      window.t2 = 'Failing English thought.';
+      think(t1);
+      say('中间正文');
+      window.reconnectTool = tool('Read', 'src/reconnect.js');
+      think(t2);
+      say('结尾正文');
+    }""")
+    page.wait_for_selector('.trace-list > .trace-row[data-kind="thought"]')
+    thoughts = page.locator('.trace-row[data-kind="thought"]')
+    page.evaluate('window.fail = true')
+    thoughts.nth(1).locator('> summary').click()
+    page.wait_for_function("document.querySelectorAll('.trace-row[data-kind=\"thought\"]')[1].querySelector('[role=status]')?.textContent === '翻译失败'")
+    page.evaluate('window.fail = false')
+
+    thoughts.nth(0).locator('> summary').click()
+    page.wait_for_function("requests.length === 3 && document.querySelector('.trace-thought-text')?.textContent.includes('译文 ')")
+
+    assert page.evaluate("!!window.heldEntry && requests.filter(r => r.body.segments[0].start === heldEntry.body.segments[0].start).length === 1")
+    page.evaluate("""() => {
+      window.row0 = document.querySelectorAll('.trace-row[data-kind="thought"]')[0];
+      window.row1 = document.querySelectorAll('.trace-row[data-kind="thought"]')[1];
+      window.originalHeld = heldEntry;
+      window.missedTool = {id: 'call-sync-missed', name: 'Read', input: 'missed.js',
+        thinkingOffset: t1.length, status: 'completed', output: 'sync result'};
+      const snapshot = JSON.parse(JSON.stringify(msg));
+      snapshot.blocksJson = JSON.stringify([
+        {kind: 'thinking', start: 0, length: t1.length, toolId: null},
+        {kind: 'text', start: 0, length: '中间正文'.length, toolId: null},
+        {kind: 'tool', start: 0, length: 0, toolId: reconnectTool.id},
+        {kind: 'tool', start: 0, length: 0, toolId: missedTool.id},
+        {kind: 'thinking', start: t1.length, length: t2.length, toolId: null},
+        {kind: 'text', start: '中间正文'.length, length: '结尾正文'.length, toolId: null}
+      ]);
+      snapshot.toolCallsJson = JSON.stringify([...tools, missedTool]);
+      const sync = structuredClone(state.detail);
+      sync.messages = [snapshot];
+      sync.running = true;
+      emit('sync', sync);
+    }""")
+    page.wait_for_timeout(100)
+
+    assert page.locator('.trace-list > [data-kind]').evaluate_all("els => els.map(el => el.dataset.kind)") == [
+        'thought', 'text', 'read', 'read', 'thought', 'text'
+    ]
+    assert page.locator('.trace-list > .msg-text-block').all_inner_texts() == ['中间正文', '结尾正文']
+    state = page.evaluate("""() => {
+      const rows = document.querySelectorAll('.trace-row[data-kind="thought"]');
+      return {
+        sameRows: rows[0] === row0 && rows[1] === row1,
+        open: rows[0].open && rows[1].open,
+        heldStart: heldEntry.body.segments[0].start,
+        sameHeld: heldEntry === originalHeld,
+        translated: rows[0].querySelector('.trace-thought-text').textContent,
+        translating: rows[0].querySelector('[role=status]').textContent,
+        aborted: heldEntry.signal.aborted,
+        requests: requests.length,
+        failed: rows[1].querySelector('[role=status]').textContent
+      };
+    }""")
+    assert state['sameRows'] and state['open'] and state['sameHeld'], state
+    assert '译文 0' in state['translated'] and f"译文 {state['heldStart']}" not in state['translated']
+    assert state['translating'] == '翻译中…' and not state['aborted'], state
+    assert state['requests'] == 3 and state['failed'] == '翻译失败', state
+
+    page.evaluate('window.holdRelease()')
+    second_start = state['heldStart']
+    page.wait_for_function(f"document.querySelector('.trace-thought-text').textContent.includes('译文 {second_start}')")
+    page.evaluate("think('重连后追加'); think('继续'); say('重连后正文');")
+    page.wait_for_function("document.querySelectorAll('.trace-list > [data-kind]').length === 8")
+    assert page.locator('.trace-list > [data-kind]').evaluate_all("els => els.map(el => el.dataset.kind)") == [
+        'thought', 'text', 'read', 'read', 'thought', 'text', 'thought', 'text'
+    ]
+    assert page.locator('.trace-row[data-kind="thought"]').nth(2).locator('.trace-preview').inner_text() == '重连后追加继续'
+    assert page.evaluate(f"requests.filter(r => r.body.segments[0].start === {second_start}).length") == 1
+
+
+def verify_long_history_tail_and_sync_reuse(page):
+    setup(page, initial_thought=False)
+    result = page.evaluate(r"""async () => {
+      const settle = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      for (let i = 0; i < 520; i++) {
+        think('Step ' + i + ' checking paragraph one.\nSecond line detail.\n\n');
+        if (i % 2 === 0) tool('Read', 'src/f' + i + '.cs');
+        if (i % 5 === 0) say('Reply part ' + i + '。', 0);
+      }
+      think('Tail heading\nLast running line');
+      await settle();
+      const rows = Array.from(document.querySelectorAll('.trace-list > [data-kind]'));
+      const early = rows.slice(0, 400);
+      const thoughts = () => document.querySelectorAll('.trace-row[data-kind="thought"]');
+      const tailRow = thoughts()[thoughts().length - 1];
+      const clean = s => s.replaceAll('**', '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      const firstAny = raw => raw.split(/\r?\n/).map(clean).find(Boolean) || '';
+      const reference = raw => {
+        const sep = /\r?\n(?:[\t ]*\r?\n)+/g;
+        let summary = '', ps = 0, m;
+        while ((m = sep.exec(raw)) !== null) {
+          const pe = m.index + m[0].indexOf('\n');
+          const nl = raw.indexOf('\n', ps);
+          if (nl !== -1 && nl <= pe) { const c = clean(raw.slice(ps, nl)); if (c) summary = c; }
+          ps = m.index + m[0].length;
+        }
+        const nl = raw.indexOf('\n', ps);
+        if (nl !== -1) { const c = clean(raw.slice(ps, nl)); if (c) summary = c; }
+        return summary || firstAny(raw);
+      };
+      let mutations = 0;
+      const obs = new MutationObserver(rs => { mutations += rs.length; });
+      for (const el of early) obs.observe(el, {attributes:true, childList:true, characterData:true, subtree:true});
+      let previewsOk = true;
+      const fragments = ['\n\n', '\nThird newline in new chunk\nbody', '\r\n \r\n', ' \t\r\nContinued separator\r\nbody'];
+      for (let i = 0; i < 30; i++) {
+        think(fragments[i] ?? '追加段落内容 ' + i + '。');
+        if (i % 5 === 4) think('\n\nNew para line ' + i + '\nbody detail');
+        await settle();
+        const raw = msg.thinking.slice(msg.thinking.lastIndexOf('Tail heading'));
+        if (tailRow.querySelector('.trace-preview').textContent !== reference(raw)) previewsOk = false;
+      }
+      obs.disconnect();
+      document.querySelector('.thinking-box-toggle').click();
+      document.querySelector('.thinking-box-toggle').click();
+      const missed = {id: 'missed-perf', name: 'Read', input: 'mid.js', thinkingOffset: 30, status: 'completed', output: 'ok'};
+      tools.push(missed);
+      msg.toolCallsJson = JSON.stringify(tools);
+      emit('sync', {...state.detail, messages: [structuredClone(msg)]});
+      await settle();
+      const lastThoughts = thoughts();
+      return {
+        mutations,
+        previewsOk,
+        sameTail: lastThoughts[lastThoughts.length - 1] === tailRow && tailRow.isConnected,
+        total: document.querySelectorAll('.trace-list > [data-kind]').length
+      };
+    }""")
+    assert result['mutations'] == 0, result
+    assert result['previewsOk'], result
+    assert result['sameTail'], result
+    assert result['total'] > 500, result
+
+
 if __name__ == '__main__':
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel='msedge', headless=True)
@@ -312,11 +586,16 @@ if __name__ == '__main__':
         try:
             verify_first_stream_events(page)
             verify_interleaved_order_and_collapse_keeps_prose(page)
+            verify_dispatch_updates(page)
             verify_group_sticky_header(page)
             verify(page)
             verify_composer_metrics(page)
             verify_paragraph_sequential_translation(page)
+            verify_incremental_tail_skips_finished_rows(page)
+            verify_reconnect_preserves_translation_and_order(page)
+            verify_long_history_tail_and_sync_reuse(page)
+            verify_history_trace_scroll_and_filter(page)
             assert not errors, errors
-            print('PASS interleaved trace, DSH paragraph translation, Bing default, collapse keeps prose, exit pill, scroll')
+            print('PASS interleaved trace, incremental tail, reconnect translation, DSH translation, collapse, exit pill, scroll')
         finally:
             browser.close()

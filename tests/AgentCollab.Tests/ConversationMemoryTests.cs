@@ -72,9 +72,11 @@ public class ConversationMemoryTests
             for (var i = 0; i < 9; i++)
                 tools.Add(new ToolCallEntry { Id = $"x{i}", Name = "edit_file", Input = "{\"path\":\"src/bulk" + i + ".cs\"}", Output = hugeOutput, Status = "completed" });
 
-            AddMessage(db, room.Id, "user", "分析图表并运行测试", attachments: JsonSerializer.Serialize(attachments, CamelOpts));
+            // A missing entry in an older payload must not hide its valid siblings.
+            AddMessage(db, room.Id, "user", "分析图表并运行测试", attachments: JsonSerializer.Serialize(attachments, CamelOpts).Insert(1, "null,"));
+            var toolPayload = JsonSerializer.Serialize(tools, CamelOpts).Insert(1, "null,");
             var agent = AddMessage(db, room.Id, "Agent", "测试已通过，详见报告。",
-                thinking: "内部思考不应外泄", toolCalls: JsonSerializer.Serialize(tools, CamelOpts));
+                thinking: "内部思考不应外泄", toolCalls: toolPayload);
             var last = AddMessage(db, room.Id, "user", "继续");
 
             var orch = CreateOrchestrator(db, root);
@@ -100,7 +102,7 @@ public class ConversationMemoryTests
             Assert.Equal("内部思考不应外泄", stored.Thinking);
             Assert.Contains("xxxx", stored.ToolCallsJson);
             Assert.Contains("write_file", stored.ToolCallsJson);
-            Assert.Equal(tools.Count, JsonSerializer.Deserialize<List<ToolCallEntry>>(stored.ToolCallsJson, CamelOpts)!.Count);
+            Assert.Equal(toolPayload, stored.ToolCallsJson);
 
             Assert.Contains("最近工具调用与测试", memory.Summary);
             Assert.Contains("dotnet test", memory.Summary);
@@ -295,6 +297,8 @@ public class ConversationMemoryTests
             Assert.DoesNotContain("SENTINEL_TAIL_MARKER", memory.Summary);
             Assert.True(memory.Summary.Length <= 4800);
             Assert.True(memory.FileCount >= 3, $"file count {memory.FileCount}");
+            File.WriteAllText(Path.Combine(repo, "after-preview.txt"), "added after preview");
+            Assert.Contains("after-preview.txt", (await orch.BuildTransferMemoryAsync(room, member, 0)).Summary);
 
             // 成员工作树优先于会话工作目录
             await InitGitRepoAsync(worktree, "feature/memory-worktree");
@@ -397,6 +401,143 @@ public class ConversationMemoryTests
             Assert.Equal(first.AttachmentCount, second.AttachmentCount);
             Assert.Equal(first.Recent.Select(m => m.Id), second.Recent.Select(m => m.Id));
             Assert.All(first.Recent.Zip(second.Recent), pair => Assert.NotSame(pair.First, pair.Second));
+            first.LatestUser!.Content = "mutated copy";
+            Assert.DoesNotContain("mutated copy", second.LatestUser!.Content);
+
+            var userId = first.LatestUser.Id;
+            db.SetPin(room.Id, userId, true, true);
+            Assert.Contains($"[项目要求] #{userId}", (await orch.BuildTransferMemoryAsync(room, member, 0)).Summary);
+            db.UpdateMessage(userId, "corrected", "", "[]", MessageStatuses.Completed);
+            Assert.Equal("corrected", (await orch.BuildTransferMemoryAsync(room, member, 0)).LatestUser!.Content);
+            using var external = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + db.DbPath + ";Pooling=False");
+            external.Open();
+            using var change = external.CreateCommand();
+            change.CommandText = "UPDATE messages SET content='other writer' WHERE id=$id";
+            change.Parameters.AddWithValue("$id", userId);
+            Assert.Equal(1, change.ExecuteNonQuery());
+            Assert.Equal("other writer", (await orch.BuildTransferMemoryAsync(room, member, 0)).LatestUser!.Content);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task FrequentQueryRanksVisibleHitsAndRetrievesOlderEvidenceWithinTheSameSnapshot()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-memory-frequent-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, out var member);
+            var orch = CreateOrchestrator(db, root);
+            var oldest = AddMessage(db, room.Id, "user", "Echo echo echo");
+            var messages = Enumerable.Range(1, 150).Select(i => AddMessage(db, room.Id, "Agent", $"echo {i}")).ToArray();
+            db.SetPin(room.Id, messages[^11].Id, true);
+            AddMessage(db, room.Id, "Agent", "echo echo echo", MessageStatuses.Error);
+            AddMessage(db, room.Id, "system", "echo echo echo");
+            var preview = await orch.BuildTransferMemoryAsync(room, member, 0, "EcHo");
+            Assert.Equal(10, preview.Matches.Count);
+            Assert.Equal(oldest.Id, preview.Matches[0].Id);
+            Assert.Equal(messages[^1].Id, preview.Matches[1].Id);
+            Assert.All(preview.Recent, m =>
+            {
+                Assert.Equal(room.Id, m.ConversationId);
+                if (m.SenderType == "agent") Assert.Equal(member.AgentId, m.SenderAgentId);
+            });
+            Assert.Equal(room.Id, preview.LatestUser!.ConversationId);
+            Assert.Contains(messages[^13].Id, preview.Recent.Select(m => m.Id));
+            Assert.DoesNotContain(messages[^14].Id, preview.Recent.Select(m => m.Id));
+
+            db.UpdateMessage(oldest.Id, "edited", "", "[]", MessageStatuses.Completed);
+            preview = await orch.BuildTransferMemoryAsync(room, member, 0, "EcHo");
+            Assert.Equal(messages[^1].Id, preview.Matches[0].Id);
+            preview = await orch.BuildTransferMemoryAsync(room, member, messages[^2].Id, "EcHo");
+            Assert.Equal(messages[^2].Id, preview.Matches[0].Id);
+            Assert.DoesNotContain(preview.Matches, m => m.Id == oldest.Id);
+            await orch.ExecuteSlashCommandAsync(room.Id, "/clear");
+            Assert.Empty((await orch.BuildTransferMemoryAsync(room, member, 0, "EcHo")).Matches);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task SwitchPreviewAfterEditsMatchesAColdScanAcrossTheHistoryWindow()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-memory-window-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, out var member);
+            var orch = CreateOrchestrator(db, root);
+            var pin = AddMessage(db, room.Id, "user", "original task");
+            db.SetPin(room.Id, pin.Id, true);
+            for (var i = 1; i < 390; i++)
+                AddMessage(db, room.Id, i % 4 == 0 ? "user" : "Agent", $"需要确认，决定采用方案 {i}",
+                    i % 45 == 0 ? MessageStatuses.Error : MessageStatuses.Completed,
+                    toolCalls: i % 15 == 0 ? """[{"name":"test","input":"npm test"}]""" : "[]");
+
+            using var external = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + db.DbPath + ";Pooling=False");
+            external.Open();
+            using var edit = external.CreateCommand();
+            async Task Check(long through = 0)
+            {
+                var preview = await orch.BuildTransferMemoryAsync(room, member, through);
+                // Use a new orchestrator so the reference cannot reuse any cached blocks.
+                var cold = await CreateOrchestrator(db, root).BuildTransferMemoryAsync(room, member, through, "unmatchabletoken");
+                Assert.Empty(cold.Matches);
+                Assert.Equal(cold.Summary.Split("\n\n### 旧消息检索")[0], preview.Summary);
+                Assert.Equal(cold.MessageCount, preview.MessageCount);
+                Assert.Equal(cold.FileCount, preview.FileCount);
+                Assert.Equal(cold.LatestUser?.Content, preview.LatestUser?.Content);
+                Assert.Equal(cold.Recent.Select(m => (m.Id, m.Content)), preview.Recent.Select(m => (m.Id, m.Content)));
+            }
+
+            await Check();
+            var latest = AddMessage(db, room.Id, "user", "new task");
+            await Check();
+            db.UpdateMessage(latest.Id, "edited", "", "[]", MessageStatuses.Completed);
+            await Check();
+            edit.CommandText = """
+                UPDATE messages SET parent_message_id=1, model_used='updated', output_tokens=23
+                WHERE id=(SELECT MAX(id) FROM messages)
+                """;
+            Assert.Equal(1, edit.ExecuteNonQuery());
+            var refreshed = (await orch.BuildTransferMemoryAsync(room, member, 0)).LatestUser!;
+            Assert.Equal(1, refreshed.ParentMessageId);
+            Assert.Equal("updated", refreshed.ModelUsed);
+            Assert.Equal(23, refreshed.OutputTokens);
+            db.SetPin(room.Id, pin.Id, true, true);
+            await Check();
+            edit.CommandText = "UPDATE messages SET content='edited oldest pin' WHERE id=1";
+            Assert.Equal(1, edit.ExecuteNonQuery());
+            Assert.Contains("edited oldest pin", (await orch.BuildTransferMemoryAsync(room, member, 0)).Summary);
+            async Task<long[]> SearchIds(long through = 0) =>
+                (await orch.BuildTransferMemoryAsync(room, member, through, "redwood")).Matches.Select(m => m.Id).ToArray();
+            Assert.Empty(await SearchIds());
+            edit.CommandText = "UPDATE messages SET content='redwood' WHERE id IN (2, 130, 387)";
+            Assert.Equal(3, edit.ExecuteNonQuery());
+            Assert.Equal<long[]>([387L, 130L, 2L], await SearchIds());
+            Assert.Equal<long[]>([130L, 2L], await SearchIds(386));
+            Assert.Equal<long[]>([2L], await SearchIds(129));
+            Assert.Equal<long[]>([130L, 2L], await SearchIds(130));
+            var appended = AddMessage(db, room.Id, "user", "redwood");
+            Assert.Equal<long[]>([appended.Id, 387L, 130L, 2L], await SearchIds(appended.Id));
+            Assert.True(db.DeleteMessage(appended.Id));
+            db.UpdateMessage(130, "redwood redwood", "", "[]", MessageStatuses.Completed);
+            Assert.Equal<long[]>([130L, 387L, 2L], await SearchIds());
+            db.DeleteMessage(130);
+            Assert.Equal<long[]>([387L, 2L], await SearchIds());
+            db.DeleteMessage(40);
+            await Check();
+            await Check(160);
+            await Check(128);
+            await Check(127);
+            await Check();
+            await orch.ExecuteSlashCommandAsync(room.Id, "/compact");
+            await Check();
+            await orch.ExecuteSlashCommandAsync(room.Id, "/clear");
+            await Check();
+            Assert.Empty(await SearchIds());
+            Assert.Equal<long[]>([387L, 2L], await SearchIds(390));
+            Assert.Empty(await SearchIds());
+            Assert.Empty((await orch.BuildTransferMemoryAsync(room, member, 0)).Recent);
         }
         finally { TryDelete(root); }
     }

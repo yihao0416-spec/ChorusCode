@@ -47,28 +47,24 @@ public sealed class CliLifecycleService
             return (false, prerequisite.Message, null);
 
         await onOutput("stdout", $"正在执行官方安装命令: {cmd}");
-        var psi = new ProcessStartInfo
+        Process? started;
+        try
         {
-            FileName = "powershell.exe",
-            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
-        psi.ArgumentList.Add("-NoLogo");
-        psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-ExecutionPolicy");
-        psi.ArgumentList.Add("Bypass");
-        psi.ArgumentList.Add("-Command");
-        psi.ArgumentList.Add(cmd);
-
-        using var proc = Process.Start(psi);
-        if (proc is null)
+            var psi = CliProcessHelper.CreateStartInfo(
+                CliProcessHelper.ResolveWindowsLaunch("powershell.exe"),
+                ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                redirectStdin: false);
+            started = Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"无法启动 PowerShell 执行安装脚本: {ex.Message}", null);
+        }
+        if (started is null)
             return (false, "无法启动 PowerShell 执行安装脚本。", null);
 
+        using var proc = started;
         using var reg = ct.Register(() => CliProcessHelper.TryKillTree(proc));
 
         async Task PumpAsync(StreamReader reader, string kind)
@@ -83,11 +79,18 @@ public sealed class CliLifecycleService
             }
         }
 
-        await Task.WhenAll(PumpAsync(proc.StandardOutput, "stdout"), PumpAsync(proc.StandardError, "stderr"));
-        await proc.WaitForExitAsync(CancellationToken.None);
+        try
+        {
+            await Task.WhenAll(PumpAsync(proc.StandardOutput, "stdout"), PumpAsync(proc.StandardError, "stderr"));
+            await proc.WaitForExitAsync(ct);
+        }
+        catch
+        {
+            CliProcessHelper.TryKillTree(proc);
+            throw;
+        }
 
-        CliProcessHelper.RefreshProcessPathFromWindowsRegistry();
-        var updatedList = await _discovery.DiscoverAndSyncAsync();
+        var updatedList = await _discovery.DiscoverAndSyncAsync(ct);
         var updatedAgent = updatedList.FirstOrDefault(a => string.Equals(a.Id, agentId, StringComparison.OrdinalIgnoreCase));
 
         if (proc.ExitCode == 0)
@@ -154,7 +157,7 @@ public sealed class CliLifecycleService
                     UseShellExecute = true
                 };
             }
-            Process.Start(psi);
+            Process.Start(psi)?.Dispose();
             var hint = string.IsNullOrWhiteSpace(entry?.LoginHint)
                 ? $"已打开原生终端执行 `{displayCmd}`（直接登录原版 CLI，无反代）。完成登录后点击「刷新登录态」。"
                 : $"已打开原生终端执行 `{displayCmd}`。{entry.LoginHint}";

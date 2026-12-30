@@ -17,10 +17,12 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
     public AgentDriverType DriverType => AgentDriverType.Acp;
 
     private readonly ConcurrentDictionary<string, AcpSession> _sessions = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sessionLocks = new();
+    // Striped locks bound memory after sessions close and are never removed while held or awaited.
+    private readonly SemaphoreSlim[] _sessionLocks = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
     private readonly ApprovalService? _approvals;
     private readonly string? _dataDirectory;
     private readonly TimeSpan? _initTimeoutOverride;
+    private volatile bool _disposed;
 
     public AcpAgentDriver(ApprovalService? approvals = null, string? dataDirectory = null, TimeSpan? initTimeoutOverride = null)
     {
@@ -85,18 +87,6 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         if (string.IsNullOrWhiteSpace(agent.ModelDiscoveryStatus))
             agent.ModelDiscoveryStatus = "ACP 模型探测未返回目录；当前显示内置预设";
         return (string.Empty, DeepSeekHarness.SuggestedModels());
-    }
-
-    public void ResetClient(string agentId)
-    {
-        var suffix = $":{agentId}";
-        foreach (var kv in _sessions.ToArray())
-        {
-            if (kv.Key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && _sessions.TryRemove(kv.Key, out var sess))
-            {
-                sess.Dispose();
-            }
-        }
     }
 
     public async IAsyncEnumerable<AgentStreamEvent> RunTurnAsync(AgentRunRequest request)
@@ -180,48 +170,53 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             ? $"{conversationId}:{agentId}"
             : $"{conversationId}:{memberId}:{agentId}";
 
-    public void CloseSession(string conversationId, string agentId)
+    private void RemoveSessions(Func<string, bool> predicate)
     {
-        var key = $"{conversationId}:{agentId}";
-        if (_sessions.TryRemove(key, out var session))
-            session.Dispose();
+        foreach (var entry in _sessions)
+            if (predicate(entry.Key) && _sessions.TryRemove(entry)) entry.Value.Dispose();
     }
+
+    private void RemoveSession(string key)
+    {
+        if (_sessions.TryRemove(key, out var session)) session.Dispose();
+    }
+
+    public void ResetClient(string agentId)
+    {
+        var suffix = $":{agentId}";
+        RemoveSessions(key => key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public void CloseSession(string conversationId, string agentId) =>
+        RemoveSession(BuildSessionKey(conversationId, agentId, null));
 
     public void CloseMemberSession(string conversationId, string memberId, string agentId)
     {
-        var specific = BuildSessionKey(conversationId, agentId, memberId);
-        if (_sessions.TryRemove(specific, out var s1))
-            s1.Dispose();
-        var fallback = $"{conversationId}:{agentId}";
-        if (_sessions.TryRemove(fallback, out var s2))
-            s2.Dispose();
+        CloseSession(conversationId, agentId);
+        if (!string.IsNullOrWhiteSpace(memberId)) RemoveSession(BuildSessionKey(conversationId, agentId, memberId));
     }
 
     public void CloseConversationSessions(string conversationId)
     {
         var prefix = $"{conversationId}:";
-        foreach (var kv in _sessions.ToArray())
-        {
-            if (kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && _sessions.TryRemove(kv.Key, out var sess))
-                sess.Dispose();
-        }
+        RemoveSessions(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     }
 
     public void Dispose()
     {
-        foreach (var kv in _sessions)
-        {
-            if (_sessions.TryRemove(kv.Key, out var session))
-                session.Dispose();
-        }
+        _disposed = true;
+        RemoveSessions(_ => true);
     }
+
+    private SemaphoreSlim SessionLock(string key) => _sessionLocks[(uint)key.GetHashCode() % _sessionLocks.Length];
 
     private async Task<AcpSession> GetOrCreateSessionAsync(string key, AgentRunRequest request)
     {
-        var sessionLock = _sessionLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+        var sessionLock = SessionLock(key);
         await sessionLock.WaitAsync(request.CancellationToken);
         try
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var desiredModel = request.Agent.BorrowedProvider is { } bp && DeepSeekHarness.IsAgent(request.Agent.Id)
                 ? JsonSerializer.Serialize(new[] { "chorus-provider", bp.ModelId })
                 : (request.Agent.DefaultModel ?? string.Empty).Trim();
@@ -236,14 +231,20 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                     (!existing.IsDeepSeekHarness || existing.StartupPermissionPolicy == policy))
                     return existing;
 
-                _sessions.TryRemove(key, out _);
-                existing.Dispose();
+                RemoveSession(key);
             }
 
             var session = new AcpSession(request, _approvals, _dataDirectory, initTimeoutOverride: _initTimeoutOverride);
+            // Expose an initializing session to Close/Dispose. Other turns still wait on sessionLock.
+            _sessions[key] = session;
+            if (_disposed)
+            {
+                RemoveSession(key);
+                throw new ObjectDisposedException(nameof(AcpAgentDriver));
+            }
             await session.InitializeAsync(request.ProviderSessionId, request.CancellationToken);
-            if (session.StartupError is null)
-                _sessions[key] = session;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (session.StartupError != null) RemoveSession(key);
             return session;
         }
         finally
@@ -354,7 +355,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         private readonly ConcurrentQueue<string> _recentStderr = new();
         private readonly TimeSpan _initTimeout;
         private long _nextId;
-        private volatile bool _disposed;
+        private int _disposeStarted;
+        private bool IsDisposed => Volatile.Read(ref _disposeStarted) != 0;
         private volatile bool _stdoutClosed;
 
         public string WorkingDirectory { get; }
@@ -373,7 +375,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
         public Channel<AgentStreamEvent>? ActiveTurnChannel { get; set; }
         public string ActivePermissionPolicy { get; set; } = PermissionPolicies.Auto;
         public CancellationToken ActiveTurnCt { get; set; } = CancellationToken.None;
-        public bool IsAlive => !_disposed && !_stdoutClosed && _proc is { HasExited: false };
+        public bool IsAlive => !IsDisposed && !_stdoutClosed && _proc is { HasExited: false };
         public bool IsDeepSeekHarness => DeepSeekHarness.IsAgent(_agent.Id);
         public string StartupPermissionPolicy { get; }
         // Harness persists its permission preset in the session. Only resume under the original policy.
@@ -446,7 +448,11 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
 
         public async Task InitializeAsync(string? previousSessionId, CancellationToken ct)
         {
-            if (_proc is null || StartupError is not null) return;
+            if (_proc is null || StartupError is not null)
+            {
+                Dispose();
+                return;
+            }
             var stage = "initialize";
             try
             {
@@ -530,7 +536,6 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 StartupError = "已取消执行。";
-                Dispose();
             }
             catch (OperationCanceledException)
             {
@@ -538,13 +543,13 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
                 StartupError = IsDeepSeekHarness
                     ? $"ACP 初始化超时 ({_agent.Name}，阶段: {stage}，超过 {secs}s)。可能是本机 ~/.dsh/profiles/desktop/cordis.patch.yml 中某个外部/代理供应商响应过慢或不可达，建议检查或清理失效供应商后重试。{FormatStderrTail()}"
                     : $"ACP 初始化超时 ({_agent.Name}，阶段: {stage}，超过 {secs}s)。{FormatStderrTail()}";
-                Dispose();
             }
             catch (Exception ex)
             {
                 StartupError = $"ACP 初始化失败 ({_agent.Name}，阶段: {stage}): {ex.Message}{FormatStderrTail()}";
-                Dispose();
             }
+            if (StartupError is not null)
+                Dispose();
         }
 
         public async Task CloseProbeAsync(CancellationToken ct)
@@ -552,7 +557,8 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(2));
             try { await SendRequestAsync("session/close", new { sessionId = SessionId }, timeout.Token); }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or OperationCanceledException) { }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException) { }
         }
 
         private void ReadReasoningOptions(JsonElement response)
@@ -688,7 +694,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
 
         private async Task WriteJsonLineAsync(object payload)
         {
-            if (_proc is null || _disposed) throw new InvalidOperationException("ACP process closed");
+            if (_proc is null || IsDisposed) throw new InvalidOperationException("ACP process closed");
             var json = JsonSerializer.Serialize(payload);
             await _writeLock.WaitAsync();
             try
@@ -707,7 +713,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             if (_proc is null) return;
             try
             {
-                while (!_disposed)
+                while (!IsDisposed)
                 {
                     var line = await _proc.StandardOutput.ReadLineAsync();
                     if (line is null) break;
@@ -921,7 +927,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
             if (_proc is null) return;
             try
             {
-                while (!_disposed)
+                while (!IsDisposed)
                 {
                     var line = await _proc.StandardError.ReadLineAsync();
                     if (line is null) break;
@@ -936,8 +942,7 @@ public sealed class AcpAgentDriver : IAgentDriver, IDisposable
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0) return;
             if (_proc is not null)
             {
                 CliProcessHelper.TryKillTree(_proc);

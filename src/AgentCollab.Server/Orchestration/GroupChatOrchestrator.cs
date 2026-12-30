@@ -35,8 +35,8 @@ public static partial class GroupChatRouter
     [GeneratedRegex(@"(?<![\p{L}\p{N}._-])@([\p{L}\p{N}_-]+)", RegexOptions.IgnoreCase)]
     private static partial Regex MentionRegex();
 
-    [GeneratedRegex(@"```[\s\S]*?(?:```|$)|`[^`\r\n]*`|\[[^\]\r\n]*\]\([^)\s]*(?:\s+(?:""[^""\r\n]*""|'[^'\r\n]*'))?\)")]
-    private static partial Regex MentionLiteralRegex();
+    [GeneratedRegex(@"\A\[[^\]\r\n]*\]\([^)\s]*(?:\s+(?:""[^""\r\n]*""|'[^'\r\n]*'))?\)")]
+    private static partial Regex MarkdownLinkRegex();
 
     [GeneratedRegex(@"<<<\s*DONE\s*>>>", RegexOptions.IgnoreCase)]
     private static partial Regex DoneDirectiveRegex();
@@ -47,48 +47,93 @@ public static partial class GroupChatRouter
     [GeneratedRegex(@"(完成后|实现后|写完后|开发完(?:成)?后|修改完(?:成)?后|构建完(?:成)?后|改完后|待[^。；\n]{0,18}?完成|之后再|然后再|随后交由|并交由|再交由|最后交由|完成后交由|交由|然后交给|再交给|之后交给|after\b[^.!?\n]{0,24}|then\s+|once\b[^.!?\n]{0,24}done)", RegexOptions.IgnoreCase)]
     private static partial Regex DeferredContextRegex();
 
+    private static string MaskLiterals(string text)
+    {
+        if (!text.Contains('`') && !text.Contains("](")) return text;
+        return string.Create(text.Length, text, static (remaining, original) =>
+        {
+            original.CopyTo(remaining);
+            // Nested '[' characters share the first possible closing bracket. After a
+            // failed label, scan that label for code spans only, without retrying its suffixes.
+            var nextLabel = original.Contains("](") ? remaining.Length : 0;
+            while (!remaining.IsEmpty)
+            {
+                var start = nextLabel == 0 ? remaining.IndexOf('`') : remaining.IndexOfAny('`', '[');
+                if (start < 0) break;
+                remaining = remaining[start..];
+                var length = 0;
+                if (remaining[0] == '[')
+                {
+                    if (remaining.Length > nextLabel) { remaining = remaining[1..]; continue; }
+                    var link = MarkdownLinkRegex().EnumerateMatches(remaining);
+                    if (link.MoveNext()) length = link.Current.Length;
+                    else
+                    {
+                        var end = remaining.IndexOfAny(']', '\r', '\n');
+                        nextLabel = end < 0 ? 0 : remaining.Length - end;
+                    }
+                }
+                else if (remaining.StartsWith("```"))
+                {
+                    var close = remaining[3..].IndexOf("```");
+                    length = close < 0 ? remaining.Length : close + 6;
+                }
+                else
+                {
+                    var end = remaining[1..].IndexOfAny('`', '\n', '\r') + 1;
+                    if (end > 0 && remaining[end] == '`') length = end + 1;
+                }
+                remaining[..length].Fill(' ');
+                remaining = remaining[Math.Max(1, length)..];
+            }
+        });
+    }
+
+    private static IEnumerable<Match> MentionsInProse(string text)
+    {
+        foreach (Match match in MentionRegex().Matches(text))
+        {
+            var end = match.Index + match.Length;
+            if (end < text.Length && text[end] is '/' or '\\') continue;
+            if (end + 1 < text.Length && text[end] == '.' &&
+                (char.IsLetterOrDigit(text[end + 1]) || text[end + 1] is '_' or '-')) continue;
+            yield return match;
+        }
+    }
+
+    private static ConversationMember? FindMember(string token, IReadOnlyList<ConversationMember> members) =>
+        members.FirstOrDefault(mem => mem.MemberHandle.Equals(token, StringComparison.OrdinalIgnoreCase) ||
+                mem.DisplayName.Replace(" ", "").Equals(token, StringComparison.OrdinalIgnoreCase))
+        ?? members.FirstOrDefault(mem => mem.AgentHandle.Equals(token, StringComparison.OrdinalIgnoreCase) ||
+                mem.AgentId.Equals(token, StringComparison.OrdinalIgnoreCase) ||
+                mem.AgentName.Replace(" ", "").Equals(token, StringComparison.OrdinalIgnoreCase));
+
     public static MentionParseResult ExtractMentions(string text, IReadOnlyList<ConversationMember> members)
     {
-        if (string.IsNullOrWhiteSpace(text) || members.Count == 0)
+        if (string.IsNullOrEmpty(text) || !text.Contains('@') || members.Count == 0)
             return new MentionParseResult(false, []);
+        return ParseMentions(MaskLiterals(text), members);
+    }
 
-        var mentionsAll = false;
+    private static MentionParseResult ParseMentions(string text, IReadOnlyList<ConversationMember> members)
+    {
         var matched = new List<ConversationMember>();
         var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        var literalRanges = MentionLiteralRegex().Matches(text);
-        foreach (Match m in MentionRegex().Matches(text))
+        foreach (var m in MentionsInProse(text))
         {
-            if (literalRanges.Any(literal => m.Index < literal.Index + literal.Length && literal.Index < m.Index + m.Length))
-                continue;
-            var next = m.Index + m.Length < text.Length ? text[m.Index + m.Length] : '\0';
-            if (next is '/' or '\\' || next == '.' && m.Index + m.Length + 1 < text.Length &&
-                (char.IsLetterOrDigit(text[m.Index + m.Length + 1]) || text[m.Index + m.Length + 1] is '_' or '-'))
-                continue;
             var token = m.Groups[1].Value.Trim();
             if (token.Equals("all", StringComparison.OrdinalIgnoreCase) ||
                 token.Equals("everyone", StringComparison.OrdinalIgnoreCase) ||
                 token == "所有人" ||
                 token == "全体")
             {
-                mentionsAll = true;
-                continue;
+                return new MentionParseResult(true, [.. members]);
             }
 
-            var member = members.FirstOrDefault(mem =>
-                    (!string.IsNullOrWhiteSpace(mem.MemberHandle) && mem.MemberHandle.Equals(token, StringComparison.OrdinalIgnoreCase)) ||
-                    (!string.IsNullOrWhiteSpace(mem.DisplayName) && mem.DisplayName.Replace(" ", "").Equals(token, StringComparison.OrdinalIgnoreCase)))
-                ?? members.FirstOrDefault(mem =>
-                    mem.AgentHandle.Equals(token, StringComparison.OrdinalIgnoreCase) ||
-                    mem.AgentId.Equals(token, StringComparison.OrdinalIgnoreCase) ||
-                    mem.AgentName.Replace(" ", "").Equals(token, StringComparison.OrdinalIgnoreCase));
-
+            var member = FindMember(token, members);
             if (member is not null && seenIds.Add(member.Id))
                 matched.Add(member);
         }
-
-        if (mentionsAll)
-            return new MentionParseResult(true, [.. members]);
 
         return new MentionParseResult(false, matched);
     }
@@ -122,13 +167,7 @@ public static partial class GroupChatRouter
     {
         var clean = token.Trim().TrimStart('@');
         if (string.IsNullOrEmpty(clean)) return null;
-        var member = active.FirstOrDefault(mem =>
-                (!string.IsNullOrWhiteSpace(mem.MemberHandle) && mem.MemberHandle.Equals(clean, StringComparison.OrdinalIgnoreCase)) ||
-                (!string.IsNullOrWhiteSpace(mem.DisplayName) && mem.DisplayName.Replace(" ", "").Equals(clean, StringComparison.OrdinalIgnoreCase)))
-            ?? active.FirstOrDefault(mem =>
-                mem.AgentHandle.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
-                mem.AgentId.Equals(clean, StringComparison.OrdinalIgnoreCase) ||
-                mem.AgentName.Replace(" ", "").Equals(clean, StringComparison.OrdinalIgnoreCase));
+        var member = FindMember(clean, active);
         if (member is null) return null;
         var isSelf = hasMemberIdMatch
             ? member.Id.Equals(speakerId, StringComparison.OrdinalIgnoreCase)
@@ -201,7 +240,7 @@ public static partial class GroupChatRouter
         var hasMemberIdMatch = active.Any(m => m.Id.Equals(speakerId, StringComparison.OrdinalIgnoreCase));
 
         // 1. Check explicit structured directives outside fenced/inline code literals
-        var sanitized = MentionLiteralRegex().Replace(replyText, match => new string(' ', match.Length));
+        var sanitized = MaskLiterals(replyText);
         var routeMatches = RouteDirectiveRegex().Matches(sanitized);
         if (routeMatches.Count > 0)
         {
@@ -210,57 +249,27 @@ public static partial class GroupChatRouter
             var body = last.Groups[2].Value;
             var unresolved = new List<string>();
             var fuzzyNotes = new List<string>();
-            if (kind == "PIPELINE")
+            var segments = kind == "PIPELINE"
+                ? body.Split(["->", "=>", "→"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                : [body];
+            var stages = new List<List<ConversationMember>>();
+            foreach (var segment in segments)
             {
-                var stages = new List<List<ConversationMember>>();
-                foreach (var seg in body.Split(["->", "=>", "→"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                {
-                    var stageMembers = new List<ConversationMember>();
-                    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var tok in seg.Split([',', '，', '+', '&', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                    {
-                        foreach (var mem in MatchMemberTokenWithRecovery(tok, active, speakerId, hasMemberIdMatch, unresolved, fuzzyNotes))
-                        {
-                            if (seen.Add(mem.Id))
-                                stageMembers.Add(mem);
-                        }
-                    }
-                    if (stageMembers.Count > 0)
-                        stages.Add(stageMembers);
-                }
-                return new FollowUpDispatchPlan(
-                    stages,
-                    ExplicitlyDone: false,
-                    UsedStructuredDirective: true,
-                    UnresolvedTokens: unresolved.Count > 0 ? unresolved : null,
-                    FuzzyRecoveredNotes: fuzzyNotes.Count > 0 ? fuzzyNotes : null);
+                var stage = segment.Split([',', '，', '+', '&', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .SelectMany(token => MatchMemberTokenWithRecovery(token, active, speakerId, hasMemberIdMatch, unresolved, fuzzyNotes))
+                    .DistinctBy(member => member.Id, StringComparer.OrdinalIgnoreCase).ToList();
+                if (stage.Count > 0) stages.Add(stage);
             }
-            else
-            {
-                var stageMembers = new List<ConversationMember>();
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var tok in body.Split([',', '，', '+', '&', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                {
-                    foreach (var mem in MatchMemberTokenWithRecovery(tok, active, speakerId, hasMemberIdMatch, unresolved, fuzzyNotes))
-                    {
-                        if (seen.Add(mem.Id))
-                            stageMembers.Add(mem);
-                    }
-                }
-                return new FollowUpDispatchPlan(
-                    stageMembers.Count > 0 ? [stageMembers] : [],
-                    ExplicitlyDone: false,
-                    UsedStructuredDirective: true,
-                    UnresolvedTokens: unresolved.Count > 0 ? unresolved : null,
-                    FuzzyRecoveredNotes: fuzzyNotes.Count > 0 ? fuzzyNotes : null);
-            }
+            return new FollowUpDispatchPlan(stages, UsedStructuredDirective: true,
+                UnresolvedTokens: unresolved.Count > 0 ? unresolved : null,
+                FuzzyRecoveredNotes: fuzzyNotes.Count > 0 ? fuzzyNotes : null);
         }
 
         if (DoneDirectiveRegex().IsMatch(sanitized))
             return new FollowUpDispatchPlan([], ExplicitlyDone: true, UsedStructuredDirective: true);
 
         // 2. Fallback: natural-language @mentions with deferred-context filtering + stage gate
-        var mentions = ExtractMentions(replyText, active);
+        var mentions = ParseMentions(sanitized, active);
         if (mentions.MentionsAll && conv.GroupMode is not (GroupModes.Mention or GroupModes.Moderator))
             return new FollowUpDispatchPlan([]);
 
@@ -274,34 +283,14 @@ public static partial class GroupChatRouter
             return new FollowUpDispatchPlan(eligible.Count == 1 ? [eligible] : []);
 
         // Detect which non-deferred targets exist when mentions appear after deferred phrasing ("完成后交由 @reviewer")
-        var literalRanges = MentionLiteralRegex().Matches(replyText);
         var immediateIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var anyNonDeferred = false;
-        foreach (Match m in MentionRegex().Matches(replyText))
+        foreach (var m in MentionsInProse(sanitized))
         {
-            if (literalRanges.Any(literal => m.Index < literal.Index + literal.Length && literal.Index < m.Index + m.Length))
-                continue;
-            var next = m.Index + m.Length < replyText.Length ? replyText[m.Index + m.Length] : '\0';
-            if (next is '/' or '\\' || (next == '.' && m.Index + m.Length + 1 < replyText.Length && char.IsLetterOrDigit(replyText[m.Index + m.Length + 1])))
-                continue;
-            var matched = MatchMemberToken(m.Groups[1].Value, eligible, speakerId, hasMemberIdMatch);
-            if (matched is null) continue;
-
-            var ctxStart = Math.Max(0, m.Index - 38);
-            var prefix = replyText[ctxStart..m.Index];
-            if (!DeferredContextRegex().IsMatch(prefix))
-            {
-                anyNonDeferred = true;
-                immediateIds.Add(matched.Id);
-            }
+            var member = FindMember(m.Groups[1].Value, eligible);
+            var prefix = sanitized.AsSpan(Math.Max(0, m.Index - 38), Math.Min(38, m.Index));
+            if (member != null && !DeferredContextRegex().IsMatch(prefix)) immediateIds.Add(member.Id);
         }
-
-        if (anyNonDeferred && immediateIds.Count > 0)
-        {
-            var filtered = eligible.Where(m => immediateIds.Contains(m.Id)).ToList();
-            if (filtered.Count > 0)
-                eligible = filtered;
-        }
+        if (immediateIds.Count > 0) eligible.RemoveAll(m => !immediateIds.Contains(m.Id));
 
         // Stage gate in Moderator mode (and when mixed implementer+reviewer appear together):
         // Never launch Stage 3 (reviewer/qa) in parallel with Stage 1/2 (architect/coder).
@@ -351,10 +340,14 @@ public sealed partial class GroupChatOrchestrator
     private readonly ApprovalService _approvals;
     private readonly AcpAgentDriver _acpDriver;
     private readonly IReadOnlyDictionary<AgentDriverType, IAgentDriver> _drivers;
-    private readonly ConcurrentDictionary<string, CancellationTokenSource> _activeRuns = new();
-    private readonly ConcurrentDictionary<string, Task> _activeRunTasks = new();
-    private readonly object _queueLock = new();
-    private readonly ConcurrentDictionary<long, string> _promptExtensions = new();
+    private sealed record ActiveRun(CancellationTokenSource Cancellation, TaskCompletionSource Finished)
+    {
+        public ConcurrentDictionary<(long TaskId, string Directory), string> Attachments { get; } = new();
+    }
+    private readonly ConcurrentDictionary<string, ActiveRun> _activeRuns = new();
+    // Bound the lock count even when rooms are deleted. Nested queue operations use the same room key.
+    private readonly Lock[] _queueLocks = Enumerable.Range(0, 64).Select(_ => new Lock()).ToArray();
+    private Lock QueueGate(string id) => _queueLocks[(uint)id.GetHashCode() % _queueLocks.Length];
     private Func<string, string, string?, Task>? _notifyAsync;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -388,10 +381,24 @@ public sealed partial class GroupChatOrchestrator
 
     public void SetNotifier(Func<string, string, string?, Task>? notifyAsync)
     {
-        _notifyAsync = notifyAsync;
+        _notifyAsync = Notifications.BestEffort(notifyAsync);
         _delegation.SetNotifier(notifyAsync);
         _approvals.SetNotifier(notifyAsync);
     }
+
+    internal Conversation? PatchConversation(string id, UpdateConversationRequest patch, ChatMessage? notice = null)
+    {
+        lock (QueueGate(id))
+        {
+            var (room, moved) = _db.PatchConversation(id, patch, IsRunning(id) || _reservations.ContainsKey(id), notice);
+            if (moved) ResetRoomState(id);
+            if (room != null) _bus.Publish(id, "conversation_changed", new { conversation = room });
+            return room;
+        }
+    }
+
+    internal ConversationDetailDto? GetDetail(string id) =>
+        _db.ReadRoom(id, _approvals.GetPending(id), IsRunning(id));
 
     public List<QueuedMessageDto> GetQueuedMessages(string conversationId)
         => _db.GetPendingMessages(conversationId);
@@ -418,7 +425,7 @@ public sealed partial class GroupChatOrchestrator
             CreatedAt: DateTimeOffset.UtcNow.ToString("O"), RecipientMemberId: recipientMemberId
         );
 
-        lock (_queueLock)
+        lock (QueueGate(conversationId))
         {
             _db.AddPendingMessage(item);
             PublishQueue(conversationId);
@@ -428,7 +435,7 @@ public sealed partial class GroupChatOrchestrator
 
     public bool RemoveQueuedMessage(string conversationId, string queueId, out QueuedMessageDto? removed)
     {
-        lock (_queueLock)
+        lock (QueueGate(conversationId))
         {
             removed = _db.TakePendingMessage(conversationId, queueId, discard: true);
             if (removed is null) return false;
@@ -439,7 +446,7 @@ public sealed partial class GroupChatOrchestrator
 
     public void ClearQueuedMessages(string conversationId)
     {
-        lock (_queueLock)
+        lock (QueueGate(conversationId))
         {
             _db.ReleasePendingMessage(conversationId, null);
             PublishQueue(conversationId);
@@ -448,10 +455,10 @@ public sealed partial class GroupChatOrchestrator
 
     private bool TryDequeueNext(string conversationId, out QueuedMessageDto? item, string? queueId = null)
     {
-        lock (_queueLock)
+        lock (QueueGate(conversationId))
         {
             item = null;
-            if (_switching.ContainsKey(conversationId)) return false;
+            if (_reservations.ContainsKey(conversationId)) return false;
             item = _db.TakePendingMessage(conversationId, queueId);
             if (item is null) return false;
             PublishQueue(conversationId);
@@ -461,7 +468,7 @@ public sealed partial class GroupChatOrchestrator
 
     private void RequeueFront(QueuedMessageDto item)
     {
-        lock (_queueLock)
+        lock (QueueGate(item.ConversationId))
         {
             _db.ReleasePendingMessage(item.ConversationId, item.Id);
             PublishQueue(item.ConversationId);
@@ -482,22 +489,18 @@ public sealed partial class GroupChatOrchestrator
             return (interjected, null, GetQueuedMessages(conversationId));
         }
 
-        if (IsRunning(conversationId))
+        Task<ChatMessage> turn;
+        lock (QueueGate(conversationId))
         {
-            var queued = EnqueueUserMessage(conversationId, content, filePaths, attachments, recipientMemberId);
-            return (null, queued, GetQueuedMessages(conversationId));
+            // Reserve or enqueue atomically with the previous run's final dequeue.
+            if (IsRunning(conversationId) || _reservations.ContainsKey(conversationId))
+            {
+                var queued = EnqueueUserMessage(conversationId, content, filePaths, attachments, recipientMemberId);
+                return (null, queued, GetQueuedMessages(conversationId));
+            }
+            turn = HandleUserMessageAsync(conversationId, content, filePaths, attachments, recipientMemberId: recipientMemberId);
         }
-
-        try
-        {
-            var msg = await HandleUserMessageAsync(conversationId, content, filePaths, attachments, recipientMemberId: recipientMemberId);
-            return (msg, null, GetQueuedMessages(conversationId));
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("正在执行", StringComparison.Ordinal))
-        {
-            var queued = EnqueueUserMessage(conversationId, content, filePaths, attachments, recipientMemberId);
-            return (null, queued, GetQueuedMessages(conversationId));
-        }
+        return (await turn, null, GetQueuedMessages(conversationId));
     }
 
     public async Task<ChatMessage> InterjectUserMessageAsync(
@@ -514,10 +517,10 @@ public sealed partial class GroupChatOrchestrator
 
         if (IsRunning(conversationId))
         {
-            _activeRunTasks.TryGetValue(conversationId, out var prevTask);
+            _activeRuns.TryGetValue(conversationId, out var previous);
             StopConversation(conversationId);
-            if (prevTask is not null)
-                await Task.WhenAny(prevTask, Task.Delay(5000));
+            if (previous is not null)
+                await Task.WhenAny(previous.Finished.Task, Task.Delay(5000));
 
             var waited = 0;
             while (IsRunning(conversationId) && waited < 1500)
@@ -561,11 +564,14 @@ public sealed partial class GroupChatOrchestrator
         List<AttachmentRef>? attachments = null,
         string? queuedId = null, string? recipientMemberId = null)
     {
-        var conv = _db.GetConversation(conversationId)
-            ?? throw new InvalidOperationException("会话不存在。");
-
-        ValidateRecipient(conversationId, recipientMemberId);
-        var cts = StartRun(conversationId);
+        Conversation conv;
+        CancellationTokenSource cts;
+        lock (QueueGate(conversationId))
+        {
+            conv = _db.GetConversation(conversationId) ?? throw new InvalidOperationException("会话不存在。");
+            ValidateRecipient(conversationId, recipientMemberId);
+            cts = StartRun(conversationId);
+        }
         try { return await StartUserTurnAsync(conv, content, filePaths, attachments, cts, queuedId, recipientMemberId); }
         catch { EndRun(conv.Id, cts); throw; }
     }
@@ -612,13 +618,18 @@ public sealed partial class GroupChatOrchestrator
                 }
             }
         }
+        AddFileTags(content, fileSet);
+        return (workDir, allAttachments, fileSet);
+    }
+
+    private static void AddFileTags(string content, HashSet<string> fileSet, int limit = int.MaxValue)
+    {
         foreach (Match m in FileTagRegex().Matches(content))
         {
+            if (fileSet.Count >= limit) break;
             var rel = m.Groups[1].Value.Trim();
             if (!string.IsNullOrEmpty(rel)) fileSet.Add(rel);
         }
-
-        return (workDir, allAttachments, fileSet);
     }
 
     private async Task<ChatMessage> PersistUserMessageWithCheckpointAsync(
@@ -630,12 +641,11 @@ public sealed partial class GroupChatOrchestrator
         var conversationId = conv.Id;
         // A handoff without an instruction stores its selected files as the first user message.
         // Carry them into the first actual request, including when the app has restarted.
-        var recent = _db.GetMessages(conversationId, limit: 2, newestFirst: true);
-        if (recent is [{ SenderType: "system", SenderName: "上下文交接" }, { SenderType: "user", Content: "交接附件" } handoff])
+        var recent = _db.ReadHistory(conversationId, latest: 2).ToList();
+        if (recent is [{ SenderType: "user", Content: "交接附件" } handoff, { SenderType: "system", SenderName: "上下文交接" }])
         {
-            var selected = JsonSerializer.Deserialize<List<AttachmentRef>>(handoff.AttachmentsJson, JsonOpts) ?? [];
+            var selected = ReadHistoryItems<AttachmentRef>(handoff.AttachmentsJson);
             attachments = selected.Concat(attachments ?? []).DistinctBy(a => a.Id).ToList();
-            _promptExtensions.TryRemove(handoff.Id, out _);
         }
         var (workDir, allAttachments, fileSet) = ValidateAndCollectAttachments(conv, content, filePaths, attachments);
 
@@ -652,10 +662,11 @@ public sealed partial class GroupChatOrchestrator
             CreatedAt = DateTimeOffset.UtcNow.ToString("O")
         }, queuedId);
 
-        var extraPrompt = BuildAttachmentPromptContext(workDir, fileSet, allAttachments);
-        if (!string.IsNullOrEmpty(extraPrompt))
+        if (_activeRuns.TryGetValue(conversationId, out var run))
         {
-            _promptExtensions[userMsg.Id] = extraPrompt;
+            run.Attachments.Clear();
+            if (fileSet.Count != 0 || allAttachments.Count != 0)
+                run.Attachments[(userMsg.Id, workDir)] = BuildAttachmentPromptContext(workDir, fileSet, allAttachments);
         }
 
         _db.TouchConversation(conversationId);
@@ -684,10 +695,7 @@ public sealed partial class GroupChatOrchestrator
             }
             else if (summary != "非 Git 仓库")
             {
-                var warning = _db.InsertMessage(new ChatMessage {
-                    ConversationId = conversationId, SenderType = "system", SenderName = "快照未保存",
-                    Content = summary, Status = MessageStatuses.Completed, CreatedAt = DateTimeOffset.UtcNow.ToString("O") });
-                _bus.Publish(conversationId, "message_completed", warning);
+                InsertAndPublishSystem(conversationId, "快照未保存", summary, "#3B82F6");
             }
         }
 
@@ -699,14 +707,13 @@ public sealed partial class GroupChatOrchestrator
     {
         var userMsg = await PersistUserMessageWithCheckpointAsync(conv, content, filePaths, attachments, queuedId);
         var directed = recipientMemberId == null ? null : new RunProgress(userMsg.Id, userMsg.Id, 0, "running", [], [[recipientMemberId]]);
-        var runTask = Task.Run(() => RunConversationPipelineAsync(conv, userMsg, cts, directed), CancellationToken.None);
-        _activeRunTasks[conv.Id] = runTask;
+        _ = Task.Run(() => RunConversationPipelineAsync(conv, userMsg, cts, directed), CancellationToken.None);
         return userMsg;
     }
 
     private const int AttachmentPromptChars = 8000;
 
-    private string BuildAttachmentPromptContext(string workDir, HashSet<string> filePaths, List<AttachmentRef> attachments,
+    private string BuildAttachmentPromptContext(string workDir, HashSet<string> filePaths, IReadOnlyList<AttachmentRef> attachments,
         int maxChars = AttachmentPromptChars)
     {
         var sb = new StringBuilder();
@@ -766,78 +773,59 @@ public sealed partial class GroupChatOrchestrator
 
     public Task RetryAgentMessageAsync(string conversationId, long failedMessageId, string? agentId = null, string? model = null)
     {
-        var conv = _db.GetConversation(conversationId)
-            ?? throw new InvalidOperationException("会话不存在。");
-        var failedMsg = _db.GetMessage(failedMessageId)
-            ?? throw new InvalidOperationException("找不到指定的消息。");
-        if (failedMsg.ConversationId != conversationId || failedMsg.SenderType != "agent")
-            throw new InvalidOperationException("仅支持重试智能体回复消息。");
-
-        var messages = _db.GetMessages(conversationId);
-        var triggerMsg = (failedMsg.ParentMessageId > 0
-                ? messages.FirstOrDefault(m => m.Id == failedMsg.ParentMessageId)
-                : null)
-            ?? messages.LastOrDefault(m => m.Id < failedMsg.Id && m.SenderType == "user")
-            ?? throw new InvalidOperationException("找不到可重试的触发消息。");
-
-        var members = _db.GetMembers(conversationId);
-        if (members.Count == 0)
-            throw new InvalidOperationException("当前会话没有可用成员。");
-
-        var target = ResolveRetryMember(members, failedMsg);
-        if (failedMsg.Status is not (MessageStatuses.Error or MessageStatuses.Cancelled))
-            throw new InvalidOperationException("只能重试已失败或取消的回复。");
-        var plan = ResolveContinuation(conv, target, failedMsg, _db.GetRunProgress(conversationId));
-
         var useAlternate = !string.IsNullOrWhiteSpace(agentId) || model != null;
-        if (useAlternate)
+        Conversation conv;
+        ConversationMember target;
+        RunProgress plan;
+        CancellationTokenSource cts;
+        lock (QueueGate(conversationId))
         {
-            var selected = _db.GetAgent(string.IsNullOrWhiteSpace(agentId) ? target.AgentId : agentId);
-            if (selected is not { Enabled: true, Installed: true } ||
-                selected.Driver == AgentDriverType.OpenAiCompatible ||
-                !_drivers.ContainsKey(selected.Driver))
-                throw new InvalidOperationException("所选智能体不可用或仅作模型提供方，请选择本地 CLI 智能体。");
-            // This member is a detached DB projection. Keep the role and isolate the temporary provider session.
-            if (string.IsNullOrEmpty(target.DisplayName) && selected.Id != target.AgentId) target.DisplayName = target.AgentName;
-            target.AgentId = selected.Id;
-            target.AgentName = selected.Name;
-            target.AgentColor = selected.Color;
-            target.ModelOverride = model?.Trim() ?? "";
-            target.ProviderSessionId = "";
-        }
+            conv = _db.GetConversation(conversationId)
+                ?? throw new InvalidOperationException("会话不存在。");
+            var failedMsg = _db.GetMessage(failedMessageId)
+                ?? throw new InvalidOperationException("找不到指定的消息。");
+            if (failedMsg.ConversationId != conversationId || failedMsg.SenderType != "agent")
+                throw new InvalidOperationException("仅支持重试智能体回复消息。");
 
-        if (!_promptExtensions.ContainsKey(triggerMsg.Id) && !string.IsNullOrWhiteSpace(triggerMsg.AttachmentsJson))
-        {
-            try
+            var members = _db.GetMembers(conversationId);
+            if (members.Count == 0)
+                throw new InvalidOperationException("当前会话没有可用成员。");
+
+            target = ResolveRetryMember(members, failedMsg);
+            if (failedMsg.Status is not (MessageStatuses.Error or MessageStatuses.Cancelled))
+                throw new InvalidOperationException("只能重试已失败或取消的回复。");
+            plan = ResolveContinuation(conv, target, failedMsg, _db.GetRunProgress(conversationId));
+
+            if (useAlternate)
             {
-                var atts = JsonSerializer.Deserialize<List<AttachmentRef>>(triggerMsg.AttachmentsJson, JsonOpts);
-                if (atts is { Count: > 0 })
-                {
-                    var wd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
-                    var fset = atts.Where(a => a.Kind == "file" && !Path.IsPathRooted(a.LocalPath))
-                        .Select(a => a.LocalPath)
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var rebuilt = BuildAttachmentPromptContext(wd, fset, atts);
-                    if (!string.IsNullOrEmpty(rebuilt))
-                        _promptExtensions[triggerMsg.Id] = rebuilt;
-                }
+                var selected = _db.GetAgent(string.IsNullOrWhiteSpace(agentId) ? target.AgentId : agentId);
+                if (selected is not { Enabled: true, Installed: true } ||
+                    selected.Driver == AgentDriverType.OpenAiCompatible ||
+                    !_drivers.ContainsKey(selected.Driver))
+                    throw new InvalidOperationException("所选智能体不可用或仅作模型提供方，请选择本地 CLI 智能体。");
+                // This member is a detached DB projection. Keep the role and isolate the temporary provider session.
+                if (string.IsNullOrEmpty(target.DisplayName) && selected.Id != target.AgentId) target.DisplayName = target.AgentName;
+                target.AgentId = selected.Id;
+                target.AgentName = selected.Name;
+                target.AgentColor = selected.Color;
+                target.ModelOverride = model?.Trim() ?? "";
+                target.ProviderSessionId = "";
             }
-            catch { }
+
+            WorkspacePath.Require(ExecutionDirectory(conv, target));
+            cts = StartRun(conversationId);
         }
 
-        WorkspacePath.Require(ExecutionDirectory(conv, target));
-        var cts = StartRun(conversationId);
         try
         {
-            target.LastSeenMessageId = Math.Max(0, plan.Parent - 1);
-            var runTask = Task.Run(() => RetryAsync(conv, target, plan.Hop, plan.Parent, cts, useAlternate), CancellationToken.None);
-            _activeRunTasks[conv.Id] = runTask;
+            target.LastSeenMessageId = plan.ParentId - 1;
+            _ = Task.Run(() => RetryAsync(conv, target, plan, cts, useAlternate), CancellationToken.None);
             return Task.CompletedTask;
         }
         catch { EndRun(conv.Id, cts); throw; }
     }
 
-    private async Task RetryAsync(Conversation conv, ConversationMember member, int hopDepth, long triggerId,
+    private async Task RetryAsync(Conversation conv, ConversationMember member, RunProgress plan,
         CancellationTokenSource cts, bool useAlternate, string? temporarySummary = null)
     {
         var completedNormally = false;
@@ -845,16 +833,14 @@ public sealed partial class GroupChatOrchestrator
         {
             var members = _db.GetMembers(conv.Id);
             if (!members.Any(m => m.Id == member.Id)) throw new InvalidOperationException("该成员已移除。");
-            var pending = _db.GetRunProgress(conv.Id);
-            Func<string, long, string, RunProgress>? advance = null;
-            if (pending != null && pending.ParentId == triggerId && pending.Hop == hopDepth &&
-                pending.Stages.FirstOrDefault()?.Contains(member.Id) == true)
+            StageCommit? advance = null;
+            if (plan.Stages.Count > 0)
             {
                 RefreshConversationRelaySettings(conv);
-                advance = TrackStage(conv, members, pending, returnToModerator: conv.GroupMode == GroupModes.Moderator);
+                advance = TrackStage(conv, members, plan, returnToModerator: conv.GroupMode == GroupModes.Moderator);
             }
-            var reply = await RunMemberTurnAsync(conv, members, member, hopDepth, triggerId, cts.Token, useAlternate, advance,
-                progressSnapshot: pending, temporarySummary: temporarySummary);
+            var reply = await RunMemberTurnAsync(conv, members, member, plan.Hop, plan.ParentId, cts.Token,
+                useAlternate, advance, progressSnapshot: plan, temporarySummary: temporarySummary);
             completedNormally = reply?.Status == MessageStatuses.Completed && !cts.IsCancellationRequested;
             if (completedNormally && reply is not null)
                 await TriggerDelegationsFromReplyAsync(conv, reply.SenderAgentId, reply.Content, cts.Token);
@@ -862,7 +848,7 @@ public sealed partial class GroupChatOrchestrator
             {
                 if (completedNormally && updated.Stages.Count > 0)
                 {
-                    var rootTrigger = _db.GetMessage(updated.TriggerId) ?? _db.GetMessage(triggerId);
+                    var rootTrigger = _db.GetRunTrigger(conv.Id, updated.TriggerId, updated.ParentId);
                     if (rootTrigger is not null)
                     {
                         completedNormally = await RunWavesAsync(conv, members, rootTrigger, cts.Token, resume: updated);
@@ -885,19 +871,32 @@ public sealed partial class GroupChatOrchestrator
         catch (Exception ex) { InsertAndPublishSystem(conv.Id, "重试中断", ex.Message); }
         finally
         {
-            if (!completedNormally && _db.GetRunProgress(conv.Id) is { Reason: "running" } runningProgress)
-                SaveProgress(conv.Id, runningProgress with { Reason = cts.IsCancellationRequested ? "cancelled" : "failed" });
-            EndRun(conv.Id, cts);
-            var kickedNext = TryKickoffNextQueued(conv.Id, completedNormally);
-            if (completedNormally && !kickedNext && _notifyAsync is not null)
+            if (FinishTurn(conv.Id, cts, completedNormally) && _notifyAsync is not null)
                 _ = _notifyAsync("ChorusCode · 重试完成", $"会话「{conv.Title}」已完成重试回复。", conv.Id);
         }
     }
 
-    private bool TryKickoffNextQueued(string conversationId, bool completedNormally)
+    private bool FinishTurn(string id, CancellationTokenSource cts, bool completedNormally)
     {
-        if (!completedNormally) return false;
-        lock (_queueLock)
+        try
+        {
+            if (!completedNormally && _db.GetRunProgress(id) is { Reason: "running" } progress)
+                SaveProgress(id, progress with { Reason = cts.IsCancellationRequested ? "cancelled" : "failed" });
+        }
+        finally
+        {
+            lock (QueueGate(id))
+            {
+                EndRun(id, cts);
+                if (completedNormally && TryKickoffNextQueued(id)) completedNormally = false;
+            }
+        }
+        return completedNormally;
+    }
+
+    private bool TryKickoffNextQueued(string conversationId)
+    {
+        lock (QueueGate(conversationId))
         {
             if (IsRunning(conversationId) || !TryDequeueNext(conversationId, out var nextItem) || nextItem is null)
                 return false;
@@ -927,12 +926,12 @@ public sealed partial class GroupChatOrchestrator
 
     private CancellationTokenSource StartRun(string id, bool forSwitch = false)
     {
-        lock (_queueLock)
+        lock (QueueGate(id))
         {
-            if ((!forSwitch && _switching.ContainsKey(id)) || IsRunning(id))
+            if ((!forSwitch && _reservations.ContainsKey(id)) || IsRunning(id))
                 throw new InvalidOperationException("当前会话正在执行，请等待或停止后重试。");
             var cts = new CancellationTokenSource();
-            _activeRuns[id] = cts;
+            _activeRuns[id] = new ActiveRun(cts, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
             _bus.Publish(id, "room_status", new { running = true });
             return cts;
         }
@@ -940,11 +939,12 @@ public sealed partial class GroupChatOrchestrator
 
     private void EndRun(string id, CancellationTokenSource cts)
     {
-        lock (_queueLock)
+        lock (QueueGate(id))
         {
-            if (_activeRuns.TryRemove(new KeyValuePair<string, CancellationTokenSource>(id, cts)))
+            if (_activeRuns.TryGetValue(id, out var active) && active.Cancellation == cts)
             {
-                _activeRunTasks.TryRemove(id, out _);
+                _activeRuns.TryRemove(id, out _);
+                active.Finished.TrySetResult();
                 _bus.Publish(id, "room_status", new { running = false });
             }
             cts.Dispose();
@@ -955,9 +955,9 @@ public sealed partial class GroupChatOrchestrator
 
     public bool StopConversation(string conversationId)
     {
-        lock (_queueLock)
+        lock (QueueGate(conversationId))
         {
-            var waiting = _switching.TryGetValue(conversationId, out var reservation);
+            var waiting = _reservations.TryGetValue(conversationId, out var reservation);
             reservation?.Cancel();
             return StopActiveRun(conversationId) || waiting;
         }
@@ -966,18 +966,64 @@ public sealed partial class GroupChatOrchestrator
     private bool StopActiveRun(string conversationId)
     {
         _approvals.CancelAllForConversation(conversationId);
-        if (_activeRuns.TryGetValue(conversationId, out var cts))
+        if (_activeRuns.TryGetValue(conversationId, out var active))
         {
-            try { cts.Cancel(); }
+            try { active.Cancellation.Cancel(); }
             catch (ObjectDisposedException) { return false; }
             return true;
         }
         return _delegation.CancelChild(conversationId);
     }
 
+    private void ResetRoomState(string id)
+    {
+        ref var slot = ref _historyScans[(uint)id.GetHashCode() % _historyScans.Length];
+        if (Volatile.Read(ref slot)?.Room == id) Volatile.Write(ref slot, null);
+        if (_lastSearch?.Room == id) _lastSearch = null;
+        _acpDriver.CloseConversationSessions(id);
+    }
+
+    internal async Task<bool?> DeleteHistoryAsync(string id, string? checkpointId)
+    {
+        Conversation room;
+        List<CheckpointRecord> checkpoints;
+        lock (QueueGate(id))
+        {
+            if (_db.GetConversation(id) is not { } current) return null;
+            room = current;
+            if (_reservations.ContainsKey(id)) throw new InvalidOperationException("请等待当前操作完成。");
+            if (checkpointId != null)
+            {
+                var cp = _db.GetCheckpoint(checkpointId);
+                if (cp?.ConversationId != id || !_db.DeleteCheckpoint(checkpointId, id)) return null;
+                checkpoints = [cp];
+            }
+            else
+            {
+                if (IsRunning(id)) throw new InvalidOperationException("请先停止运行中的任务，再删除会话。");
+                checkpoints = _db.GetCheckpoints(id);
+                if (!_db.DeleteIdleConversation(id)) throw new InvalidOperationException("请先停止运行中的任务，再删除会话。");
+                ResetRoomState(id);
+            }
+        }
+        return await CleanupCheckpointsAsync(checkpoints, room.WorkspacePath);
+    }
+
+    private async Task<bool> CleanupCheckpointsAsync(List<CheckpointRecord> checkpoints, string workspace)
+    {
+        var complete = true;
+        foreach (var cp in checkpoints)
+        {
+            if (cp.GitRef.Length == 0) continue;
+            try { await _git.DeleteCheckpointRefAsync(cp, workspace); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException) { complete = false; }
+        }
+        return complete;
+    }
+
     public void StopAll()
     {
-        foreach (var convId in _activeRuns.Keys.Union(_switching.Keys).ToArray())
+        foreach (var convId in _activeRuns.Keys.Union(_reservations.Keys).ToArray())
         {
             StopConversation(convId);
         }
@@ -993,6 +1039,10 @@ public sealed partial class GroupChatOrchestrator
         if (conv is null || cp is null || cp.ConversationId != conversationId)
             return (false, "找不到指定的 Checkpoint 快照。", null);
 
+        if (!req.RestoreFiles && !req.TruncateMessagesAfter)
+            return (false, "请选择要恢复的工作区文件或对话记录。", null);
+        if (req.RestoreFiles && string.IsNullOrWhiteSpace(cp.GitRef))
+            return (false, "快照缺少文件记录。可仅恢复对话记录。", null);
         if (IsRunning(conversationId)) return (false, "请先停止运行中的任务。", null);
         var currentDirectory = string.IsNullOrEmpty(conv.WorktreePath) ? conv.WorkspacePath : conv.WorktreePath;
         if (req.RestoreFiles && !string.Equals(Path.GetFullPath(currentDirectory), Path.GetFullPath(cp.WorkingDirectory), StringComparison.OrdinalIgnoreCase))
@@ -1006,51 +1056,52 @@ public sealed partial class GroupChatOrchestrator
             if (_db.GetActiveTaskDirectories().Any(path => WorkspacePath.Overlaps(directory, path)))
                 return (false, "活动任务正在使用此工作目录或其父子目录。可仅恢复对话记录。", null);
         }
-        _acpDriver.CloseConversationSessions(conversationId);
-
-        if (req.RestoreFiles && !string.IsNullOrEmpty(cp.GitRef))
+        var latest = _db.LatestMessageId(conversationId);
+        using var reservation = new CancellationTokenSource();
+        lock (QueueGate(conversationId))
         {
-            var (ok, err) = await _git.RestoreCheckpointAsync(cp.WorkingDirectory, cp.GitRef, cp.HeadSha);
-            if (!ok) return (false, err, null);
+            if (IsRunning(conversationId) || !_reservations.TryAdd(conversationId, reservation))
+                return (false, "请在当前操作结束后恢复快照。", null);
         }
 
-        if (req.TruncateMessagesAfter)
+        var result = "已恢复快照。";
+        var restored = false;
+        try
         {
-            foreach (var later in _db.GetCheckpoints(conversationId).Where(c => c.MessageId > cp.MessageId))
-                await _git.DeleteCheckpointRefAsync(later, conv.WorkspacePath);
-            _db.DeleteMessagesAfter(conversationId, cp.MessageId);
-            _db.ClearRunProgress(conversationId);
-            _db.ClearAgentSessions(conversationId);
-            var boundary = _db.GetMessages(conversationId).LastOrDefault(IsMemoryBoundary)?.Id ?? 0;
-            foreach (var m in _db.GetMembers(conversationId))
+            var later = req.TruncateMessagesAfter ? _db.GetCheckpoints(conversationId, first: cp.MessageId + 1) : [];
+            var note = $"已回退到快照 `{cp.Id}`（{(req.RestoreFiles ? "已还原工作区文件" : "仅回退对话记录")}）。";
+            ChatMessage? sys = null;
+            void Commit() => sys = _db.CommitHistoryChange(conversationId, latest, "Checkpoint 已恢复", note, cp, req.TruncateMessagesAfter);
+            if (req.RestoreFiles)
             {
-                _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: boundary);
+                var (ok, err) = await _git.RestoreCheckpointAsync(cp.WorkingDirectory, cp.GitRef, cp.HeadSha, Commit);
+                if (!ok) return (false, err, null);
+            }
+            else Commit();
+
+            restored = true;
+            ResetRoomState(conversationId);
+            _bus.Publish(conversationId, "message_completed", sys!);
+            if (req.TruncateMessagesAfter)
+            {
+                PublishQueue(conversationId);
+                _bus.Publish(conversationId, "history_restored", new { messageId = cp.MessageId });
+            }
+
+            if (!await CleanupCheckpointsAsync(later, conv.WorkspacePath))
+                result = "已恢复快照，部分旧快照的 Git 引用未能清理。";
+        }
+        finally
+        {
+            lock (QueueGate(conversationId))
+            {
+                _reservations.TryRemove(conversationId, out _);
+                if (restored && !reservation.IsCancellationRequested &&
+                    _db.GetRunProgress(conversationId)?.Reason is null or "completed" or "done")
+                    TryKickoffNextQueued(conversationId);
             }
         }
-
-        var sys = _db.InsertMessage(new ChatMessage
-        {
-            ConversationId = conversationId,
-            SenderType = "system",
-            SenderName = "Checkpoint 已恢复",
-            SenderColor = "#818CF8",
-            Content = $"已回退到快照 `{cp.Id}`（{(req.RestoreFiles ? "已还原工作区文件" : "仅回退对话记录")}）。",
-            Status = MessageStatuses.Completed,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-        });
-        _bus.Publish(conversationId, "message_completed", sys);
-
-        var page = _db.GetMessagePage(conversationId);
-        var detail = new ConversationDetailDto(
-            conv,
-            _db.GetMembers(conversationId),
-            page.Messages,
-            _db.GetTasks(conversationId),
-            page.Checkpoints,
-            _approvals.GetPending(conversationId), page.HasOlder, Pins: _db.GetPins(conversationId),
-            ProjectRequirements: _db.GetProjectRequirementIds(conversationId)
-        );
-        return (true, "已恢复快照。", detail);
+        return (true, result, GetDetail(conversationId));
     }
 
     public async Task<Conversation> ForkConversationAsync(string sourceConversationId, ForkConversationRequest req)
@@ -1081,79 +1132,28 @@ public sealed partial class GroupChatOrchestrator
             Kind = source.Kind,
             GroupMode = source.GroupMode,
             MaxAutoHops = source.MaxAutoHops,
+            RequireStageApproval = source.RequireStageApproval,
             WorkspacePath = source.WorkspacePath,
             WorktreePath = wtPath,
             BranchName = branch,
             CreatedAt = now,
             UpdatedAt = now
         };
-        _db.InsertConversation(forked);
-        _db.CopyRoomPermission(sourceConversationId, newId);
-
-        foreach (var m in _db.GetMembers(sourceConversationId))
+        try
         {
-            _db.UpsertMember(new ConversationMember
+            lock (QueueGate(sourceConversationId))
             {
-                Id = $"mem_{Guid.NewGuid():N}"[..16],
-                ConversationId = newId,
-                AgentId = m.AgentId,
-                RolePrompt = m.RolePrompt,
-                IsModerator = m.IsModerator,
-                ModelOverride = m.ModelOverride,
-                ReasoningEffortOverride = m.ReasoningEffortOverride,
-                DisplayName = m.DisplayName,
-                MemberHandle = m.MemberHandle,
-                SortOrder = m.SortOrder,
-                ProviderSessionId = "",
-                LastSeenMessageId = 0
-            });
+                if (IsRunning(sourceConversationId) || _reservations.ContainsKey(sourceConversationId))
+                    throw new InvalidOperationException("请先停止源会话中正在执行的回复，再创建分叉。");
+                _db.ForkConversation(source, forked, req.UpToMessageId);
+            }
+            return forked;
         }
-
-        var msgs = _db.GetMessages(sourceConversationId);
-        if (req.UpToMessageId.HasValue)
-            msgs = msgs.Where(m => m.Id <= req.UpToMessageId.Value).ToList();
-
-        var pins = _db.GetPins(sourceConversationId);
-        foreach (var m in msgs)
+        catch
         {
-            var copy = _db.InsertMessage(new ChatMessage
-            {
-                ConversationId = newId,
-                SenderType = m.SenderType,
-                SenderAgentId = m.SenderAgentId,
-                SenderName = m.SenderName,
-                SenderColor = m.SenderColor,
-                Content = m.Content,
-                Thinking = m.Thinking,
-                ToolCallsJson = m.ToolCallsJson,
-                BlocksJson = m.BlocksJson,
-                AttachmentsJson = m.AttachmentsJson,
-                Status = m.Status,
-                HopDepth = m.HopDepth,
-                CreatedAt = m.CreatedAt,
-                ModelUsed = m.ModelUsed,
-                ModelRoute = m.ModelRoute
-            });
-            if (pins.Contains(m.Id)) _db.SetPin(newId, copy.Id, true);
+            if (wtPath.Length > 0) await _git.RemoveWorktreeAsync(source.WorkspacePath, wtPath);
+            throw;
         }
-
-        var sysMsg = _db.InsertMessage(new ChatMessage
-        {
-            ConversationId = newId,
-            SenderType = "system",
-            SenderName = "会话分支",
-            SenderColor = "#818CF8",
-            Content = $"已从「{source.Title}」分叉出独立会话，可以继续从此处尝试不同方案。",
-            Status = MessageStatuses.Completed,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-        });
-        foreach (var mem in _db.GetMembers(newId))
-        {
-            // Keep existing copied history unread only once or mark up to sysMsg - 1 so next prompt summarizes cleanly
-            _ = mem;
-        }
-
-        return forked;
     }
 
     public async Task<(bool Ok, string Message, ChatMessage? SystemMessage)> ExecuteSlashCommandAsync(
@@ -1163,107 +1163,78 @@ public sealed partial class GroupChatOrchestrator
         var conv = _db.GetConversation(conversationId)
             ?? throw new InvalidOperationException("会话不存在。");
 
-        var parts = commandText.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var parts = (commandText ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return (false, "空命令。", null);
 
         var cmd = parts[0].ToLowerInvariant();
-        if (cmd is "/clear" or "/compact" or "/model" && (IsRunning(conversationId) || _switching.ContainsKey(conversationId)))
-            return (false, "请在本轮执行结束后更新上下文。", null);
+        const string busy = "请在本轮执行结束后更新上下文。";
+        bool IsBusy() => IsRunning(conversationId) || _reservations.ContainsKey(conversationId);
         switch (cmd)
         {
             case "/clear":
-            {
-                _db.ClearAgentSessions(conversationId);
-                _db.ClearRunProgress(conversationId);
-                _bus.Publish(conversationId, "run_progress", new { stages = Array.Empty<string>() });
-                var members = _db.GetMembers(conversationId);
-                _acpDriver.CloseConversationSessions(conversationId);
-                var sys = InsertAndPublishSystem(conversationId, "新会话上下文", "───── 已重置所有成员 CLI 会话记忆，上方历史仅作保留参考 ─────");
-                foreach (var m in members)
-                {
-                    _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: sys.Id);
-                }
-                return (true, "已开启干净上下文。", sys);
-            }
             case "/compact":
             {
-                _db.ClearAgentSessions(conversationId);
-                var members = _db.GetMembers(conversationId);
-                var msgs = _db.GetMessages(conversationId);
-                var latestId = msgs.LastOrDefault()?.Id ?? 0;
-                _acpDriver.CloseConversationSessions(conversationId);
-                foreach (var m in members)
+                if (IsBusy()) return (false, busy, null);
+                var clear = cmd == "/clear";
+                var latest = _db.LatestMessageId(conversationId);
+                var content = clear ? "───── 已重置所有成员 CLI 会话记忆，上方历史仅作保留参考 ─────"
+                    : BuildCompactDigest(conversationId, latest == long.MaxValue ? latest : latest + 1);
+                lock (QueueGate(conversationId))
                 {
-                    _db.UpdateMemberRuntime(m.Id, clearSession: true, lastSeenMessageId: latestId);
+                    if (IsBusy()) return (false, busy, null);
+                    var title = clear ? MemoryBoundary.Clear : MemoryBoundary.Compact;
+                    var sys = _db.CommitHistoryChange(conversationId, latest, title, content);
+                    ResetRoomState(conversationId);
+                    if (clear)
+                    {
+                        PublishQueue(conversationId);
+                        _bus.Publish(conversationId, "run_progress", new { stages = Array.Empty<string>() });
+                    }
+                    _bus.Publish(conversationId, "message_completed", sys);
+                    return (true, clear ? "已开启干净上下文。" : "已完成上下文压缩。", sys);
                 }
-                var digest = BuildCompactDigest(msgs, _db.GetPins(conversationId));
-                var sys = InsertAndPublishSystem(conversationId, MemoryCompactBoundary, digest);
-                return (true, "已完成上下文压缩。", sys);
             }
             case "/mode":
             {
-                if (parts.Length < 2 || !GroupModes.IsValid(parts[1]))
+                if (parts.Length != 2 || !GroupModes.IsValid(parts[1]))
                     return (false, "用法：/mode mention | broadcast | round-robin | moderator", null);
-                conv.GroupMode = parts[1];
-                conv.UpdatedAt = DateTimeOffset.UtcNow.ToString("O");
-                _db.UpdateConversation(conv);
-                var sys = InsertAndPublishSystem(conversationId, "协作模式切换", $"群聊协作模式已切换为 `{conv.GroupMode}`。");
-                return (true, $"已切换模式为 {conv.GroupMode}", sys);
+                var sys = ChatMessage.Notice(conversationId, "协作模式切换", $"群聊协作模式已切换为 `{parts[1]}`。");
+                lock (QueueGate(conversationId))
+                {
+                    if (PatchConversation(conversationId, new(null, parts[1], null, null), sys) == null)
+                        return (false, "会话不存在。", null);
+                    _bus.Publish(conversationId, "message_completed", sys);
+                }
+                return (true, $"已切换模式为 {parts[1]}", sys);
             }
             case "/model":
             {
-                if (parts.Length < 2)
+                var directed = parts.Length >= 2 && parts[1].StartsWith('@');
+                if (parts.Length != (directed ? 3 : 2) || parts[^1].StartsWith('@'))
                     return (false, "用法：/model <模型名> 或 /model @handle <模型名>（填 default 恢复默认）", null);
-
-                var members = _db.GetMembers(conversationId);
-                if (parts.Length >= 3 && parts[1].StartsWith('@'))
+                lock (QueueGate(conversationId))
                 {
-                    var handle = parts[1].TrimStart('@');
-                    var target = members.FirstOrDefault(m => m.EffectiveHandle.Equals(handle, StringComparison.OrdinalIgnoreCase))
-                        ?? members.FirstOrDefault(m => m.AgentHandle.Equals(handle, StringComparison.OrdinalIgnoreCase));
-                    if (target is null) return (false, $"当前群聊未找到成员 @{handle}", null);
-                    var oldModel = !string.IsNullOrWhiteSpace(target.ModelOverride)
-                        ? target.ModelOverride
-                        : (_db.GetAgent(target.AgentId)?.DefaultModel ?? string.Empty);
-                    var modelVal = parts[2].Equals("default", StringComparison.OrdinalIgnoreCase) || parts[2].Equals("clear", StringComparison.OrdinalIgnoreCase)
-                        ? string.Empty
-                        : parts[2];
-                    _db.UpdateMemberRuntime(target.Id, clearSession: true, modelOverride: modelVal);
-                    _acpDriver.CloseMemberSession(conversationId, target.Id, target.AgentId);
-                    var resolvedNew = string.IsNullOrEmpty(modelVal)
-                        ? (_db.GetAgent(target.AgentId)?.DefaultModel ?? "默认模型")
-                        : modelVal;
-                    var sys = _db.GetMessages(conversationId, limit: 1).Count > 0
-                        ? InsertAndPublishSystem(conversationId, "model_switch",
-                            $"@{target.EffectiveHandle} ({target.EffectiveName}) 的模型已从 {(string.IsNullOrWhiteSpace(oldModel) ? "默认模型" : oldModel)} 更改为 {resolvedNew}。")
-                        : InsertAndPublishSystem(conversationId, "会话模型切换",
-                            string.IsNullOrEmpty(modelVal)
-                                ? $"已将本会话中 `@{target.EffectiveHandle}` 的模型恢复为智能体默认设置。"
-                                : $"已将本会话中 `@{target.EffectiveHandle}` 的模型切换为 `{modelVal}`（仅影响当前会话）。");
-                    return (true, sys.Content, sys);
-                }
-                else
-                {
-                    var modelVal = parts[1].Equals("default", StringComparison.OrdinalIgnoreCase) || parts[1].Equals("clear", StringComparison.OrdinalIgnoreCase)
-                        ? string.Empty
-                        : parts[1];
-                    var firstOld = members.Count > 0
-                        ? (!string.IsNullOrWhiteSpace(members[0].ModelOverride) ? members[0].ModelOverride : (_db.GetAgent(members[0].AgentId)?.DefaultModel ?? "默认模型"))
-                        : "默认模型";
-                    foreach (var m in members)
+                    if (IsBusy()) return (false, busy, null);
+                    var members = _db.GetMembers(conversationId);
+                    if (members.Count == 0) return (false, "当前会话还没有成员。", null);
+                    ConversationMember? target = null;
+                    if (directed)
                     {
-                        _db.UpdateMemberRuntime(m.Id, clearSession: true, modelOverride: modelVal);
-                        _acpDriver.CloseMemberSession(conversationId, m.Id, m.AgentId);
+                        var handle = parts[1][1..];
+                        var matches = members.FindAll(m => m.EffectiveHandle.Equals(handle, StringComparison.OrdinalIgnoreCase));
+                        if (matches.Count == 0)
+                            matches = members.FindAll(m => m.AgentHandle.Equals(handle, StringComparison.OrdinalIgnoreCase));
+                        if (matches.Count == 0) return (false, $"当前群聊未找到成员 @{handle}", null);
+                        if (matches.Count > 1) return (false, $"多位成员使用 @{handle}，请指定角色名。", null);
+                        target = matches[0];
                     }
-                    var sys = _db.GetMessages(conversationId, limit: 1).Count > 0
-                        ? InsertAndPublishSystem(conversationId, "model_switch",
-                            string.IsNullOrEmpty(modelVal)
-                                ? $"模型已从 {(string.IsNullOrWhiteSpace(firstOld) ? "默认模型" : firstOld)} 恢复为默认设置。"
-                                : $"模型已从 {(string.IsNullOrWhiteSpace(firstOld) ? "默认模型" : firstOld)} 更改为 {modelVal}。")
-                        : InsertAndPublishSystem(conversationId, "会话模型切换",
-                            string.IsNullOrEmpty(modelVal)
-                                ? "已将当前会话所有成员模型恢复为各自默认设置。"
-                                : $"已将当前会话所有成员模型切换为 `{modelVal}`（仅影响当前会话）。");
+                    var model = parts[^1].ToLowerInvariant() is "default" or "clear" ? "" : parts[^1];
+                    var sys = ModelNotice(target ?? members[0], directed, model);
+                    _db.ChangeModel(target?.Id, model, directed ? 1 : members.Count, sys);
+                    if (target != null) _acpDriver.CloseMemberSession(conversationId, target.Id, target.AgentId);
+                    else _acpDriver.CloseConversationSessions(conversationId);
+                    _bus.Publish(conversationId, "message_completed", sys);
+                    PublishMembers(conversationId);
                     return (true, sys.Content, sys);
                 }
             }
@@ -1292,7 +1263,6 @@ public sealed partial class GroupChatOrchestrator
         var resolvedAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, null, _db.GetAgent, out var sumProvErr, out _)
             ?? throw new InvalidOperationException(sumProvErr ?? "模型提供方配置异常。");
 
-        var msgs = _db.GetMessages(conversationId).Where(m => m.SenderType != "system").TakeLast(24).ToList();
         var workDir = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
         var diff = await _git.GetDiffSummaryAsync(workDir, !string.IsNullOrWhiteSpace(conv.BranchName));
 
@@ -1305,10 +1275,12 @@ public sealed partial class GroupChatOrchestrator
         });
         sb.AppendLine();
         sb.AppendLine("### 会话记录");
-        foreach (var m in msgs)
+        var excerpts = _db.ReadHistorySnapshot(conversationId,
+            history => SummaryExcerpts(history, long.MaxValue, null, 24).ToArray());
+        foreach (var (sender, text) in excerpts)
         {
-            var body = m.Content.Length > 800 ? m.Content[..800] + "..." : m.Content;
-            sb.AppendLine($"- **{m.SenderName}**: {body}");
+            var body = text.Length > 800 ? text[..800] + "..." : text;
+            sb.AppendLine($"- **{sender}**: {body}");
         }
         if (diff.IsGitRepo && !string.IsNullOrWhiteSpace(diff.StatusShort))
         {
@@ -1348,37 +1320,37 @@ public sealed partial class GroupChatOrchestrator
         return output.ToString().Trim();
     }
 
-    private ChatMessage InsertAndPublishSystem(string conversationId, string title, string content)
+    private ChatMessage ModelNotice(ConversationMember member, bool directed, string model)
     {
-        var sys = _db.InsertMessage(new ChatMessage
+        var room = member.ConversationId;
+        if (_db.LatestMessageId(room) == 0)
         {
-            ConversationId = conversationId,
-            SenderType = "system",
-            SenderName = title,
-            SenderColor = "#818CF8",
-            Content = content,
-            Status = MessageStatuses.Completed,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-        });
-        _bus.Publish(conversationId, "message_completed", sys);
-        return sys;
+            var who = directed ? $"本会话中 `@{member.EffectiveHandle}` 的" : "当前会话所有成员";
+            var change = model.Length == 0 ? "恢复为默认设置。" : $"切换为 `{model}`（仅影响当前会话）。";
+            return ChatMessage.Notice(room, "会话模型切换", $"已将{who}模型{change}");
+        }
+        var text = directed
+            ? ModelProviderRouting.ModelChangeText(ConversationKinds.Group, member, member.ModelOverride, model, _db.GetAgent)
+            : (model.Length == 0 ? "当前会话所有成员的模型已恢复为各自默认设置。" : $"当前会话所有成员的模型已更改为 {model}。");
+        return ChatMessage.Notice(room, "model_switch", text);
     }
 
-    private List<AttachmentRef> SelectHandoffAttachments(Conversation source, List<string>? ids)
+    private void InsertAndPublishSystem(string conversationId, string title, string content, string color = "#818CF8")
+    {
+        var message = _db.InsertMessage(ChatMessage.Notice(conversationId, title, content, color));
+        _bus.Publish(conversationId, "message_completed", message);
+    }
+
+    private List<AttachmentRef> SelectHandoffAttachments(Conversation source, List<string>? ids, long clearId)
     {
         if (ids is not { Count: > 0 }) return [];
         var pending = ids.ToHashSet(StringComparer.Ordinal);
         var selected = new List<AttachmentRef>();
-        foreach (var msg in _db.GetMessages(source.Id).Where(m => m.SenderType == "user"))
+        foreach (var payload in _db.UserAttachmentPayloads(source.Id, clearId))
         {
-            if (string.IsNullOrWhiteSpace(msg.AttachmentsJson)) continue;
-            try
-            {
-                var files = JsonSerializer.Deserialize<List<AttachmentRef>>(msg.AttachmentsJson, JsonOpts);
-                foreach (var file in files ?? [])
-                    if (pending.Remove(file.Id)) selected.Add(file);
-            }
-            catch (JsonException) { /* Legacy messages can contain an empty attachment field. */ }
+            foreach (var file in ReadHistoryItems<AttachmentRef>(payload))
+                if (pending.Remove(file.Id)) selected.Add(file);
+            if (pending.Count == 0) break;
         }
         if (pending.Count > 0) throw new InvalidOperationException("所选附件不在源会话中，请刷新后重试。");
         ValidateAndCollectAttachments(source, "", null, selected);
@@ -1395,7 +1367,8 @@ public sealed partial class GroupChatOrchestrator
             throw new InvalidOperationException("模型提供方不能作为接力目标智能体，请选择本地 CLI 智能体。");
         if (!targetAgent.Installed || !targetAgent.Enabled || !_drivers.ContainsKey(targetAgent.Driver))
             throw new InvalidOperationException("目标智能体不可用，请重新选择。");
-        var attachments = SelectHandoffAttachments(source, req.AttachmentIds);
+        var clearId = req.ClearId ?? _db.LatestBoundaryId(source.Id, clearOnly: true);
+        var attachments = SelectHandoffAttachments(source, req.AttachmentIds, clearId);
 
         var wtPath = string.Empty;
         var branch = string.Empty;
@@ -1431,6 +1404,8 @@ public sealed partial class GroupChatOrchestrator
                 var path = Path.IsPathFullyQualified(file.LocalPath) ? file.LocalPath : WorkspacePath.ResolveChild(root, file.LocalPath);
                 if (!File.Exists(path)) throw new InvalidOperationException($"目标工作区缺少附件 {file.FileName}，请重新选择。");
             }
+            if (clearId != _db.LatestBoundaryId(source.Id, clearOnly: true))
+                throw new InvalidOperationException("源会话已清空，请重新打开接力窗口。");
             _db.InsertConversation(newConv);
             _db.CopyRoomPermission(sourceConversationId, newId);
             await PopulateHandoffAsync(source, newConv, req, attachments);
@@ -1470,7 +1445,7 @@ public sealed partial class GroupChatOrchestrator
         {
             digest.AppendLine("**历史对话摘要**：");
             var pins = _db.GetPins(source.Id);
-            var history = _db.GetFreshContext(source.Id, 20);
+            var history = _db.GetFreshContext(source.Id, 20, trace: false);
             RestoreCompactContext(history, null, 0);
             foreach (var m in history)
             {
@@ -1509,7 +1484,8 @@ public sealed partial class GroupChatOrchestrator
             var plan = _db.GetRunProgress(id);
             if (plan == null || plan.TriggerId != triggerId || plan.Stages.Count == 0 || plan.Reason == "running")
                 throw new InvalidOperationException("待执行步骤已变化，请刷新后重试。");
-            var trigger = _db.GetMessage(triggerId) ?? throw new InvalidOperationException("原始消息已删除。");
+            var trigger = _db.GetRunTrigger(id, triggerId, plan.ParentId)
+                ?? throw new InvalidOperationException("原始任务或上一步回复已失效，请从当前会话重新发起。");
             var members = _db.GetMembers(id);
             if (plan.Stages.SelectMany(s => s).Any(target => !members.Any(m => m.Id == target && m.AgentEnabled && m.AgentInstalled)))
                 throw new InvalidOperationException("待执行成员不可用，请检查成员配置。");
@@ -1521,8 +1497,8 @@ public sealed partial class GroupChatOrchestrator
             {
                 if (conv.MaxAutoHops > 0)
                 {
-                    conv.MaxAutoHops += Math.Clamp(extraHops, 1, 20);
-                    _db.UpdateConversation(conv);
+                    conv.MaxAutoHops = (int)Math.Min(int.MaxValue, (long)conv.MaxAutoHops + Math.Clamp(extraHops, 1, 20));
+                    PatchConversation(id, new(null, null, conv.MaxAutoHops, null));
                 }
                 plan = plan with { StageGateApproved = plan.StageGateApproved || plan.Reason == "stage_approval", Detail = null };
             }
@@ -1544,7 +1520,7 @@ public sealed partial class GroupChatOrchestrator
                 plan = plan with { StageGateApproved = plan.StageGateApproved || plan.Reason == "stage_approval", Detail = null };
             }
 
-            _activeRunTasks[id] = Task.Run(() => RunConversationPipelineAsync(conv, trigger, cts, plan, maxWavesOverride, extraDirective));
+            _ = Task.Run(() => RunConversationPipelineAsync(conv, trigger, cts, plan, maxWavesOverride, extraDirective));
         }
         catch { EndRun(id, cts); throw; }
     }
@@ -1557,7 +1533,6 @@ public sealed partial class GroupChatOrchestrator
 
     private async Task RunConversationPipelineAsync(Conversation conv, ChatMessage triggerMsg, CancellationTokenSource cts, RunProgress? resume = null, int? maxWavesOverride = null, string? extraDirective = null)
     {
-        _bus.Publish(conv.Id, "room_status", new { running = true });
         var completedNormally = false;
         try
         {
@@ -1574,11 +1549,7 @@ public sealed partial class GroupChatOrchestrator
         catch (Exception ex) { InsertAndPublishSystem(conv.Id, "任务中断", ex.Message); }
         finally
         {
-            if (!completedNormally && _db.GetRunProgress(conv.Id) is { Reason: "running" } progress)
-                SaveProgress(conv.Id, progress with { Reason = cts.IsCancellationRequested ? "cancelled" : "failed" });
-            EndRun(conv.Id, cts);
-            var kickedNext = TryKickoffNextQueued(conv.Id, completedNormally);
-            if (completedNormally && !kickedNext && _notifyAsync is not null)
+            if (FinishTurn(conv.Id, cts, completedNormally) && _notifyAsync is not null)
             {
                 _ = _notifyAsync("ChorusCode · 协同执行完成", $"群聊「{conv.Title}」已完成本轮回复。", conv.Id);
             }
@@ -1594,7 +1565,9 @@ public sealed partial class GroupChatOrchestrator
         }
     }
 
-    private static Func<string, long, string, RunProgress> TrackStage(Conversation conv,
+    private delegate void StageCommit(string memberId, long messageId, string text, Action<RunProgress> persist);
+
+    private static StageCommit TrackStage(Conversation conv,
         List<ConversationMember> members, RunProgress start, bool returnToModerator)
     {
         var current = start.Stages[0];
@@ -1615,10 +1588,20 @@ public sealed partial class GroupChatOrchestrator
             return takeMax ? nonModStages.Max() : nonModStages.Min();
         }
 
-        // Called under the database write lock. Keep dispatch order independent of network completion order.
-        return (id, messageId, text) =>
+        // Only committed replies can advance a parallel stage. Parsing happens outside both locks.
+        return (id, messageId, text, persist) =>
         {
-            finished[id] = (messageId, GroupChatRouter.ResolveFollowUpPlan(conv, members, id, text, 0));
+            var plan = GroupChatRouter.ResolveFollowUpPlan(conv, members, id, text, 0);
+            lock (finished)
+            {
+                finished[id] = (messageId, plan);
+                try { persist(NextProgress()); }
+                catch { finished.Remove(id); throw; }
+            }
+        };
+
+        RunProgress NextProgress()
+        {
             var remaining = current.Where(member => !finished.ContainsKey(member)).ToList();
             var completed = current.Where(finished.ContainsKey).ToList();
             var currentHasModerator = current.Contains(moderator.Id, StringComparer.OrdinalIgnoreCase);
@@ -1667,7 +1650,7 @@ public sealed partial class GroupChatOrchestrator
                 LastWorkStage = lastWorkStage,
                 PendingModeratorSummary = pendingModeratorSummary
             };
-        };
+        }
     }
 
     private async Task<bool> RunWavesAsync(
@@ -1840,17 +1823,9 @@ public sealed partial class GroupChatOrchestrator
             }
             catch (Exception ex)
             {
-                var err = _db.InsertMessage(new ChatMessage
-                {
-                    ConversationId = conv.Id,
-                    SenderType = "system",
-                    SenderName = "委派失败",
-                    SenderColor = "#EF4444",
-                    Content = $"无法委派任务给 `@{d.AgentHandle}`：{ex.Message}",
-                    Status = MessageStatuses.Error,
-                    CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-                });
-                _bus.Publish(conv.Id, "message_completed", err);
+                var err = ChatMessage.Notice(conv.Id, "委派失败", $"无法委派任务给 `@{d.AgentHandle}`：{ex.Message}", "#EF4444");
+                err.Status = MessageStatuses.Error;
+                _bus.Publish(conv.Id, "message_completed", _db.InsertMessage(err));
             }
         }
     }
@@ -1865,64 +1840,53 @@ public sealed partial class GroupChatOrchestrator
         long parentMessageId,
         CancellationToken ct,
         bool temporaryProvider,
-        Func<string, long, string, RunProgress>? advance,
+        StageCommit? advance,
         RunProgress? progressSnapshot,
         string? extraSystemDirective,
         string? temporarySummary,
         MemberAttempt? compactAfter, bool rebuildSession)
     {
         var agent = _db.GetAgent(member.AgentId);
-        if (agent is not null && agent.Driver == AgentDriverType.OpenAiCompatible)
+        var reply = new ChatMessage
         {
-            var providerErrMsg = _db.InsertMessage(new ChatMessage
-            {
-                ConversationId = conv.Id,
-                SenderMemberId = member.Id,
-                SenderType = "agent",
-                SenderAgentId = member.AgentId,
-                SenderName = member.AgentName,
-                SenderColor = member.AgentColor,
-                Content = $"[不可用] 「{agent.Name}」是模型提供方，不能直接作为执行智能体；请将该角色切换为本地 CLI 智能体（如 Codex CLI、Claude Code、DeepSeek Harness 等），并在模型列表中选用此提供方的模型。",
-                Status = MessageStatuses.Error,
-                HopDepth = hopDepth,
-                ParentMessageId = parentMessageId,
-                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-            });
-            _bus.Publish(conv.Id, "message_completed", providerErrMsg);
+            ConversationId = conv.Id,
+            SenderMemberId = member.Id,
+            SenderType = "agent",
+            SenderAgentId = member.AgentId,
+            SenderName = member.AgentName,
+            SenderColor = member.AgentColor,
+            HopDepth = hopDepth,
+            ParentMessageId = parentMessageId
+        };
+
+        MemberAttempt? Unavailable(string reason)
+        {
+            reply.Content = reason;
+            reply.Status = MessageStatuses.Error;
+            reply.CreatedAt = DateTimeOffset.UtcNow.ToString("O");
+            _bus.Publish(conv.Id, "message_completed", _db.InsertMessage(reply));
             return null;
         }
+
+        if (agent?.Driver == AgentDriverType.OpenAiCompatible)
+            return Unavailable($"[不可用] 「{agent.Name}」是模型提供方，不能直接作为执行智能体；请将该角色切换为本地 CLI 智能体（如 Codex CLI、Claude Code、DeepSeek Harness 等），并在模型列表中选用此提供方的模型。");
         if (agent is null || !agent.Enabled || !agent.Installed || !_drivers.TryGetValue(agent.Driver, out var driver))
-        {
-            var errMsg = _db.InsertMessage(new ChatMessage
-            {
-                ConversationId = conv.Id,
-                SenderMemberId = member.Id,
-                SenderType = "agent",
-                SenderAgentId = member.AgentId,
-                SenderName = member.AgentName,
-                SenderColor = member.AgentColor,
-                Content = $"[不可用] {member.AgentName} 未安装、未启用或无对应驱动。",
-                Status = MessageStatuses.Error,
-                HopDepth = hopDepth,
-                ParentMessageId = parentMessageId,
-                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-            });
-            _bus.Publish(conv.Id, "message_completed", errMsg);
-            return null;
-        }
+            return Unavailable($"[不可用] {member.AgentName} 未安装、未启用或无对应驱动。");
 
         var pending = temporaryProvider ? null : _db.GetPendingTransfer(member.Id);
         var transfer = pending != null || temporaryProvider || rebuildSession;
         var hasSession = !string.IsNullOrWhiteSpace(member.ProviderSessionId);
         const int historyLimit = 32;
-        List<ChatMessage> deltaMessages;
-        if (transfer) deltaMessages = _db.GetMessages(conv.Id, limit: 1, newestFirst: true);
-        else if (hasSession) deltaMessages = _db.GetMessages(conv.Id, afterId: member.LastSeenMessageId, limit: historyLimit, newestFirst: true);
-        else deltaMessages = _db.GetFreshContext(conv.Id, historyLimit);
-        if (deltaMessages.Count == 0 || (!transfer && deltaMessages[^1].Id <= member.LastSeenMessageId))
-            return null;
-
-        var highestSeenBeforeTurn = deltaMessages[^1].Id;
+        List<ChatMessage> deltaMessages = [];
+        if (!transfer)
+        {
+            deltaMessages = hasSession
+                ? _db.ReadHistory(conv.Id, member.LastSeenMessageId, latest: historyLimit).Reverse().ToList()
+                : _db.GetFreshContext(conv.Id, historyLimit, trace: false);
+            if (deltaMessages.Count == 0 || deltaMessages[^1].Id <= member.LastSeenMessageId) return null;
+        }
+        var highestSeenBeforeTurn = transfer ? _db.LatestMessageId(conv.Id) : deltaMessages[^1].Id;
+        if (highestSeenBeforeTurn == 0) return null;
         var workDir = ExecutionDirectory(conv, member);
         var appSettings = _db.GetEffectiveSettings(conv.Id);
         var reworkCount = progressSnapshot?.ReworkCount ?? 0;
@@ -1947,13 +1911,22 @@ public sealed partial class GroupChatOrchestrator
                 // Long group relays can push the active instruction outside the recent window.
                 if ((fresh || triggerId > member.LastSeenMessageId) && messages.Count >= historyLimit &&
                     messages.All(m => m.Id != triggerId) && !messages.Any(m => IsMemoryBoundary(m) && m.Id > triggerId) &&
-                    _db.GetMessage(triggerId) is { SenderType: "user" } task && task.ConversationId == conv.Id)
+                    _db.GetRunTrigger(conv.Id, triggerId, parentMessageId) is { } task)
                 {
                     messages.Insert(messages.FindLastIndex(m => m.Id < triggerId) + 1, task);
                 }
                 var rules = fresh && appSettings.AutoInjectProjectRules ? _workspaceTools.LoadProjectRules(workDir, true).CombinedPrompt : "";
                 var pins = messages.Count > 1 ? _db.GetPins(conv.Id) : null;
-                return BuildMemberPrompt(conv, allMembers, member, messages, _promptExtensions, rules, freshSession: fresh,
+                // A relative file can have different contents in each member's worktree.
+                Dictionary<long, string>? extensions = null;
+                if (messages.Find(m => m.Id == triggerId && m.SenderType == "user") is { } source &&
+                    (source.AttachmentsJson != "[]" || FileTagRegex().IsMatch(source.Content)) &&
+                    _activeRuns.TryGetValue(conv.Id, out var run))
+                {
+                    var text = run.Attachments.GetOrAdd((triggerId, workDir), _ => RestoreTaskAttachments(workDir, source));
+                    if (text.Length != 0) extensions = new() { [triggerId] = text };
+                }
+                return BuildMemberPrompt(conv, allMembers, member, messages, extensions, rules, freshSession: fresh,
                     currentHop: hopDepth, maxAutoHops: conv.MaxAutoHops, reworkCount: reworkCount,
                     maxReworkLoops: appSettings.MaxReworkLoops, extraSystemDirective: extraSystemDirective,
                     pinnedIds: pins, activeUserId: triggerId);
@@ -1962,65 +1935,30 @@ public sealed partial class GroupChatOrchestrator
             prompt = Render(deltaMessages, fresh: !hasSession);
             if (!hasSession && member.LastSeenMessageId > 0) freshPrompt = prompt;
             else if (hasSession && agent.Driver is AgentDriverType.Acp or AgentDriverType.Claude)
-                freshPrompt = Render(_db.GetFreshContext(conv.Id, historyLimit), fresh: true);
+                freshPrompt = Render(_db.GetFreshContext(conv.Id, historyLimit, trace: false), fresh: true);
         }
         var effectiveAgent = ModelProviderRouting.ResolveEffectiveAgent(agent, member.ModelOverride, _db.GetAgent, out var providerError, out var modelUsed);
+        reply.SenderAgentId = agent.Id;
+        reply.SenderName = string.IsNullOrWhiteSpace(member.DisplayName) ? agent.Name : $"{member.DisplayName} ({agent.Name})";
+        reply.SenderColor = agent.Color;
         if (effectiveAgent is null || !string.IsNullOrEmpty(providerError))
-        {
-            var errMsg = _db.InsertMessage(new ChatMessage
-            {
-                ConversationId = conv.Id,
-                SenderMemberId = member.Id,
-                SenderType = "agent",
-                SenderAgentId = agent.Id,
-                SenderName = string.IsNullOrWhiteSpace(member.DisplayName) ? agent.Name : $"{member.DisplayName} ({agent.Name})",
-                SenderColor = agent.Color,
-                Content = $"[模型提供方配置异常] {providerError}",
-                Status = MessageStatuses.Error,
-                HopDepth = hopDepth,
-                ParentMessageId = parentMessageId,
-                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-            });
-            _bus.Publish(conv.Id, "message_completed", errMsg);
-            return null;
-        }
+            return Unavailable($"[模型提供方配置异常] {providerError}");
 
-        var senderName = string.IsNullOrWhiteSpace(member.DisplayName)
-            ? agent.Name
-            : $"{member.DisplayName} ({agent.Name})";
         var effectiveEffort = ReasoningEffortResolver.ResolveEffectiveRequestedEffort(
             appSettings, effectiveAgent, member.ReasoningEffortOverride);
-        var placeholder = _db.InsertMessage(new ChatMessage
-        {
-            ConversationId = conv.Id,
-            SenderMemberId = member.Id,
-            SenderType = "agent",
-            SenderAgentId = agent.Id,
-            SenderName = senderName,
-            SenderColor = agent.Color,
-            Status = MessageStatuses.Streaming,
-            HopDepth = hopDepth,
-            ParentMessageId = parentMessageId,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
-            ModelUsed = modelUsed,
-            ModelRoute = TranslationModelRoute(effectiveAgent, effectiveEffort)
-        });
+        reply.Status = MessageStatuses.Streaming;
+        reply.CreatedAt = DateTimeOffset.UtcNow.ToString("O");
+        reply.ModelUsed = modelUsed;
+        reply.ModelRoute = TranslationModelRoute(effectiveAgent, effectiveEffort);
+        var placeholder = _db.InsertMessage(reply);
         _bus.Publish(conv.Id, "message_started", placeholder);
 
-        var content = new StringBuilder();
         var runtimeId = temporaryProvider ? $"retry_{placeholder.Id}" : member.Id;
-        string? errText = null;
-        int inputTokens = 0;
-        int outputTokens = 0;
-        double costUsd = 0;
-        long? firstTokenMs = null;
-        bool costKnown = false;
-        bool estimated = true;
+        string? errText;
         var sw = Stopwatch.StartNew();
 
         var policy = appSettings.PermissionPolicy;
         var redaction = CredentialRedactor.For(effectiveAgent);
-        var textCarry = new StringBuilder();
         var trace = new MessageTrace(_bus, conv.Id, redaction);
         var trustedImages = ExtractTrustedUserImages(deltaMessages);
         var runReq = new AgentRunRequest(
@@ -2037,63 +1975,11 @@ public sealed partial class GroupChatOrchestrator
             Attachments: trustedImages
         );
 
-        var sawProcessSinceLastText = false;
         try
         {
-            await foreach (var rawEvent in driver.RunWithReasoningRetryAsync(runReq, () => _switching.ContainsKey(conv.Id)))
-            {
-                var evt = CredentialRedactor.Redact(rawEvent, redaction);
-                if (evt.Kind is AgentEventKind.Error or AgentEventKind.TurnCompleted)
-                {
-                    costKnown |= evt.CostUsd.HasValue;
-                    estimated = evt.UsageEstimated || !evt.InputTokens.HasValue || !evt.OutputTokens.HasValue;
-                }
-                switch (evt.Kind)
-                {
-                    case AgentEventKind.SessionStarted when !string.IsNullOrEmpty(evt.SessionId):
-                        if (!temporaryProvider) _db.UpdateMemberRuntime(member.Id, providerSessionId: evt.SessionId);
-                        break;
-                    case AgentEventKind.Phase when !string.IsNullOrEmpty(evt.Text):
-                        _bus.Publish(conv.Id, "agent_phase", new { messageId = placeholder.Id, phase = evt.Text });
-                        break;
-                    case AgentEventKind.TextDelta when !string.IsNullOrEmpty(evt.Text):
-                        firstTokenMs ??= sw.ElapsedMilliseconds;
-                        var textDelta = redaction.RedactDelta(evt.Text, textCarry);
-                        if (textDelta.Length > 0)
-                        {
-                            var needBreak = content.Length > 0 &&
-                                (sawProcessSinceLastText || effectiveAgent.Driver == AgentDriverType.Codex) &&
-                                content[^1] != '\n' &&
-                                !textDelta.StartsWith('\n');
-                            var sepLen = needBreak ? 2 : 0;
-                            var emitted = needBreak ? "\n\n" + textDelta : textDelta;
-                            sawProcessSinceLastText = false;
-                            var textStart = content.Length + sepLen;
-                            content.Append(emitted);
-                            trace.RecordText(textStart, textDelta.Length);
-                            _bus.Publish(conv.Id, "text_delta", new MessageDelta(placeholder.Id, emitted, SepLen: sepLen));
-                        }
-                        break;
-                    case AgentEventKind.ThinkingDelta:
-                    case AgentEventKind.ToolCall:
-                    case AgentEventKind.ToolResult:
-                        if (evt.Kind != AgentEventKind.ThinkingDelta || !string.IsNullOrEmpty(evt.Text))
-                            sawProcessSinceLastText = true;
-                        trace.Append(placeholder.Id, evt);
-                        break;
-                    case AgentEventKind.TurnCompleted:
-                        if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
-                        if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
-                        if (evt.OutputTokens.HasValue) outputTokens = evt.OutputTokens.Value;
-                        break;
-                    case AgentEventKind.Error:
-                        errText = evt.Text ?? "执行出错";
-                        if (evt.CostUsd.HasValue) costUsd = evt.CostUsd.Value;
-                        if (evt.InputTokens.HasValue) inputTokens = evt.InputTokens.Value;
-                        if (evt.OutputTokens.HasValue) outputTokens = evt.OutputTokens.Value;
-                        break;
-                }
-            }
+            errText = await trace.CollectAsync(placeholder.Id, driver, runReq, sw,
+                temporaryProvider ? null : session => _db.UpdateMemberRuntime(member.Id, providerSessionId: session),
+                () => _reservations.ContainsKey(conv.Id));
         }
         catch (OperationCanceledException)
         {
@@ -2104,10 +1990,7 @@ public sealed partial class GroupChatOrchestrator
             errText = redaction.Redact(ex.Message);
         }
 
-        sw.Stop();
-        FlushRedactedDelta(conv.Id, placeholder.Id, "text_delta", textCarry, content, redaction, trace);
-        trace.Flush(placeholder.Id);
-        var finalContent = content.ToString();
+        var finalContent = trace.Content;
         var status = ct.IsCancellationRequested ? MessageStatuses.Cancelled
             : errText is not null ? MessageStatuses.Error
             : MessageStatuses.Completed;
@@ -2120,40 +2003,49 @@ public sealed partial class GroupChatOrchestrator
             finalContent = (finalContent.Length > 0 ? finalContent + "\n\n" : "") + $"[错误] {errText}";
         else if (errText is not null && string.IsNullOrWhiteSpace(finalContent)) finalContent = $"[错误] {errText}";
 
-        if (estimated && inputTokens == 0) inputTokens = Math.Max(1, prompt.Length / 3);
-        if (estimated && outputTokens == 0 && content.Length > 0) outputTokens = Math.Max(1, content.Length / 3);
-
         var toolsJson = JsonSerializer.Serialize(trace.Tools, JsonOpts);
-        var blocksJson = trace.SerializeBlocks(finalContent, JsonOpts);
-        _db.UpdateMessage(placeholder.Id, finalContent, trace.Thinking, toolsJson, status, sw.ElapsedMilliseconds, inputTokens, outputTokens, costUsd,
-            status == MessageStatuses.Completed && advance != null ? () => advance(member.Id, placeholder.Id, finalContent) : null,
-            blocksJson: blocksJson);
-        if (temporaryProvider) _acpDriver.CloseMemberSession(conv.Id, runtimeId, agent.Id);
-        else _db.UpdateMemberRuntime(member.Id, lastSeenMessageId: Math.Max(highestSeenBeforeTurn, placeholder.Id));
-        if (pending != null && status == MessageStatuses.Completed) _db.CompleteTransfer(member.Id);
-        _db.TouchConversation(conv.Id);
+        var thinking = trace.Thinking;
+        void Persist(RunProgress? progress) => _db.UpdateMessage(placeholder.Id, finalContent, thinking, toolsJson,
+            status, sw.ElapsedMilliseconds, trace.InputTokens, trace.OutputTokens, trace.CostUsd,
+            progress == null ? null : () => progress, trace.SerializeBlocks(finalContent, JsonOpts));
 
+        try
+        {
+            if (status == MessageStatuses.Completed && advance != null)
+                advance(member.Id, placeholder.Id, finalContent, Persist);
+            else Persist(null);
+        }
+        catch (Exception ex) when (status == MessageStatuses.Completed && advance != null &&
+            ex is Microsoft.Data.Sqlite.SqliteException or InvalidOperationException)
+        {
+            // The message and progress transaction rolled back. Preserve the output without replaying work.
+            status = MessageStatuses.Error;
+            errText = "保存执行进度失败，已保留本次输出。";
+            finalContent += $"\n\n[错误] {errText}";
+            Persist(null);
+            var partial = _db.GetMessage(placeholder.Id)!;
+            _bus.Publish(conv.Id, "message_completed", partial);
+            _db.RecordUsage(partial, agent, trace.FirstTokenMs, trace.Estimated, trace.CostKnown, errText);
+            throw;
+        }
+        finally
+        {
+            if (temporaryProvider) _acpDriver.CloseMemberSession(conv.Id, runtimeId, agent.Id);
+        }
         var finalMsg = _db.GetMessage(placeholder.Id)!;
-        _db.RecordUsage(finalMsg, agent, firstTokenMs, estimated, costKnown, errText);
-        _bus.Publish(conv.Id, "message_completed", finalMsg);
+        try
+        {
+            _db.RecordUsage(finalMsg, agent, trace.FirstTokenMs, trace.Estimated, trace.CostKnown, errText);
+            if (!temporaryProvider) _db.UpdateMemberRuntime(member.Id, lastSeenMessageId: Math.Max(highestSeenBeforeTurn, placeholder.Id));
+            if (pending != null && status == MessageStatuses.Completed) _db.CompleteTransfer(member.Id);
+            _db.TouchConversation(conv.Id);
+        }
+        finally
+        {
+            // End the live trace even when a later bookkeeping write fails.
+            _bus.Publish(conv.Id, "message_completed", finalMsg);
+        }
         return new MemberAttempt(finalMsg, canReplay, hasSession ? null : prompt.Length, errText ?? "");
-    }
-
-    private void FlushRedactedDelta(
-        string conversationId,
-        long messageId,
-        string eventType,
-        StringBuilder carry,
-        StringBuilder target,
-        CredentialRedactionScope redaction,
-        MessageTrace? trace = null)
-    {
-        var delta = redaction.Flush(carry);
-        if (delta.Length == 0) return;
-        var start = target.Length;
-        target.Append(delta);
-        if (eventType == "text_delta") trace?.RecordText(start, delta.Length);
-        _bus.Publish(conversationId, eventType, new MessageDelta(messageId, delta));
     }
 
     public static string BuildMemberPrompt(
@@ -2345,8 +2237,8 @@ public sealed partial class GroupChatOrchestrator
         if (lastUser is null) return [];
         try
         {
-            var atts = JsonSerializer.Deserialize<List<AttachmentRef>>(lastUser.AttachmentsJson, JsonOpts);
-            if (atts is null || atts.Count == 0) return [];
+            var atts = ReadHistoryItems<AttachmentRef>(lastUser.AttachmentsJson);
+            if (atts.Count == 0) return [];
             var result = new List<AttachmentRef>();
             foreach (var att in atts)
             {
@@ -2369,50 +2261,19 @@ public sealed partial class GroupChatOrchestrator
 
     private static string SummarizeToolCallsForContext(string toolCallsJson)
     {
-        try
-        {
-            var entries = JsonSerializer.Deserialize<List<ToolCallEntry>>(toolCallsJson, JsonOpts);
-            if (entries is null || entries.Count == 0) return string.Empty;
-            var touchedFiles = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in entries)
+        var entries = ReadHistoryItems<ToolCallEntry>(toolCallsJson);
+        if (entries.Count == 0) return string.Empty;
+        var files = entries.Where(entry =>
             {
-                var n = (t.Name ?? string.Empty).ToLowerInvariant();
-                if (!(n.Contains("file_change") || n.Contains("edit") || n.Contains("write") || n.Contains("patch")))
-                    continue;
-                if (string.IsNullOrWhiteSpace(t.Input)) continue;
-                try
-                {
-                    using var doc = JsonDocument.Parse(t.Input);
-                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var el in doc.RootElement.EnumerateArray())
-                        {
-                            var p = el.TryGetProperty("path", out var pp) ? pp.GetString() : null;
-                            if (!string.IsNullOrWhiteSpace(p) && seen.Add(p)) touchedFiles.Add(Path.GetFileName(p));
-                        }
-                    }
-                    else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var key in new[] { "path", "file_path", "filePath", "target_file", "TargetFile" })
-                        {
-                            if (doc.RootElement.TryGetProperty(key, out var vp) && vp.ValueKind == JsonValueKind.String)
-                            {
-                                var p = vp.GetString();
-                                if (!string.IsNullOrWhiteSpace(p) && seen.Add(p)) touchedFiles.Add(Path.GetFileName(p));
-                            }
-                        }
-                    }
-                }
-                catch { }
-                if (touchedFiles.Count >= 6) break;
-            }
-            var fileNote = touchedFiles.Count > 0 ? $"；涉及修改文件: {string.Join(", ", touchedFiles)}" : "";
-            return $"[期间工具摘要: 共执行 {entries.Count} 次工具调用{fileNote}]";
-        }
-        catch
-        {
-            return string.Empty;
-        }
+                var name = MemoryToolName(entry).ToLowerInvariant();
+                return name.Contains("file_change") || name.Contains("edit") || name.Contains("write") || name.Contains("patch");
+            })
+            .SelectMany(entry => ExtractInputPaths(entry.Input))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(6)
+            .Select(path => Path.GetFileName(path))
+            .ToList();
+        var note = files.Count > 0 ? $"；涉及修改文件: {string.Join(", ", files)}" : "";
+        return $"[期间工具摘要: 共执行 {entries.Count} 次工具调用{note}]";
     }
 }

@@ -15,7 +15,28 @@ public class OpenAiCompatibleDriverTests
     [InlineData("text/event-stream", "data: [DONE]\n\n")]
     [InlineData("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")]
     [InlineData("text/event-stream", "data: {\"error\":{\"message\":\"upstream failed\"}}\n\ndata: [DONE]\n\n")]
+    [InlineData("text/event-stream", "event: error\ndata: {\"message\":\"upstream failed\"}\n\n")]
+    [InlineData("text/event-stream", "data: {\"error\":\"string failure\"}\n\n")]
     public async Task InvalidRelayResponseCannotFinishSuccessfully(string type, string value)
+    {
+        var events = await RelayEvents(type, value);
+        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Contains("relay-model", Assert.Single(events, e => e.Kind == AgentEventKind.Error).Text);
+    }
+
+    [Theory]
+    [InlineData("event: error\n\n", "\n\n")]
+    [InlineData("", "\n")]
+    public async Task AcceptsEmptyEventAndAdjacentJsonFrames(string prefix, string separator)
+    {
+        var data = string.Join(separator, "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}", "data: [DONE]");
+        var events = await RelayEvents("text/event-stream", prefix + data);
+        Assert.Equal("AB", string.Concat(events.Where(e => e.Kind == AgentEventKind.TextDelta).Select(e => e.Text)));
+        Assert.Equal(AgentEventKind.TurnCompleted, events[^1].Kind);
+    }
+
+    private static async Task<List<AgentStreamEvent>> RelayEvents(string type, string value)
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -32,8 +53,7 @@ public class OpenAiCompatibleDriverTests
             .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token))
             .ToListAsync();
         await server;
-        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.TurnCompleted);
-        Assert.Contains("relay-model", Assert.Single(events, e => e.Kind == AgentEventKind.Error).Text);
+        return events;
     }
 
     [Fact]
@@ -211,6 +231,169 @@ public class OpenAiCompatibleDriverTests
         {
             if (File.Exists(tempImg)) File.Delete(tempImg);
         }
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_MultilineSseRedactsSplitSecretsAndReadsUsageAfterFinishWithoutDone()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var secret = "top" + "secret-42-value";
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            await ReadHttpBodyAsync(stream);
+            var sse =
+                "data: {\"choices\":[{\"delta\":\n" +
+                "data: {\"content\":\"prefix " + secret[..3] + "\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"content\":\"" + secret[3..] + " suffix\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":\"77\",\"completion_tokens\":19}}";
+            await WriteHttpResponseAsync(stream, "200 OK", "text/event-stream", sse);
+        });
+
+        var agent = CreateTestAgent(port, "relay-model");
+        agent.CustomApiKey = secret;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token))
+            .ToListAsync();
+        await server;
+
+        Assert.Equal("prefix [redacted credential:CUSTOM_API_KEY] suffix",
+            string.Concat(events.Where(e => e.Kind == AgentEventKind.TextDelta).Select(e => e.Text)));
+        var done = Assert.Single(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Equal(77, done.InputTokens);
+        Assert.Equal(19, done.OutputTokens);
+        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.Error);
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_PrettyJsonWithTextPartsAndNonJsonContentTypeCompletes()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            await ReadHttpBodyAsync(stream);
+            const string json = """
+                {
+                  "choices": [
+                    {
+                      "message": {
+                        "content": [
+                          { "type": "text", "text": "part1" },
+                          { "type": "text", "text": " part2" }
+                        ]
+                      }
+                    }
+                  ],
+                  "usage": { "input_tokens": 31, "output_tokens": 12 }
+                }
+                """;
+            await WriteHttpResponseAsync(stream, "200 OK", "text/plain; charset=utf-8", json);
+        });
+
+        var agent = CreateTestAgent(port, "relay-model");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, timeout.Token))
+            .ToListAsync();
+        await server;
+
+        Assert.Equal("part1 part2",
+            string.Concat(events.Where(e => e.Kind == AgentEventKind.TextDelta).Select(e => e.Text)));
+        var done = Assert.Single(events, e => e.Kind == AgentEventKind.TurnCompleted);
+        Assert.Equal(31, done.InputTokens);
+        Assert.Equal(12, done.OutputTokens);
+        Assert.Equal(AgentEventKind.TurnCompleted, events[^1].Kind);
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_CancellationDuringStreamReturnsCancelledErrorWithoutThrowing()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var clientCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            await ReadHttpBodyAsync(stream);
+            var header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            var first = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"started\"}}]}\n\n");
+            await stream.WriteAsync(header, CancellationToken.None);
+            await stream.WriteAsync(first, CancellationToken.None);
+            await stream.FlushAsync(CancellationToken.None);
+            try { await Task.Delay(TimeSpan.FromSeconds(10), clientCts.Token); }
+            catch (OperationCanceledException) { }
+        });
+
+        var agent = CreateTestAgent(port, "relay-model");
+        var events = new List<AgentStreamEvent>();
+        await foreach (var evt in new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, clientCts.Token)))
+        {
+            events.Add(evt);
+            if (evt.Kind == AgentEventKind.TextDelta) clientCts.Cancel();
+        }
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Contains(events, e => e.Kind == AgentEventKind.TextDelta && e.Text == "started");
+        var error = Assert.Single(events, e => e.Kind == AgentEventKind.Error);
+        Assert.Equal("已取消执行。", error.Text);
+        Assert.Equal(AgentEventKind.Error, events[^1].Kind);
+        Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.TurnCompleted);
+    }
+
+    [Fact]
+    public async Task RunTurnAsync_PreCancelledTokenEmitsCancelledError()
+    {
+        var agent = CreateTestAgent(1, "relay-model");
+        var events = await new OpenAiCompatibleDriver()
+            .RunTurnAsync(new AgentRunRequest("test", agent, "prompt", ".", null, new CancellationToken(canceled: true)))
+            .ToListAsync();
+
+        var error = Assert.Single(events);
+        Assert.Equal(AgentEventKind.Error, error.Kind);
+        Assert.Equal("已取消执行。", error.Text);
+    }
+
+    [Fact]
+    public async Task TestConnectionAsync_CancellationDuringStreamStillThrowsCancellation()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var clientCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var flushed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            await ReadHttpBodyAsync(stream);
+            var header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            var first = Encoding.UTF8.GetBytes("data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n");
+            await stream.WriteAsync(header, CancellationToken.None);
+            await stream.WriteAsync(first, CancellationToken.None);
+            await stream.FlushAsync(CancellationToken.None);
+            flushed.TrySetResult();
+            try { await Task.Delay(TimeSpan.FromSeconds(10), clientCts.Token); }
+            catch (OperationCanceledException) { }
+        });
+
+        var probe = OpenAiCompatibleDriver.TestConnectionAsync(CreateTestAgent(port, "relay-model"), "relay-model", clientCts.Token);
+        await flushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50, clientCts.Token);
+        clientCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => probe);
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     private static AgentConfig CreateTestAgent(int port, string model) => new()

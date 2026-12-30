@@ -23,9 +23,11 @@ def install_module(page):
                 loadTeamIntoEditor, collectRoleSlotsFrom, renderHeroState, openCreateModal,
                 applyTeamPreset, renderMembersPane, pendingMemberFields, applyPopupChoice,
                 renderAttachmentStrips, selectConversation, loadStartup, renderTimeline,
-                renderActiveConversation, openTeamsModal, loadPresets, getTerminalSession,
+                renderActiveConversation, refreshActiveConversation, openTeamsModal, loadPresets, getTerminalSession,
                 runTerminalCommand, renderTerminalSession, renderMessageCard, openSummaryModal,
                 showConfirmDialog, renderConversationLists, loadMessagePage, runCliInstallStream,
+                collapsedWorkspaces, addWorkspaceToSidebar, removeWorkspaceFromSidebar, applyWorkspaceSelection,
+                switchComposer, persistComposerSession,
                 renderAgentSelects, getExecutableAgents, buildAgentModelOptionsHtml, renderAgentManagerList,
                 switchSettingsTab, renderMembersPaneFromList, renderUpdateState, checkAppUpdates});
               Object.defineProperty(window, 'api', {get: () => api, set: fn => { api = fn; }});

@@ -1,5 +1,6 @@
 """Verify Teams Manager modal layout, independent pane scrolling, and duplicate UX."""
 
+import json
 import re
 from pathlib import Path
 
@@ -128,6 +129,7 @@ def install_fixture(page: Page) -> None:
             }
           ];
 
+          const initialPresets = JSON.parse(JSON.stringify(window.fixturePresets));
           window.fixtureCalls = [];
           let nextCustomIdx = 10;
           api = async (url, options = {}) => {
@@ -173,6 +175,16 @@ def install_fixture(page: Page) -> None:
             if (url.startsWith('/api/presets/') && method === 'DELETE') {
               const id = decodeURIComponent(url.slice('/api/presets/'.length));
               window.fixturePresets = window.fixturePresets.filter((p) => p.id !== id);
+              return null;
+            }
+            if (url.startsWith('/api/presets/') && url.endsWith('/reset') && method === 'POST') {
+              const id = decodeURIComponent(url.slice('/api/presets/'.length, -'/reset'.length));
+              const original = initialPresets.find((p) => p.id === id);
+              const idx = window.fixturePresets.findIndex((p) => p.id === id);
+              if (original && idx >= 0) {
+                window.fixturePresets[idx] = JSON.parse(JSON.stringify(original));
+                return JSON.parse(JSON.stringify(original));
+              }
               return null;
             }
             return {};
@@ -368,6 +380,11 @@ def verify_builtin_role_catalog_dropdown_and_prompts(page: Page) -> None:
     assert collected[3]["roleKey"] == "qa"
     assert collected[3]["roleTitle"] == "测试验证"
     assert collected[3]["handle"] == "qa"
+    slots.nth(3).locator('[data-slot-up]').click()
+    assert slots.nth(2).locator('[data-slot-role]').input_value() == "qa"
+    expect(slots.nth(2).locator('[data-slot-up]')).to_be_focused()
+    slots.nth(2).locator('[data-slot-down]').click()
+    expect(slots.nth(3).locator('[data-slot-up]')).to_be_focused()
 
 
 def verify_relay_control_bar_and_stage_approval_toggle(page: Page) -> None:
@@ -488,10 +505,10 @@ def verify_workspace_categories_and_drag_drop(page: Page) -> None:
           state.conversations = [];
           const prevApi = api;
           api = async (url, options = {}) => {
-            if (url === '/api/settings' && options.method === 'PUT') {
+            if (url === '/api/settings' && options.method === 'PATCH') {
               const body = JSON.parse(options.body);
-              window.fixtureCalls.push({ url, method: 'PUT', body });
-              return body;
+              window.fixtureCalls.push({ url, method: 'PATCH', body });
+              return { ...state.settings, ...body };
             }
             return prevApi(url, options);
           };
@@ -563,6 +580,272 @@ def verify_workspace_categories_and_drag_drop(page: Page) -> None:
     expect(tree.locator(f'.ws-cat-group[data-ws-cat-id="{custom_id}"]')).to_have_count(0)
     assert default_cat.locator('.ws-folder-group[data-ws-group="C:/repo/Beta"]').count() == 1
 
+    page.evaluate("""() => {
+        const save = api;
+        api = async (url, opts) => {
+            if (url !== '/api/settings') return save(url, opts);
+            api = save;
+            throw new Error('test write failed');
+        };
+    }""")
+    page.locator("#btnAddWsCategory").click()
+    page.locator("#wsCatCreateInput").fill("待重试")
+    page.locator("#btnConfirmWsCatCreate").click()
+    expect(tree.locator(".ws-cat-name").filter(has_text="待重试")).to_have_count(0)
+    expect(page.locator("#wsCatCreateInput")).to_have_value("待重试")
+    page.locator("#btnConfirmWsCatCreate").click()
+    expect(tree.locator(".ws-cat-name").filter(has_text="待重试")).to_have_count(1)
+    failures = page.evaluate("""async () => {
+        const save = api;
+        const snapshot = () => JSON.stringify([state.settings, state.heroWorkspace, [...collapsedWorkspaces]]);
+        const before = snapshot();
+        api = async () => { throw new Error('test write failed'); };
+        await addWorkspaceToSidebar('C:/repo/Gamma');
+        const add = before === snapshot();
+        await removeWorkspaceFromSidebar('C:/repo/Alpha');
+        const remove = before === snapshot();
+        await applyWorkspaceSelection('C:/repo/Delta', 'hero');
+        const select = before === snapshot();
+        await document.getElementById('btnToggleAllWorkspaces').onclick();
+        api = save;
+        return {add, remove, select, toggle: before === snapshot()};
+    }""")
+    assert all(failures.values()), failures
+    workspaces = page.evaluate("""async () => {
+        await Promise.all(['Gamma', 'Delta'].map(name => addWorkspaceToSidebar('C:/repo/' + name)));
+        await removeWorkspaceFromSidebar('c:/repo/ALPHA');
+        return [state.settings.recentWorkspaces, state.settings.defaultWorkspace, state.heroWorkspace];
+    }""")
+    assert workspaces == [['C:/repo/Delta', 'C:/repo/Gamma', 'C:/repo/Beta'], 'C:/repo/Beta', 'C:/repo/Beta'], workspaces
+
+
+def verify_team_save_guard_and_slot_binding_idempotence(page: Page) -> None:
+    install_fixture(page)
+    page_errors = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    page.evaluate("() => { bindEvents(); bindModalFocus(); bindModalFocus(); }")
+    page.evaluate("openTeamsModal('team_moderator_core')")
+
+    slots = page.locator("#teamMembersEditor .team-role-slot")
+    slots.nth(2).locator("[data-slot-up]").click()
+    assert page.evaluate("collectRoleSlotsFrom(document.getElementById('teamMembersEditor'), 'team').map(r => r.roleKey)") == [
+        "lead", "coder", "architect"
+    ]
+    expect(slots.nth(1).locator("[data-slot-up]")).to_be_focused()
+
+    page.evaluate("loadTeamIntoEditor(state.presets.find(t => t.id === 'team_moderator_core'), false)")
+    page.evaluate("document.getElementById('btnNewTeamForm').onclick()")
+    page.locator("#teamEditName").fill("并发保护团队")
+    attempts = page.evaluate(
+        """() => {
+          const realApi = api;
+          const gate = new Promise(resolve => { window.releaseTeamSave = resolve; });
+          window.postAttempts = [];
+          api = (url, options = {}) => {
+            if (url === '/api/presets' && options.method === 'POST') {
+              window.postAttempts.push({ method: options.method, body: options.body });
+              return gate.then(() => realApi(url, options));
+            }
+            return realApi(url, options);
+          };
+          window.saveRun1 = document.getElementById('btnSaveTeam').onclick();
+          window.saveRun2 = document.getElementById('btnSaveTeam').onclick();
+          return window.postAttempts.length;
+        }"""
+    )
+    assert attempts == 1
+    expect(page.locator("#btnSaveTeam")).to_be_disabled()
+
+    page.locator("#teamEditDesc").fill("保存期间补充说明")
+    page.evaluate("async () => { window.releaseTeamSave(); await window.saveRun1; }")
+    assert page.evaluate("state.teamEditorDirty") is True
+    assert page.evaluate("state.editingTeamId") is not None
+    expect(page.locator("#btnSaveTeam")).to_be_enabled()
+    post = page.evaluate("window.postAttempts[0]")
+    assert post["method"] == "POST"
+    body = page.evaluate("body => JSON.parse(body)", post["body"])
+    assert body["name"] == "并发保护团队" and len(body["roles"]) >= 1
+
+    page.evaluate("document.getElementById('btnSaveTeam').onclick()")
+    page.wait_for_function("!state.teamEditorDirty")
+    last_put = page.evaluate("window.fixtureCalls.filter(c => c.method === 'PUT').at(-1)")
+    assert last_put["body"]["description"] == "保存期间补充说明", last_put
+    assert page_errors == [], page_errors
+
+
+def verify_team_reset_preserves_unrelated_dirty_editor(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("openTeamsModal('team_moderator_core')")
+    page.evaluate(
+        """() => {
+          window.resetBodies = [];
+          const base = api;
+          api = (url, options = {}) => {
+            if (url.endsWith('/reset')) window.resetBodies.push(options.body);
+            return base(url, options);
+          };
+        }"""
+    )
+    page.locator("#teamEditName").fill("当前未保存团队名")
+    page.locator('[data-team-reset="team_mention_full"]').click()
+    expect(page.locator("#toastHost")).to_contain_text("已恢复该内置团队的默认配置")
+    assert page.evaluate("state.editingTeamId") == "team_moderator_core"
+    assert page.evaluate("state.teamEditorDirty") is True
+    expect(page.locator("#teamEditName")).to_have_value("当前未保存团队名")
+    expect(page.locator("#modalConfirm")).to_be_hidden()
+
+    page.evaluate(
+        """() => {
+          document.getElementById('toastHost').replaceChildren();
+          window.fixturePresets.find(t => t.id === 'team_moderator_core').name = '临时改名';
+          loadTeamIntoEditor(state.presets.find(t => t.id === 'team_moderator_core'), false);
+        }"""
+    )
+    page.locator('[data-team-reset="team_moderator_core"]').click()
+    expect(page.locator("#toastHost")).to_contain_text("已恢复该内置团队的默认配置")
+    expect(page.locator("#teamEditName")).to_have_value("敏捷交付团队（主持人调度）")
+    assert page.evaluate("state.teamEditorDirty") is False
+    assert page.evaluate("window.resetBodies.length === 2 && window.resetBodies.every(v => v === undefined)") is True
+
+
+def verify_member_draft_editing_keeps_focus_and_clicks(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("async () => { await loadPresets(); renderHeroState(); }")
+    page.locator('[data-hero-team="team_mention_full"]').click()
+    page.evaluate(
+        """() => {
+          document.getElementById('appShell').classList.remove('drawer-collapsed');
+          for (let el = document.getElementById('memberList'); el && el !== document.body; el = el.parentElement) {
+            el.hidden = false;
+            el.style.display = '';
+          }
+        }"""
+    )
+
+    name = page.locator('[data-draft-name-idx="0"]')
+    expect(name).to_be_visible()
+    name.fill("首席架构")
+    name.press("Tab")
+    assert page.evaluate("document.activeElement?.dataset?.draftHandleIdx") == "0"
+    assert page.evaluate("state.draftRoom.members[0].displayName") == "首席架构"
+    expect(page.locator("#groupBannerRoster .group-roster-pill").first).to_have_attribute("data-roster-name", "首席架构")
+    expect(page.locator("#timeline .group-welcome-role").first).to_contain_text("首席架构")
+
+    page.locator('[data-draft-handle-idx="0"]').fill("qa")
+    assert page.evaluate("state.draftRoom.members[0].memberHandle") == "lead"
+    page.locator('[data-draft-mod-idx="1"]').click()
+    assert page.evaluate("state.draftRoom.members[0].memberHandle") == "qa-2"
+    assert page.evaluate("state.draftRoom.members[1].isModerator") is True
+    assert page.evaluate("state.draftRoom.members.filter(m => m.isModerator).length") == 1
+    assert page.evaluate("document.activeElement?.dataset?.draftModIdx") == "1"
+    expect(page.locator('[data-draft-handle-idx="0"]')).to_have_value("qa-2")
+    expect(page.locator("#timeline .group-welcome-role").first).to_contain_text("@qa-2")
+
+    agent_trigger = page.locator('#memberList .cselect-wrap:has([data-draft-agent-idx="1"]) .cselect-trigger')
+    agent_trigger.click()
+    page.locator('.cselect-menu [role="option"]').filter(has_text="Antigravity").first.click()
+    expect(agent_trigger).to_be_focused()
+    expect(page.locator('[data-draft-model-idx="1"]')).to_have_value("")
+    assert page.evaluate("state.draftRoom.members[1].agentId") == "agy"
+
+    model_trigger = page.locator('#memberList .cselect-wrap:has([data-draft-model-idx="1"]) .cselect-trigger')
+    model_trigger.click()
+    page.get_by_role("option", name="Gemini 4 Neon (High)", exact=True).click()
+    expect(model_trigger).to_be_focused()
+    assert page.evaluate("state.draftRoom.members[1].modelOverride") == "gemini-4"
+
+    role_state = page.evaluate(
+        """() => {
+          const role = document.querySelector('[data-draft-role-idx="0"]');
+          role.focus();
+          role.value = '只负责架构决策';
+          role.dispatchEvent(new Event('change', { bubbles: true }));
+          return { focused: document.activeElement === role, value: state.draftRoom.members[0].rolePrompt };
+        }"""
+    )
+    assert role_state == {"focused": True, "value": "只负责架构决策"}, role_state
+
+    page.evaluate("() => { state.detail = null; state.draftRoom = null; renderMembersPane(); }")
+    assert page.locator("#memberList .member-card").count() == 0
+    expect(page.locator("#memberList")).to_contain_text("暂无成员")
+
+
+def verify_post_json_options_and_keyboard_dedup(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("async () => { await loadPresets(); bindEvents(); bindModalFocus(); bindModalFocus(); }")
+    page.evaluate(
+        """() => {
+          for (let el = document.getElementById('teamQuickList'); el && el !== document.body; el = el.parentElement) {
+            el.hidden = false;
+            el.style.display = '';
+          }
+          window.memberRenders = 0;
+          new MutationObserver(records => { window.memberRenders += records.length; })
+            .observe(document.getElementById('memberList'), { childList: true });
+        }"""
+    )
+    outer = page.locator("#teamQuickList .team-quick-item").first
+    expect(outer).to_be_visible()
+    outer.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(30)
+    assert page.evaluate("window.memberRenders") == 1
+
+    page.evaluate("window.memberRenders = 0")
+    inner = outer.locator("button").first
+    inner.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(30)
+    assert page.evaluate("window.memberRenders") == 1
+
+    nav_result = page.evaluate(
+        """() => {
+          const wrap = document.createElement('div');
+          wrap.className = 'conv-item-main';
+          wrap.style.cssText = 'position:fixed;left:8px;top:8px;z-index:9999;';
+          const button = document.createElement('button');
+          button.id = 'fixtureNavInnerBtn';
+          button.type = 'button';
+          button.textContent = '内部操作';
+          wrap.appendChild(button);
+          document.body.appendChild(wrap);
+          window.directWrapClicks = 0;
+          window.innerButtonClicks = 0;
+          wrap.addEventListener('click', event => { if (event.target === wrap) window.directWrapClicks++; });
+          button.addEventListener('click', () => { window.innerButtonClicks++; });
+          button.focus();
+          return document.activeElement === button;
+        }"""
+    )
+    assert nav_result is True
+    page.keyboard.press("Enter")
+    assert page.evaluate("[window.directWrapClicks, window.innerButtonClicks]") == [0, 1]
+
+    page.evaluate(
+        """() => {
+          state.activeId = 'room';
+          state.draftRoom = null;
+          document.getElementById('modalSummary').hidden = false;
+          window.summaryCall = null;
+          api = async (url, options = {}) => {
+            window.summaryCall = {
+              url,
+              method: options.method,
+              body: options.body,
+              signalOk: options.signal instanceof AbortSignal && !options.signal.aborted
+            };
+            return { content: '合成总结完成' };
+          };
+          document.getElementById('btnRunSummarize').click();
+        }"""
+    )
+    page.wait_for_function("document.getElementById('summaryOutput').value === '合成总结完成'")
+    call = page.evaluate("window.summaryCall")
+    assert call["url"] == "/api/conversations/room/summarize"
+    assert call["method"] == "POST" and call["signalOk"] is True
+    expected_format = page.locator("#summaryFormatSelect").input_value()
+    assert json.loads(call["body"]) == {"format": expected_format}
+
 
 def main() -> None:
     tests = [
@@ -572,6 +855,10 @@ def main() -> None:
         verify_builtin_role_catalog_dropdown_and_prompts,
         verify_relay_control_bar_and_stage_approval_toggle,
         verify_workspace_categories_and_drag_drop,
+        verify_team_save_guard_and_slot_binding_idempotence,
+        verify_team_reset_preserves_unrelated_dirty_editor,
+        verify_member_draft_editing_keeps_focus_and_clicks,
+        verify_post_json_options_and_keyboard_dedup,
     ]
     failures = []
     with sync_playwright() as playwright:

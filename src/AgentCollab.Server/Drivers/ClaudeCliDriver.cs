@@ -1,13 +1,11 @@
-using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AgentCollab.Server.Models;
 
 namespace AgentCollab.Server.Drivers;
 
 /// <summary>
-/// Runs Claude Code CLI (`claude -p --output-format stream-json --verbose --include-partial-messages`)
-/// with stdin prompting and multi-turn `--resume` session continuity.
+/// Runs Claude Code CLI (claude -p --output-format stream-json --verbose --include-partial-messages)
+/// with stdin prompting and multi-turn --resume session continuity.
 /// </summary>
 public sealed class ClaudeCliDriver : IAgentDriver
 {
@@ -15,148 +13,73 @@ public sealed class ClaudeCliDriver : IAgentDriver
 
     public async IAsyncEnumerable<AgentStreamEvent> RunTurnAsync(AgentRunRequest request)
     {
-        await foreach (var attempt in RunAttemptAsync(request, request.ProviderSessionId, request.Prompt))
-        {
-            if (attempt.ConversationMissing)
-            {
-                if (request.CancellationToken.IsCancellationRequested ||
-                    string.IsNullOrWhiteSpace(request.ProviderSessionId) ||
-                    string.IsNullOrWhiteSpace(request.FreshSessionPrompt))
-                {
-                    yield return new AgentStreamEvent(AgentEventKind.Error,
-                        Text: "Claude 原生会话已失效；请重试以使用对话历史创建新会话。");
-                    yield break;
-                }
+        var parser = new ClaudeParser();
+        await foreach (var evt in RunAttemptAsync(request, request.ProviderSessionId, request.Prompt, parser))
+            yield return evt;
 
-                await foreach (var recovered in RunAttemptAsync(request, null, request.FreshSessionPrompt))
-                    yield return recovered.Event!;
-                yield break;
-            }
-            yield return attempt.Event!;
+        if (!parser.ConversationMissing)
+            yield break;
+
+        if (request.CancellationToken.IsCancellationRequested ||
+            string.IsNullOrWhiteSpace(request.FreshSessionPrompt))
+        {
+            yield return new AgentStreamEvent(AgentEventKind.Error,
+                Text: "Claude 原生会话已失效；请重试以使用对话历史创建新会话。");
+            yield break;
         }
+
+        await foreach (var evt in RunAttemptAsync(request, null, request.FreshSessionPrompt, new ClaudeParser()))
+            yield return evt;
     }
 
-    private sealed record ClaudeAttemptEvent(AgentStreamEvent? Event, bool ConversationMissing = false);
-
-    private static async IAsyncEnumerable<ClaudeAttemptEvent> RunAttemptAsync(
-        AgentRunRequest request, string? providerSessionId, string prompt)
+    private static async IAsyncEnumerable<AgentStreamEvent> RunAttemptAsync(
+        AgentRunRequest request,
+        string? providerSessionId,
+        string prompt,
+        ClaudeParser parser)
     {
-        var exe = CliProcessHelper.ResolveWindowsLaunch(request.Agent.CommandPath, request.Agent.CommandArgs);
         var attemptRequest = request with { ProviderSessionId = providerSessionId };
-        var args = BuildArgs(attemptRequest);
-        var env = CliProcessHelper.BuildAgentEnvironment(request.Agent);
-        var psi = CliProcessHelper.CreateStartInfo(exe, args, request.WorkingDirectory, redirectStdin: true, extraEnv: env);
+        var isResume = !string.IsNullOrWhiteSpace(providerSessionId);
+        List<AgentStreamEvent>? deferredErrors = null;
 
-        using var proc = Process.Start(psi);
-        if (proc is null)
+        await foreach (var evt in CliProcessHelper.RunStreamAsync(attemptRequest, BuildArgs(attemptRequest), "Claude CLI", prompt, parser))
         {
-            yield return new ClaudeAttemptEvent(new AgentStreamEvent(AgentEventKind.Error, Text: "无法启动 Claude CLI 进程。"));
+            if (isResume && evt.Kind == AgentEventKind.Error)
+                (deferredErrors ??= []).Add(evt);
+            else
+                yield return evt;
+        }
+
+        // Only replay a rejected session before any user-visible text or tool side effects were emitted.
+        // Holding Error events until process exit lets us recover without leaking the first attempt's error.
+        if (isResume && !parser.SawTextOrTool &&
+            (ContainsMissingSession(parser.Stderr) || deferredErrors?.Any(e => ContainsMissingSession(e.Text)) == true))
+        {
+            parser.ConversationMissing = true;
             yield break;
         }
 
-        using var reg = request.CancellationToken.Register(() => CliProcessHelper.TryKillTree(proc));
-
-        // Send prompt via UTF-8 stdin to avoid shell length/escaping limits
-        await proc.StandardInput.WriteAsync(prompt);
-        await proc.StandardInput.FlushAsync();
-        proc.StandardInput.Close();
-
-        var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
-        var streamedText = false;
-        var streamedThinking = false;
-        var sawTerminal = false;
-        var sawError = false;
-        var emittedText = false;
-        var sawProtocolEvent = false;
-        var cancelled = false;
-
-        while (true)
+        if (deferredErrors is not null)
         {
-            string? line;
-            try
-            {
-                line = await proc.StandardOutput.ReadLineAsync(request.CancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                CliProcessHelper.TryKillTree(proc);
-                cancelled = true;
-                break;
-            }
-
-            if (line is null) break;
-            if (string.IsNullOrWhiteSpace(line)) continue;
-
-            foreach (var evt in ParseLine(line, ref streamedText, ref streamedThinking, emittedText))
-            {
-                sawProtocolEvent = true;
-                if (evt.Kind == AgentEventKind.TextDelta) emittedText = true;
-                if (evt.Kind is AgentEventKind.TurnCompleted or AgentEventKind.Error)
-                    sawTerminal = true;
-                if (evt.Kind == AgentEventKind.Error)
-                    sawError = true;
-                yield return new ClaudeAttemptEvent(evt);
-            }
+            foreach (var evt in deferredErrors)
+                yield return evt;
         }
-
-        if (cancelled)
-        {
-            yield return new ClaudeAttemptEvent(new AgentStreamEvent(AgentEventKind.Error, Text: "已取消执行。"));
-            yield break;
-        }
-
-        await proc.WaitForExitAsync(CancellationToken.None);
-        var stderr = (await stderrTask).Trim();
-
-        if (proc.ExitCode != 0 && !sawProtocolEvent && !string.IsNullOrWhiteSpace(providerSessionId) &&
-            stderr.Contains("No conversation found with session ID:", StringComparison.OrdinalIgnoreCase))
-        {
-            yield return new ClaudeAttemptEvent(null, ConversationMissing: true);
-            yield break;
-        }
-
-        if (proc.ExitCode != 0)
-        {
-            if (!sawError)
-            {
-                var err = string.IsNullOrWhiteSpace(stderr)
-                    ? $"Claude CLI 异常退出 (code={proc.ExitCode})"
-                    : stderr;
-                yield return new ClaudeAttemptEvent(new AgentStreamEvent(AgentEventKind.Error, Text: err));
-            }
-        }
-        else if (!sawTerminal)
-            yield return new ClaudeAttemptEvent(new AgentStreamEvent(AgentEventKind.TurnCompleted));
     }
+
+    private static bool ContainsMissingSession(string? text) =>
+        text?.Contains("No conversation found with session ID:", StringComparison.OrdinalIgnoreCase) == true;
 
     public static List<string> BuildArgs(AgentRunRequest request)
     {
         var args = new List<string>
         {
-            "-p",
-            "--output-format", "stream-json",
-            "--verbose",
-            "--include-partial-messages"
+            "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"
         };
-
-        if (!string.IsNullOrWhiteSpace(request.ProviderSessionId))
-        {
-            args.Add("--resume");
-            args.Add(request.ProviderSessionId.Trim());
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.Agent.DefaultModel))
-        {
-            args.Add("--model");
-            args.Add(request.Agent.DefaultModel.Trim());
-        }
+        CliProcessHelper.AddOption(args, "--resume", request.ProviderSessionId);
+        CliProcessHelper.AddOption(args, "--model", request.Agent.DefaultModel);
 
         var effortPlan = ReasoningEffortResolver.ResolveForAgent(request.Agent, request.ReasoningEffort);
-        if (!string.IsNullOrWhiteSpace(effortPlan.EffortFlag))
-        {
-            args.Add("--effort");
-            args.Add(effortPlan.EffortFlag);
-        }
+        CliProcessHelper.AddOption(args, "--effort", effortPlan.EffortFlag);
 
         if (request.IsTranslation)
         {
@@ -167,194 +90,213 @@ public sealed class ClaudeCliDriver : IAgentDriver
         var perm = request.Agent.PermissionMode?.Trim();
         var effectivePolicy = PermissionPolicies.Normalize(request.PermissionPolicy);
         if (string.Equals(perm, "bypassPermissions", StringComparison.OrdinalIgnoreCase) ||
-            (effectivePolicy == PermissionPolicies.Auto && (string.IsNullOrWhiteSpace(perm) || string.Equals(perm, "default", StringComparison.OrdinalIgnoreCase))))
+            (effectivePolicy == PermissionPolicies.Auto &&
+             (string.IsNullOrWhiteSpace(perm) || string.Equals(perm, "default", StringComparison.OrdinalIgnoreCase))))
         {
             args.Add("--dangerously-skip-permissions");
         }
         else if (!string.IsNullOrWhiteSpace(perm) && !string.Equals(perm, "default", StringComparison.OrdinalIgnoreCase))
         {
-            args.Add("--permission-mode");
-            args.Add(perm);
+            CliProcessHelper.AddOption(args, "--permission-mode", perm);
         }
 
         return args;
     }
 
-    public static List<AgentStreamEvent> ParseLine(string line, ref bool streamedText, ref bool streamedThinking, bool emittedText = false)
+    public static List<AgentStreamEvent> ParseLine(
+        string line, ref bool streamedText, ref bool streamedThinking, bool emittedText = false)
     {
         var results = new List<AgentStreamEvent>();
-        JsonDocument? doc = null;
-        try
+        if (CliJson.TryParseObject(line, out var doc))
         {
-            doc = JsonDocument.Parse(line);
+            using (doc)
+                ParseClaudeObject(doc.RootElement, results, ref streamedText, ref streamedThinking, emittedText);
         }
-        catch
-        {
-            return results;
-        }
-
-        using (doc)
-        {
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return results;
-
-            var type = root.TryGetProperty("type", out var tProp) ? tProp.GetString() : null;
-            switch (type)
-            {
-                case "system":
-                {
-                    if (root.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String)
-                    {
-                        var val = sid.GetString();
-                        if (!string.IsNullOrEmpty(val))
-                            results.Add(new AgentStreamEvent(AgentEventKind.SessionStarted, SessionId: val));
-                    }
-                    break;
-                }
-                case "stream_event":
-                {
-                    if (!root.TryGetProperty("event", out var ev) || ev.ValueKind != JsonValueKind.Object) break;
-                    var evType = ev.TryGetProperty("type", out var et) ? et.GetString() : null;
-                    if (evType == "message_start")
-                    {
-                        streamedText = false;
-                        streamedThinking = false;
-                    }
-                    if (evType == "content_block_start" && ev.TryGetProperty("content_block", out var start) &&
-                        start.ValueKind == JsonValueKind.Object && start.TryGetProperty("type", out var kind) && kind.GetString() == "thinking")
-                        streamedThinking = false;
-                    if (evType == "content_block_delta" && ev.TryGetProperty("delta", out var delta) && delta.ValueKind == JsonValueKind.Object)
-                    {
-                        var deltaType = delta.TryGetProperty("type", out var dt) ? dt.GetString() : null;
-                        if (deltaType == "text_delta" && delta.TryGetProperty("text", out var txt))
-                        {
-                            var s = txt.GetString();
-                            if (!string.IsNullOrEmpty(s))
-                            {
-                                streamedText = true;
-                                results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: s));
-                            }
-                        }
-                        else if (deltaType == "thinking_delta" && delta.TryGetProperty("thinking", out var thk))
-                        {
-                            var s = thk.GetString();
-                            if (!string.IsNullOrEmpty(s))
-                            {
-                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s) { StartsThinkingBlock = !streamedThinking });
-                                streamedThinking = true;
-                            }
-                        }
-                    }
-                    break;
-                }
-                case "assistant":
-                {
-                    if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) break;
-                    if (!msg.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) break;
-                    foreach (var block in content.EnumerateArray())
-                    {
-                        var bType = block.TryGetProperty("type", out var bt) ? bt.GetString() : null;
-                        if (bType == "tool_use")
-                        {
-                            var id = block.TryGetProperty("id", out var idp) ? idp.GetString() ?? "" : "";
-                            var name = block.TryGetProperty("name", out var np) ? np.GetString() ?? "tool" : "tool";
-                            var input = block.TryGetProperty("input", out var inp) ? inp.GetRawText() : "{}";
-                            results.Add(new AgentStreamEvent(AgentEventKind.ToolCall, ToolCallId: id, ToolName: name, ToolInput: input));
-                        }
-                        else if (bType == "thinking" && !streamedThinking && block.TryGetProperty("thinking", out var th))
-                        {
-                            var s = th.GetString();
-                            if (!string.IsNullOrEmpty(s))
-                                results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: s) { StartsThinkingBlock = true });
-                        }
-                        else if (bType == "text" && !streamedText && block.TryGetProperty("text", out var tx))
-                        {
-                            var s = tx.GetString();
-                            if (!string.IsNullOrEmpty(s))
-                                results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: s));
-                        }
-                    }
-                    break;
-                }
-                case "user":
-                {
-                    if (!root.TryGetProperty("message", out var msg) || msg.ValueKind != JsonValueKind.Object) break;
-                    if (!msg.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) break;
-                    foreach (var block in content.EnumerateArray())
-                    {
-                        var bType = block.TryGetProperty("type", out var bt) ? bt.GetString() : null;
-                        if (bType == "tool_result")
-                        {
-                            var id = block.TryGetProperty("tool_use_id", out var idp) ? idp.GetString() ?? "" : "";
-                            var isErr = block.TryGetProperty("is_error", out var ep) && ep.ValueKind == JsonValueKind.True;
-                            var output = ExtractToolResultText(block);
-                            results.Add(new AgentStreamEvent(AgentEventKind.ToolResult, ToolCallId: id, ToolOutput: output, IsError: isErr));
-                        }
-                    }
-                    break;
-                }
-                case "result":
-                {
-                    if (root.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String)
-                    {
-                        var val = sid.GetString();
-                        if (!string.IsNullOrEmpty(val))
-                            results.Add(new AgentStreamEvent(AgentEventKind.SessionStarted, SessionId: val));
-                    }
-
-                    var isError = root.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
-                    var resultText = root.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.String
-                        ? res.GetString()
-                        : null;
-
-                    double? cost = root.TryGetProperty("total_cost_usd", out var cp) && cp.ValueKind == JsonValueKind.Number
-                        ? cp.GetDouble()
-                        : null;
-
-                    int? inTok = null;
-                    int? outTok = null;
-                    if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
-                    {
-                        if (usage.TryGetProperty("input_tokens", out var it) && it.ValueKind == JsonValueKind.Number)
-                            inTok = it.GetInt32();
-                        if (usage.TryGetProperty("output_tokens", out var ot) && ot.ValueKind == JsonValueKind.Number)
-                            outTok = ot.GetInt32();
-                    }
-
-                    if (isError)
-                    {
-                        results.Add(new AgentStreamEvent(AgentEventKind.Error, Text: resultText ?? "Claude 执行出错", CostUsd: cost, InputTokens: inTok, OutputTokens: outTok));
-                    }
-                    else
-                    {
-                        if (!emittedText && !streamedText && !string.IsNullOrEmpty(resultText))
-                            results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: resultText));
-                        results.Add(new AgentStreamEvent(AgentEventKind.TurnCompleted, CostUsd: cost, InputTokens: inTok, OutputTokens: outTok));
-                    }
-                    break;
-                }
-            }
-        }
-
         return results;
+    }
+
+    /// <summary>
+    /// Parses a Claude-compatible JSON object. Returns true when the root type belongs to the Claude
+    /// protocol (even if this particular event produces no output events).
+    /// </summary>
+    internal static bool ParseClaudeObject(
+        JsonElement root,
+        List<AgentStreamEvent> results,
+        ref bool streamedText,
+        ref bool streamedThinking,
+        bool emittedText)
+    {
+        var type = root.Str("type");
+        switch (type)
+        {
+            case "system":
+            {
+                results.AddSession(root.Str("session_id"));
+                return true;
+            }
+            case "stream_event":
+            {
+                if (!root.TryProp("event", out var ev) || ev.ValueKind != JsonValueKind.Object) return true;
+                var evType = ev.Str("type");
+                if (evType == "message_start")
+                {
+                    streamedText = false;
+                    streamedThinking = false;
+                }
+                else if (evType == "content_block_start" &&
+                         ev.TryProp("content_block", out var start) &&
+                         start.Str("type") == "thinking")
+                {
+                    streamedThinking = false;
+                }
+                else if (evType == "content_block_delta" &&
+                         ev.TryProp("delta", out var delta) &&
+                         delta.ValueKind == JsonValueKind.Object)
+                {
+                    var deltaType = delta.Str("type");
+                    if (deltaType == "text_delta")
+                    {
+                        var text = delta.Str("text");
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            streamedText = true;
+                            results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: text));
+                        }
+                    }
+                    else if (deltaType == "thinking_delta")
+                    {
+                        var thinking = delta.Str("thinking");
+                        if (!string.IsNullOrEmpty(thinking))
+                        {
+                            results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: thinking)
+                            {
+                                StartsThinkingBlock = !streamedThinking
+                            });
+                            streamedThinking = true;
+                        }
+                    }
+                }
+                return true;
+            }
+            case "assistant":
+            {
+                if (!root.TryProp("message", out var msg) ||
+                    !msg.TryProp("content", out var content) ||
+                    content.ValueKind != JsonValueKind.Array)
+                    return true;
+
+                var emitText = !streamedText;
+                var emitThinking = !streamedThinking;
+                foreach (var block in content.EnumerateArray())
+                {
+                    var blockType = block.Str("type");
+                    if (blockType == "tool_use")
+                    {
+                        var id = block.Str("id") ?? "";
+                        var name = block.Str("name") ?? "tool";
+                        var input = block.TryProp("input", out var inp) ? inp.GetRawText() : "{}";
+                        results.Add(new AgentStreamEvent(AgentEventKind.ToolCall,
+                            ToolCallId: id, ToolName: name, ToolInput: input));
+                    }
+                    else if (blockType == "thinking" && emitThinking)
+                    {
+                        var thinking = block.Str("thinking");
+                        if (!string.IsNullOrEmpty(thinking))
+                        {
+                            results.Add(new AgentStreamEvent(AgentEventKind.ThinkingDelta, Text: thinking)
+                            {
+                                StartsThinkingBlock = true
+                            });
+                            streamedThinking = true;
+                        }
+                    }
+                    else if (blockType == "text" && emitText)
+                    {
+                        var text = block.Str("text");
+                        if (!string.IsNullOrEmpty(text))
+                        {
+                            results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: text));
+                            streamedText = true;
+                        }
+                    }
+                }
+                return true;
+            }
+            case "user":
+            {
+                if (!root.TryProp("message", out var msg) ||
+                    !msg.TryProp("content", out var content) ||
+                    content.ValueKind != JsonValueKind.Array)
+                    return true;
+
+                foreach (var block in content.EnumerateArray())
+                {
+                    if (block.Str("type") != "tool_result") continue;
+                    // Some providers omit message_start between the tool result and the next reply.
+                    streamedText = streamedThinking = false;
+                    var id = block.Str("tool_use_id") ?? "";
+                    results.Add(new AgentStreamEvent(AgentEventKind.ToolResult,
+                        ToolCallId: id, ToolOutput: ExtractToolResultText(block), IsError: block.Bool("is_error")));
+                }
+                return true;
+            }
+            case "result":
+            {
+                results.AddSession(root.Str("session_id"));
+                var resultText = root.Str("result");
+                root.TryProp("usage", out var usage);
+                var inTok = usage.Int("input_tokens");
+                var outTok = usage.Int("output_tokens");
+                var cost = root.Double("total_cost_usd");
+
+                if (root.Bool("is_error"))
+                {
+                    results.Add(new AgentStreamEvent(AgentEventKind.Error,
+                        Text: resultText ?? "Claude 执行出错", CostUsd: cost, InputTokens: inTok, OutputTokens: outTok));
+                }
+                else
+                {
+                    if (!emittedText && !streamedText && !string.IsNullOrEmpty(resultText))
+                        results.Add(new AgentStreamEvent(AgentEventKind.TextDelta, Text: resultText));
+                    results.Add(new AgentStreamEvent(AgentEventKind.TurnCompleted,
+                        CostUsd: cost, InputTokens: inTok, OutputTokens: outTok));
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
     }
 
     private static string ExtractToolResultText(JsonElement block)
     {
-        if (!block.TryGetProperty("content", out var c)) return string.Empty;
-        if (c.ValueKind == JsonValueKind.String) return c.GetString() ?? string.Empty;
-        if (c.ValueKind == JsonValueKind.Array)
+        if (!block.TryProp("content", out var content)) return string.Empty;
+        if (content.ValueKind == JsonValueKind.String) return content.GetString() ?? string.Empty;
+        if (content.ValueKind != JsonValueKind.Array) return content.GetRawText();
+
+        var parts = new List<string>();
+        foreach (var item in content.EnumerateArray())
         {
-            var parts = new List<string>();
-            foreach (var item in c.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("text", out var tp))
-                    parts.Add(tp.GetString() ?? string.Empty);
-                else
-                    parts.Add(item.GetRawText());
-            }
-            return string.Join("\n", parts);
+            if (item.ValueKind == JsonValueKind.Object && item.TryProp("text", out _))
+                parts.Add(item.TextOf("text") ?? string.Empty);
+            else
+                parts.Add(item.GetRawText());
         }
-        return c.GetRawText();
+        return string.Join("\n", parts);
+    }
+
+    private sealed class ClaudeParser : CliStreamParser
+    {
+        private bool _streamedText, _streamedThinking;
+        public bool ConversationMissing { get; set; }
+
+        protected override void Parse(string line, List<AgentStreamEvent> output)
+        {
+            if (CliJson.TryParseObject(line, out var doc))
+            {
+                using (doc)
+                    ParseClaudeObject(doc.RootElement, output, ref _streamedText, ref _streamedThinking, EmittedText);
+            }
+        }
     }
 }

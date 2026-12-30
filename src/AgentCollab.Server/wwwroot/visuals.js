@@ -269,7 +269,6 @@ function stepAmbientCanvas() {
   bgCtx.arc(mouse.x, mouse.y, 170, 0, Math.PI * 2);
   bgCtx.fill();
 
-  const screenPts = [];
   for (const p of bgParticles) {
     p.x += p.vx;
     p.y += p.vy;
@@ -278,10 +277,9 @@ function stepAmbientCanvas() {
     if (p.x < -16) p.x = w + 16;
     if (p.x > w + 16) p.x = -16;
 
-    const sx = p.x + pxOffset * (p.r * 0.45);
-    const sy = p.y + pyOffset * (p.r * 0.45);
+    const sx = p.screenX = p.x + pxOffset * (p.r * 0.45);
+    const sy = p.screenY = p.y + pyOffset * (p.r * 0.45);
     const tw = 0.68 + 0.32 * Math.sin(p.phase);
-    screenPts.push({ x: sx, y: sy, color: p.color });
 
     if (p.tier === 'bokeh') {
       const g = bgCtx.createRadialGradient(sx, sy, 0, sx, sy, p.r * 3.4);
@@ -311,20 +309,20 @@ function stepAmbientCanvas() {
   }
 
   bgCtx.lineWidth = 0.75;
-  const maxConn = Math.min(screenPts.length, 120);
+  const maxConn = Math.min(bgParticles.length, 120);
   for (let i = 0; i < maxConn; i++) {
-    const a = screenPts[i];
+    const a = bgParticles[i];
     for (let j = i + 1; j < maxConn; j++) {
-      const b = screenPts[j];
-      const dx = a.x - b.x;
-      const dy = a.y - b.y;
+      const b = bgParticles[j];
+      const dx = a.screenX - b.screenX;
+      const dy = a.screenY - b.screenY;
       const dist2 = dx * dx + dy * dy;
       if (dist2 < 9200) {
         bgCtx.globalAlpha = (1 - dist2 / 9200) * 0.16 * Math.min(particleDensity, 1.4);
         bgCtx.strokeStyle = a.color;
         bgCtx.beginPath();
-        bgCtx.moveTo(a.x, a.y);
-        bgCtx.lineTo(b.x, b.y);
+        bgCtx.moveTo(a.screenX, a.screenY);
+        bgCtx.lineTo(b.screenX, b.screenY);
         bgCtx.stroke();
       }
     }
@@ -430,17 +428,17 @@ function deriveNodeProgress(msg, member) {
   return { pct: 26, stateText: '⏳ 等待首字输出…', tone: 'text-slate-300', isStreaming: true, accent };
 }
 
-function buildTurnParticipantNodes(detail) {
-  const turnMsgs = getLastTurnMessages(detail).filter((m) => m.senderType === 'agent');
+function buildTurnParticipantNodes(detail, turnMsgs = getLastTurnMessages(detail)) {
   const members = detail?.members || [];
   const byKey = new Map();
 
   for (const m of turnMsgs) {
-    const key = m.senderAgentId ? `${m.senderAgentId}:${m.senderName}` : (m.senderName || String(m.id));
-    const matched = members.find((mem) => {
-      const expected = mem.displayName ? `${mem.displayName} (${mem.agentName})` : mem.agentName;
-      return expected === m.senderName || mem.agentId === m.senderAgentId;
-    }) || null;
+    if (m.senderType !== 'agent') continue;
+    const key = m.senderMemberId || `${m.senderAgentId || ''}:${m.senderName || m.id}`;
+    const matched = m.senderMemberId
+      ? members.find(mem => mem.id === m.senderMemberId)
+      : members.find(mem => (mem.displayName ? `${mem.displayName} (${mem.agentName})` : mem.agentName) === m.senderName)
+        || members.find(mem => mem.agentId === m.senderAgentId);
     byKey.set(key, { key, msg: m, member: matched });
   }
 
@@ -453,7 +451,7 @@ function buildTurnParticipantNodes(detail) {
     }
   }
 
-  return [...byKey.values()].slice(0, 5).map(({ key, msg, member }) => {
+  return [...byKey.values()].map(({ key, msg, member }) => {
     const info = deriveNodeProgress(msg, member);
     const displayName = msg?.senderName || member?.effectiveName || member?.displayName || member?.agentName || '智能体';
     const agentId = msg?.senderAgentId || member?.agentId || '';
@@ -465,11 +463,7 @@ function buildTurnParticipantNodes(detail) {
       agentId,
       handle,
       color: msg?.senderColor || member?.agentColor || '#6366F1',
-      pct: info.pct,
-      stateText: info.stateText,
-      tone: info.tone,
-      isStreaming: info.isStreaming,
-      accent: info.accent,
+      ...info,
       toolCount: messageTools(msg).length,
       hasThinking: !!String(msg?.thinking || '').trim()
     };
@@ -496,6 +490,7 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
   let miniCollapsed = false;
   let visible = false;
   let lastNodes = [];
+  let beamLayout;
   let hubRafId = 0;
   let syncTimer = 0;
   let lastSyncTs = 0;
@@ -517,6 +512,7 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
   }));
 
   function syncTimelinePadding() {
+    beamLayout = null;
     if (!timelineEl) return;
     if (!dockEl || dockEl.hidden || !visible) {
       timelineEl.style.paddingTop = '';
@@ -552,6 +548,8 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
   }
 
   function renderDockNodes(nodes) {
+    if (nodes.length === lastNodes.length &&
+        nodes.every((node, i) => Object.keys(node).every(key => node[key] === lastNodes[i][key]))) return;
     lastNodes = nodes;
     if (!stackEl || !miniBody) return;
 
@@ -592,15 +590,48 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
     syncTimelinePadding();
   }
 
+  function measureBeams(dpr) {
+    const rect = fullBody.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const width = Math.round(rect.width * dpr);
+    const height = Math.round(rect.height * dpr);
+    if (beamsCanvas.width !== width) beamsCanvas.width = width;
+    if (beamsCanvas.height !== height) beamsCanvas.height = height;
+    beamsCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const orb = orbCanvas.getBoundingClientRect();
+    const startX = orb.left - rect.left + orb.width * 0.74;
+    const startY = orb.top - rect.top + orb.height * 0.5;
+    const targets = Array.from(stackEl.children, (card, i) => {
+      const box = card.getBoundingClientRect();
+      const x = box.left - rect.left + 3;
+      const y = box.top - rect.top + box.height * 0.5;
+      const color = lastNodes[i].accent;
+      const glow = beamsCtx.createRadialGradient(x, y, 0, x, y, 11);
+      glow.addColorStop(0, color + 'aa');
+      glow.addColorStop(1, 'transparent');
+      return { x, y, color, glow, cp1: startX + (x - startX) * 0.45, cp2: startX + (x - startX) * 0.55 };
+    });
+    return { dpr, rect, startX, startY, targets };
+  }
+
+  let orbColors;
   function drawHubFrame(now) {
     hubRafId = 0;
     if (!visible || miniCollapsed || document.hidden || !dockEl || dockEl.hidden) return;
 
     if (orbCtx) {
-      const cs = getComputedStyle(document.body);
-      const orbPrimary = cs.getPropertyValue('--orb-primary').trim() || '#34d399';
-      const orbSecondary = cs.getPropertyValue('--orb-secondary').trim() || '#6366f1';
-      const orbAccent = cs.getPropertyValue('--orb-accent').trim() || '#38bdf8';
+      const theme = document.body.dataset.visualTheme;
+      if (!orbColors || orbColors.theme !== theme) {
+        const cs = getComputedStyle(document.body);
+        orbColors = {
+          theme,
+          orbPrimary: cs.getPropertyValue('--orb-primary').trim() || '#34d399',
+          orbSecondary: cs.getPropertyValue('--orb-secondary').trim() || '#6366f1',
+          orbAccent: cs.getPropertyValue('--orb-accent').trim() || '#38bdf8'
+        };
+      }
+      const { orbPrimary, orbSecondary, orbAccent } = orbColors;
 
       orbCtx.clearRect(0, 0, 128, 128);
       const cx = 64, cy = 64;
@@ -654,90 +685,57 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
     }
 
     if (beamsCtx && fullBody && orbCanvas && stackEl) {
-      const fullRect = fullBody.getBoundingClientRect();
-      if (fullRect.width > 0 && fullRect.height > 0) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const tw = Math.round(fullRect.width * dpr);
-        const th = Math.round(fullRect.height * dpr);
-        if (beamsCanvas.width !== tw || beamsCanvas.height !== th) {
-          beamsCanvas.width = tw;
-          beamsCanvas.height = th;
-        }
-        beamsCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        beamsCtx.clearRect(0, 0, fullRect.width, fullRect.height);
-
-        const orbRect = orbCanvas.getBoundingClientRect();
-        const startX = orbRect.left - fullRect.left + orbRect.width * 0.74;
-        const startY = orbRect.top - fullRect.top + orbRect.height * 0.5;
-
-        const cards = [...stackEl.querySelectorAll('.subtask-card')];
-        const targets = cards.map((card, idx) => {
-          const r = card.getBoundingClientRect();
-          return {
-            x: r.left - fullRect.left + 3,
-            y: r.top - fullRect.top + r.height * 0.5,
-            color: lastNodes[idx]?.accent || '#38bdf8'
-          };
-        });
-
-        const bezierAt = (t, end) => {
-          const inv = 1 - t;
-          const cp1x = startX + (end.x - startX) * 0.45;
-          const cp2x = startX + (end.x - startX) * 0.55;
-          return {
-            x: inv ** 3 * startX + 3 * inv ** 2 * t * cp1x + 3 * inv * t ** 2 * cp2x + t ** 3 * end.x,
-            y: inv ** 3 * startY + 3 * inv ** 2 * t * startY + 3 * inv * t ** 2 * end.y + t ** 3 * end.y
-          };
-        };
-
-        for (const end of targets) {
-          if (end.x <= startX + 10) continue;
-          const cp1x = startX + (end.x - startX) * 0.45;
-          const cp2x = startX + (end.x - startX) * 0.55;
-          beamsCtx.strokeStyle = end.color + '66';
-          beamsCtx.lineWidth = 1.75;
-          beamsCtx.beginPath();
-          beamsCtx.moveTo(startX, startY);
-          beamsCtx.bezierCurveTo(cp1x, startY, cp2x, end.y, end.x, end.y);
-          beamsCtx.stroke();
-
-          const impactGrad = beamsCtx.createRadialGradient(end.x, end.y, 0, end.x, end.y, 11);
-          impactGrad.addColorStop(0, end.color + 'aa');
-          impactGrad.addColorStop(1, 'transparent');
-          beamsCtx.fillStyle = impactGrad;
-          beamsCtx.beginPath();
-          beamsCtx.arc(end.x, end.y, 11, 0, Math.PI * 2);
-          beamsCtx.fill();
-        }
-
-        if (targets.length > 0) {
-          for (const bp of beamParticles) {
-            bp.t = (bp.t + bp.speed) % 1;
-            const end = targets[bp.index % targets.length];
-            if (!end || end.x <= startX + 10) continue;
-            const pt = bezierAt(bp.t, end);
-            const tail = bezierAt(Math.max(0, bp.t - 0.045), end);
-
-            beamsCtx.strokeStyle = end.color + '99';
-            beamsCtx.lineWidth = bp.size * 0.85;
-            beamsCtx.beginPath();
-            beamsCtx.moveTo(tail.x, tail.y);
-            beamsCtx.lineTo(pt.x, pt.y);
-            beamsCtx.stroke();
-
-            beamsCtx.fillStyle = '#ffffff';
-            beamsCtx.shadowBlur = 10;
-            beamsCtx.shadowColor = end.color;
-            beamsCtx.beginPath();
-            beamsCtx.arc(pt.x, pt.y, bp.size, 0, Math.PI * 2);
-            beamsCtx.fill();
-            beamsCtx.shadowBlur = 0;
-          }
-        }
-      }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (beamLayout?.dpr !== dpr || !window.ResizeObserver) beamLayout = measureBeams(dpr);
+      if (beamLayout) drawBeams(beamLayout);
     }
 
     hubRafId = requestAnimationFrame(drawHubFrame);
+  }
+
+  function drawBeams({ rect, startX, startY, targets }) {
+    beamsCtx.clearRect(0, 0, rect.width, rect.height);
+    if (!targets.length) return;
+    for (const end of targets) {
+      if (end.x <= startX + 10) continue;
+      beamsCtx.strokeStyle = end.color + '66';
+      beamsCtx.lineWidth = 1.75;
+      beamsCtx.beginPath();
+      beamsCtx.moveTo(startX, startY);
+      beamsCtx.bezierCurveTo(end.cp1, startY, end.cp2, end.y, end.x, end.y);
+      beamsCtx.stroke();
+      beamsCtx.fillStyle = end.glow;
+      beamsCtx.beginPath();
+      beamsCtx.arc(end.x, end.y, 11, 0, Math.PI * 2);
+      beamsCtx.fill();
+    }
+
+    function pointAt(t, end, point) {
+      const inv = 1 - t;
+      point.x = inv ** 3 * startX + 3 * inv ** 2 * t * end.cp1 + 3 * inv * t ** 2 * end.cp2 + t ** 3 * end.x;
+      point.y = startY + (end.y - startY) * t * t * (3 - 2 * t);
+    }
+    const tail = {};
+    for (const bp of beamParticles) {
+      bp.t = (bp.t + bp.speed) % 1;
+      const end = targets[bp.index % targets.length];
+      if (end.x <= startX + 10) continue;
+      pointAt(bp.t, end, bp);
+      pointAt(Math.max(0, bp.t - 0.045), end, tail);
+      beamsCtx.strokeStyle = end.color + '99';
+      beamsCtx.lineWidth = bp.size * 0.85;
+      beamsCtx.beginPath();
+      beamsCtx.moveTo(tail.x, tail.y);
+      beamsCtx.lineTo(bp.x, bp.y);
+      beamsCtx.stroke();
+      beamsCtx.fillStyle = '#ffffff';
+      beamsCtx.shadowBlur = 10;
+      beamsCtx.shadowColor = end.color;
+      beamsCtx.beginPath();
+      beamsCtx.arc(bp.x, bp.y, bp.size, 0, Math.PI * 2);
+      beamsCtx.fill();
+      beamsCtx.shadowBlur = 0;
+    }
   }
 
   function ensureHubLoop() {
@@ -748,7 +746,8 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
 
   function hide() {
     clearTimeout(syncTimer);
-    syncTimer = 0;
+    lastNodes = [];
+    lastSyncTs = 0;
     visible = false;
     if (hubRafId) { cancelAnimationFrame(hubRafId); hubRafId = 0; }
     if (dockEl) dockEl.hidden = true;
@@ -756,7 +755,8 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
   }
 
   function applySync(detail) {
-    const nodes = buildTurnParticipantNodes(detail);
+    lastSyncTs = performance.now();
+    const nodes = buildTurnParticipantNodes(detail).slice(0, 5);
     if (nodes.length === 0) { hide(); return; }
     visible = true;
     if (dockEl) dockEl.hidden = false;
@@ -769,19 +769,10 @@ export function createDispatchHubController({ onJumpToMessage } = {}) {
       hide();
       return;
     }
-    const now = performance.now();
-    if (now - lastSyncTs >= 160) {
-      clearTimeout(syncTimer);
-      syncTimer = 0;
-      lastSyncTs = now;
-      applySync(detail);
-    } else if (!syncTimer) {
-      syncTimer = setTimeout(() => {
-        syncTimer = 0;
-        lastSyncTs = performance.now();
-        applySync(detail);
-      }, 170);
-    }
+    clearTimeout(syncTimer);
+    const delay = lastSyncTs + 160 - performance.now();
+    if (!visible || delay <= 0) applySync(detail);
+    else syncTimer = setTimeout(() => applySync(detail), delay);
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -802,14 +793,14 @@ export function buildArchivedSummaryCardHtml(detail, targetMessageId) {
   // Do not attach while any agent message in this turn is still streaming
   if (turnMsgs.some((m) => m.status === 'streaming')) return '';
 
-  const nodes = buildTurnParticipantNodes(detail);
+  const nodes = buildTurnParticipantNodes(detail, turnMsgs);
   if (nodes.length === 0) return '';
   const doneCount = nodes.filter((n) => n.stateText.startsWith('✓')).length;
   const progress = detail.progress;
   const pending = progress?.stages?.flat().length || 0;
   const status = { running: '执行中', done: '主动结束', completed: '已完成', limit: '达到轮次上限',
     failed: '执行失败', cancelled: '已取消', interrupted: '执行中断' }[progress?.reason];
-  const result = status ? `${status} · ${progress.replied.length} 位已回复${pending ? `，${pending} 项待执行` : ''}`
+  const result = status ? `${status} · ${progress.replied?.length ?? doneCount} 位已回复${pending ? `，${pending} 项待执行` : ''}`
     : `${doneCount}/${nodes.length} 位已回复`;
 
   return `<div class="archived-summary-card">` +

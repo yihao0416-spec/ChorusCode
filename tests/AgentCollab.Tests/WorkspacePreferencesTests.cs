@@ -15,6 +15,31 @@ public sealed class WorkspacePreferencesTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("chorus-workspace-prefs-").FullName;
 
     [Fact]
+    public void RelayStatusBelongsToTheTestedConfiguration()
+    {
+        var db = new AppDatabase(_root);
+        var relay = new AgentConfig { Id = "relay", Driver = AgentDriverType.OpenAiCompatible,
+            Name = "Relay", Handle = "relay", CustomBaseUrl = "http://localhost/v1", CustomApiKey = "first" };
+        db.UpsertAgent(relay);
+        db.RecordRelayCheck(relay.Id, "preview", 5, true);
+        db.EditAgent(relay.Id, false, saved => saved.Name = "renamed");
+        Assert.True(Read<JsonElement>(db, "relays").GetProperty(relay.Id).GetProperty("ok").GetBoolean());
+        db.EditAgent(relay.Id, false, saved => saved.CustomApiKey = "updated");
+        Assert.False(db.RecordRelayCheck(relay.Id, "preview", 10, true, relay));
+        Assert.False(Read<JsonElement>(db, "relays").TryGetProperty(relay.Id, out _));
+        Assert.True(db.RecordRelayCheck(relay.Id, "preview", 11, true, db.GetAgent(relay.Id)!));
+        var saved = db.GetAgent(relay.Id)!;
+        var probe = saved.Clone();
+        probe.CliDefaultModel = "new-default";
+        Assert.True(db.SaveAgentProbe(probe, saved));
+        Assert.False(Read<JsonElement>(db, "relays").TryGetProperty(relay.Id, out _));
+        Assert.True(db.RecordRelayCheck(relay.Id, "new-default", 10, true, probe));
+        probe.Protocol = "anthropic-messages";
+        db.UpsertAgent(probe);
+        Assert.False(Read<JsonElement>(db, "relays").TryGetProperty(relay.Id, out _));
+    }
+
+    [Fact]
     public void ProjectDraftSwitchKeepsDraftsPerRoomAndProjectAcrossRestarts()
     {
         var projectA = Project("project-a");

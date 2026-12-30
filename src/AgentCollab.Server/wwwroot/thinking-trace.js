@@ -40,13 +40,16 @@ function parseBlocksJson(raw) {
   }
 }
 
-function ensureLiveBlockState(msg) {
-  if (!blockCache.has(msg)) {
-    const blocks = parseBlocksJson(msg.blocksJson);
+function blockState(msg) {
+  let live = blockCache.get(msg);
+  if (!live) {
+    const saved = parseBlocksJson(msg.blocksJson);
+    const blocks = saved.length ? saved : synthesizeLegacyBlocks(msg);
     const toolIds = new Set(blocks.filter(b => b.kind === 'tool' && b.toolId).map(b => b.toolId));
-    blockCache.set(msg, { blocks, toolIds });
+    live = { blocks, toolIds };
+    blockCache.set(msg, live);
   }
-  return blockCache.get(msg);
+  return live;
 }
 
 function appendSpan(blocks, kind, start, length) {
@@ -78,16 +81,6 @@ function synthesizeLegacyBlocks(msg) {
   return blocks;
 }
 
-function getBlocks(msg) {
-  if (!msg) return [];
-  if (msg.status === 'streaming' && blockCache.has(msg)) {
-    return blockCache.get(msg).blocks;
-  }
-  const persisted = parseBlocksJson(msg.blocksJson);
-  if (persisted.length > 0) return persisted;
-  return synthesizeLegacyBlocks(msg);
-}
-
 const icons = {
   thought: '<ellipse cx="8" cy="8" rx="3.4" ry="6.8" transform="rotate(45 8 8)"/><ellipse cx="8" cy="8" rx="3.4" ry="6.8" transform="rotate(-45 8 8)"/><circle cx="8" cy="8" r=".8" fill="currentColor" stroke="none"/>',
   cmd: '<path d="M2.5 5l3.5 3-3.5 3M7.5 11.5h5.5"/>',
@@ -106,20 +99,13 @@ function rowElement(kind, label) {
   row.className = 'trace-row';
   row.dataset.kind = kind;
   row.dataset.hasPreview = 'false';
-  row.innerHTML =
-    '<summary>' +
-      '<span class="trace-leading" aria-hidden="true">' +
-        `<svg class="trace-icon-idle" viewBox="0 0 16 16">${icons[kind] || icons.tool}</svg>` +
-        `<svg class="trace-chevron-hover" viewBox="0 0 16 16">${icons.chevronDown}</svg>` +
-        `<svg class="trace-chevron-open" viewBox="0 0 16 16">${icons.chevronUp}</svg>` +
-      '</span>' +
-      '<span class="trace-head-text">' +
-        '<span class="trace-kind"></span>' +
-        '<span class="trace-sep" aria-hidden="true"></span>' +
-        '<span class="trace-preview"></span>' +
-      '</span>' +
-      '<span class="trace-status"></span>' +
-    '</summary>';
+  row.innerHTML = '<summary><span class="trace-leading" aria-hidden="true">' +
+    `<svg class="trace-icon-idle" viewBox="0 0 16 16">${icons[kind] || icons.tool}</svg>` +
+    `<svg class="trace-chevron-hover" viewBox="0 0 16 16">${icons.chevronDown}</svg>` +
+    `<svg class="trace-chevron-open" viewBox="0 0 16 16">${icons.chevronUp}</svg>` +
+    '</span><span class="trace-head-text">' +
+    '<span class="trace-kind"></span><span class="trace-sep" aria-hidden="true"></span><span class="trace-preview"></span>' +
+    '</span><span class="trace-status"></span></summary>';
   row.querySelector('.trace-kind').textContent = label;
   return row;
 }
@@ -132,32 +118,34 @@ function normalizeThoughtLine(line) {
   return line.replaceAll('**', '').replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
-function firstNonEmptyLine(text) {
-  for (const raw of String(text || '').split(/\r?\n/)) {
-    const clean = normalizeThoughtLine(raw);
+function firstNonEmptyLine(raw) {
+  for (let start = 0; start < raw.length;) {
+    const nl = raw.indexOf('\n', start);
+    const stop = nl === -1 ? raw.length : nl;
+    const clean = normalizeThoughtLine(raw.slice(start, stop));
     if (clean) return clean;
+    if (nl === -1) return '';
+    start = nl + 1;
   }
   return '';
 }
 
-function latestCompletedParagraphFirstLine(text) {
-  const src = String(text || '');
-  let summary = '';
-  let paragraphStart = 0;
+function runningPreviewLine(raw, row) {
   const separator = /\r?\n(?:[\t ]*\r?\n)+/g;
-  while (true) {
-    const nextParagraph = separator.exec(src);
-    const paragraphEnd = nextParagraph === null
-      ? src.length
-      : nextParagraph.index + nextParagraph[0].indexOf('\n');
-    const newline = src.indexOf('\n', paragraphStart);
-    if (newline !== -1 && newline <= paragraphEnd) {
-      const candidate = normalizeThoughtLine(src.slice(paragraphStart, newline));
-      if (candidate) summary = candidate;
-    }
-    if (nextParagraph === null) return summary;
-    paragraphStart = nextParagraph.index + nextParagraph[0].length;
+  separator.lastIndex = row.paraOffset || 0;
+  let match;
+  while ((match = separator.exec(raw)) !== null) {
+    const line = segmentFirstLine(raw, row.paraOffset || 0, match.index + match[0].indexOf('\n'));
+    if (line) row.priorSummary = line;
+    row.paraOffset = match.index + match[0].length;
   }
+  return segmentFirstLine(raw, row.paraOffset || 0, raw.length) || row.priorSummary || '';
+}
+
+function segmentFirstLine(src, start, paragraphEnd) {
+  const newline = src.indexOf('\n', start);
+  if (newline === -1 || newline > paragraphEnd) return '';
+  return normalizeThoughtLine(src.slice(start, newline));
 }
 
 function reasoningFragments(rawText, baseOffset, isRunning, allowTail = false, maxChars = 3600) {
@@ -232,7 +220,7 @@ function needsTranslation(text) {
 }
 
 export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, buildAgentModelOptionsHtml,
-  classifyToolCall, renderToolRefs, renderMarkdown, escapeHtml }) {
+  classifyToolCall, renderToolRefs, paintMarkdown, escapeHtml }) {
   const views = new Map();
   const closedByUser = new Set();
   const modelKey = (provider, agentId, model) => JSON.stringify([provider || 'bing', agentId || '', model || '']);
@@ -291,51 +279,45 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   function hasTrace(msg) {
     if (!msg) return false;
     const tools = messageTools(msg);
-    const hasThinking = typeof msg.thinking === 'string' && msg.thinking.trim().length > 0;
+    const hasThinking = typeof msg.thinking === 'string' && /\S/.test(msg.thinking);
     return hasThinking || tools.length > 0;
   }
 
-  function textDelta(msg, delta, sepLen = 0) {
-    if (!msg || !delta) return;
-    const live = ensureLiveBlockState(msg);
-    const start = (msg.content?.length || 0) - delta.length + sepLen;
-    const length = Math.max(0, delta.length - sepLen);
-    appendSpan(live.blocks, 'text', start, length);
-  }
-
-  function thinkingDelta(msg, delta) {
-    if (!msg || !delta) return;
-    const live = ensureLiveBlockState(msg);
-    const start = (msg.thinking?.length || 0) - delta.length;
-    appendSpan(live.blocks, 'thinking', start, delta.length);
+  // Hydrate legacy snapshots before changing their text or tools so offsets stay in sync.
+  function appendDelta(msg, kind, delta, sepLen = 0) {
+    if (!delta) return;
+    const { blocks } = blockState(msg);
+    const field = kind === 'thinking' ? 'thinking' : 'content';
+    const start = msg[field]?.length || 0;
+    msg[field] = (msg[field] || '') + delta;
+    appendSpan(blocks, kind, start + sepLen, delta.length - sepLen);
   }
 
   function toolUpdate(msg, tool) {
+    const live = blockState(msg);
     const items = messageTools(msg);
     const { indexes } = toolCache.get(msg);
     const index = indexes.get(tool.id) ?? items.length;
     items[index] = tool;
     indexes.set(tool.id, index);
-    if (msg.status === 'streaming') {
-      const live = ensureLiveBlockState(msg);
-      if (!live.toolIds.has(tool.id)) {
-        live.toolIds.add(tool.id);
-        live.blocks.push({ kind: 'tool', start: 0, length: 0, toolId: tool.id });
-      }
+    const view = views.get(msg.id);
+    if (!live.toolIds.has(tool.id)) {
+      live.toolIds.add(tool.id);
+      live.blocks.push({ kind: 'tool', start: 0, length: 0, toolId: tool.id });
+    } else if (view && !view.toolRows.has(tool.id)) {
+      // A late tool payload can fill an earlier block that the snapshot could not render.
+      view.blocks = null;
+    } else {
+      view?.dirtyToolIds.add(tool.id);
     }
-    views.get(msg.id)?.dirtyToolIds.add(tool.id);
   }
 
-  function isCollapsed(msg) {
-    const existing = views.get(msg.id);
-    if (existing) return existing.collapsed;
-    return closedByUser.has(msg.id);
-  }
+  const labelCache = new WeakMap();
 
-  function summary(msg, activity) {
-    if (!hasTrace(msg)) return '';
-    const tools = messageTools(msg);
-    const hasThinking = typeof msg.thinking === 'string' && msg.thinking.trim().length > 0;
+  function traceLabel(msg, tools) {
+    const hasThinking = typeof msg.thinking === 'string' && /\S/.test(msg.thinking);
+    const cached = labelCache.get(msg);
+    if (cached && cached.status === msg.status && cached.hasThinking === hasThinking) return cached.label;
     let label = hasThinking ? '思考过程' : '执行轨迹';
     if (msg.status !== 'streaming' && tools.length) {
       const verbs = new Set(tools.map(t => classifyToolCall(t).verb));
@@ -343,7 +325,15 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       if (verbs.size > 4) label += '等';
       if (tools.some(t => t.isError || t.status === 'error')) label += ' · 有失败';
     }
-    const collapsed = isCollapsed(msg);
+    labelCache.set(msg, { status: msg.status, hasThinking, label });
+    return label;
+  }
+
+  function summary(msg, activity) {
+    if (!hasTrace(msg)) return '';
+    const tools = messageTools(msg);
+    const label = traceLabel(msg, tools);
+    const collapsed = views.get(msg.id)?.collapsed ?? closedByUser.has(msg.id);
     return `<div class="thinking-box" data-streaming="${msg.status === 'streaming'}" data-collapsed="${collapsed}">` +
       '<div class="thinking-box-header">' +
         `<button type="button" class="thinking-box-toggle" aria-expanded="${!collapsed}">` +
@@ -386,39 +376,47 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   }
 
   function updateToolRow(view, row, tool) {
-    const info = classifyToolCall(tool);
+    const info = row.tool === tool && row.info ? row.info : classifyToolCall(tool);
     row.tool = tool;
+    row.info = info;
     const el = row.element;
     if (el.dataset.kind !== info.cat) {
       el.dataset.kind = info.cat;
-      const idleIcon = el.querySelector('.trace-icon-idle');
-      if (idleIcon) idleIcon.innerHTML = icons[info.cat] || icons.tool;
+      if (row.iconEl) row.iconEl.innerHTML = icons[info.cat] || icons.tool;
     }
-    const kindEl = el.querySelector('.trace-kind');
-    if (kindEl.textContent !== info.verb) kindEl.textContent = info.verb;
+    if (row.kindEl.textContent !== info.verb) row.kindEl.textContent = info.verb;
 
     const rawInput = tool.input && String(tool.input).trim() !== '{}' ? String(tool.input) : '';
     const previewText = preview(info.target || rawInput || '');
-    el.querySelector('.trace-preview').textContent = previewText;
-    el.dataset.hasPreview = previewText ? 'true' : 'false';
+    if (row.previewEl.textContent !== previewText) row.previewEl.textContent = previewText;
+    const hasPreview = previewText ? 'true' : 'false';
+    if (el.dataset.hasPreview !== hasPreview) el.dataset.hasPreview = hasPreview;
 
     const isRunning = tool.status === 'running' && view.msg.status === 'streaming';
-    el.dataset.running = isRunning ? 'true' : 'false';
+    const running = isRunning ? 'true' : 'false';
+    if (el.dataset.running !== running) el.dataset.running = running;
     const isError = !!tool.isError || tool.status === 'error';
     el.classList.toggle('is-error', isError);
 
-    const statusEl = el.querySelector('.trace-status');
+    let statusClass = 'trace-status';
+    let statusKey = '';
+    let statusHtml = '';
     if (isError) {
       const code = extractExitCode(tool);
-      statusEl.className = 'trace-status is-pill is-error';
-      statusEl.innerHTML = '<span class="trace-badge-dot" aria-hidden="true"></span>' +
+      statusClass = 'trace-status is-pill is-error';
+      statusKey = `error:${code ?? ''}`;
+      statusHtml = '<span class="trace-badge-dot" aria-hidden="true"></span>' +
         escapeHtml(code !== null ? `退出码 ${code}` : '失败');
     } else if (tool.status === 'running' && view.msg.status !== 'streaming') {
-      statusEl.className = 'trace-status is-pill is-stopped';
-      statusEl.innerHTML = '<span class="trace-badge-dot" aria-hidden="true"></span>已中止';
-    } else {
-      statusEl.className = 'trace-status';
-      statusEl.textContent = '';
+      statusClass = 'trace-status is-pill is-stopped';
+      statusKey = 'stopped';
+      statusHtml = '<span class="trace-badge-dot" aria-hidden="true"></span>已中止';
+    }
+    if (row.statusKey !== statusKey) {
+      row.statusEl.className = statusClass;
+      if (statusHtml) row.statusEl.innerHTML = statusHtml;
+      else row.statusEl.textContent = '';
+      row.statusKey = statusKey;
     }
     if (el.open) renderToolBody(row);
   }
@@ -430,45 +428,35 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   function updateThoughtPreview(view, row) {
     const raw = (view.msg.thinking || '').slice(row.start, row.end);
     const isRunning = isThoughtRunning(view, row);
-    row.element.dataset.running = isRunning ? 'true' : 'false';
+    const running = isRunning ? 'true' : 'false';
+    if (row.element.dataset.running !== running) row.element.dataset.running = running;
     const line = isRunning
-      ? (latestCompletedParagraphFirstLine(raw) || firstNonEmptyLine(raw))
+      ? (runningPreviewLine(raw, row) || firstNonEmptyLine(raw))
       : firstNonEmptyLine(raw);
-    row.preview.textContent = line;
-    row.element.dataset.hasPreview = line ? 'true' : 'false';
-  }
-
-  function getRowCache(row, key) {
-    let cache = row.translations.get(key);
-    if (!cache) {
-      cache = new Map();
-      row.translations.set(key, cache);
-    }
-    return cache;
+    if (row.preview.textContent !== line) row.preview.textContent = line;
+    const hasPreview = line ? 'true' : 'false';
+    if (row.element.dataset.hasPreview !== hasPreview) row.element.dataset.hasPreview = hasPreview;
   }
 
   function showThoughtText(view, row) {
     if (!row.textEl) return;
     const raw = (view.msg.thinking || '').slice(row.start, row.end);
-    const showOriginal = !row.translate || row.failed;
-    if (showOriginal) {
-      row.textEl.textContent = raw;
-      return;
+    let next = raw;
+    if (row.translate && !row.failed) {
+      const cache = row.translations.get(defaultModel());
+      if (cache && cache.size > 0) {
+        const fragments = reasoningFragments(raw, row.start, isThoughtRunning(view, row), true);
+        next = fragments.map(f => (cache.get(f.text) ?? f.text) + f.suffix).join('');
+      }
     }
-    const cache = row.translations.get(defaultModel());
-    if (!cache || cache.size === 0) {
-      row.textEl.textContent = raw;
-      return;
-    }
-    const fragments = reasoningFragments(raw, row.start, isThoughtRunning(view, row), true);
-    row.textEl.textContent = fragments.map(f => (cache.get(f.text) ?? f.text) + f.suffix).join('');
+    if (row.textEl.textContent !== next) row.textEl.textContent = next;
   }
 
   function syncThoughtControls(view, row) {
     if (!row.langBar) return;
     const raw = (view.msg.thinking || '').slice(row.start, row.end);
     const cache = row.translations.get(defaultModel());
-    const hasTranslatable = (cache && cache.size > 0) || row.failed || (row.translatable ?? needsTranslation(raw));
+    const hasTranslatable = cache?.size || row.failed || (row.translatable ??= needsTranslation(raw));
     row.langBar.hidden = !hasTranslatable;
     const showOriginal = !row.translate || row.failed;
     row.toggleBtn.textContent = showOriginal ? '翻译为中文' : '查看原文';
@@ -491,34 +479,31 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     if (!body) {
       body = document.createElement('div');
       body.className = 'trace-body trace-thought-body';
-      body.innerHTML =
-        '<div class="trace-row-lang">' +
-          '<button type="button" class="trace-toggle"></button>' +
-          '<span role="status"></span>' +
-          '<button type="button" class="trace-retry" hidden>重试</button>' +
-        '</div>' +
-        '<div class="trace-thought-text"></div>';
+      body.innerHTML = '<div class="trace-row-lang">' +
+        '<button type="button" class="trace-toggle"></button><span role="status"></span>' +
+        '<button type="button" class="trace-retry" hidden>重试</button>' +
+        '</div><div class="trace-thought-text"></div>';
       row.langBar = body.querySelector('.trace-row-lang');
       row.toggleBtn = body.querySelector('.trace-toggle');
       row.statusEl = body.querySelector('[role="status"]');
       row.retryBtn = body.querySelector('.trace-retry');
       row.textEl = body.querySelector('.trace-thought-text');
-      row.toggleBtn.onclick = () => {
-        if (row.failed) return;
-        row.translate = !row.translate;
+      const applyChoice = () => {
         if (view.activeRow === row) cancel(view);
         syncThoughtControls(view, row);
         showThoughtText(view, row);
         schedule(view);
       };
+      row.toggleBtn.onclick = () => {
+        if (row.failed) return;
+        row.translate = !row.translate;
+        applyChoice();
+      };
       row.retryBtn.onclick = () => {
         row.translate = true;
         row.failed = false;
         row.failReason = '';
-        if (view.activeRow === row) cancel(view);
-        syncThoughtControls(view, row);
-        showThoughtText(view, row);
-        schedule(view);
+        applyChoice();
       };
       row.element.append(body);
     }
@@ -536,7 +521,7 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     if (view.activeRow === row) cancel(view);
   }
 
-  function createThoughtItem(view, start, end, savedState = null) {
+  function createThoughtItem(view, start, end) {
     const element = rowElement('thought', '思考');
     const row = {
       kind: 'thinking',
@@ -544,8 +529,8 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       end,
       element,
       preview: element.querySelector('.trace-preview'),
-      translations: savedState?.translations || new Map(),
-      translate: savedState?.translate ?? (state.settings.autoTranslateThinking !== false),
+      translations: new Map(),
+      translate: state.settings.autoTranslateThinking !== false,
       failed: false,
       failReason: '',
       translatable: undefined,
@@ -557,32 +542,37 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     };
     element.addEventListener('toggle', () => {
       if (element.open) {
+        view.openThoughts.add(row);
         ensureThoughtBody(view, row);
         schedule(view);
       } else {
+        view.openThoughts.delete(row);
         clearThoughtBody(view, row);
       }
     });
-    if (savedState?.open) {
-      element.open = true;
-      ensureThoughtBody(view, row);
-    }
     return row;
   }
 
-  function createToolItem(view, tool, savedOpen = false) {
+  function createToolItem(view, tool) {
     const info = classifyToolCall(tool);
     const element = rowElement(info.cat, info.verb);
-    const row = { kind: 'tool', toolId: tool.id, tool, element };
+    const row = {
+      kind: 'tool',
+      toolId: tool.id,
+      tool,
+      info,
+      element,
+      kindEl: element.querySelector('.trace-kind'),
+      previewEl: element.querySelector('.trace-preview'),
+      statusEl: element.querySelector('.trace-status'),
+      iconEl: element.querySelector('.trace-icon-idle'),
+      statusKey: undefined
+    };
     element.addEventListener('toggle', () => {
       if (element.open) renderToolBody(row);
       else element.querySelector('.trace-body')?.remove();
     });
     updateToolRow(view, row, tool);
-    if (savedOpen) {
-      element.open = true;
-      renderToolBody(row);
-    }
     return row;
   }
 
@@ -590,150 +580,213 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     const element = document.createElement('div');
     element.className = 'msg-body msg-text-block';
     element.dataset.kind = 'text';
-    element.innerHTML = renderMarkdown(sliceText);
+    paintMarkdown(element, sliceText);
     return { kind: 'text', start, end, element, renderedText: sliceText };
   }
 
-  function computeDisplayEntries(msg) {
-    const blocks = getBlocks(msg);
+  function computeDisplayEntries(msg, blocks, fromBlock, tools) {
     const thinking = String(msg.thinking || '');
     const content = String(msg.content || '');
-    const toolsById = new Map(messageTools(msg).map(t => [t.id, t]));
+    const { items: toolItems, indexes: toolIndexes } = tools;
     const entries = [];
-    for (const b of blocks) {
+    for (let blockIndex = fromBlock; blockIndex < blocks.length; blockIndex++) {
+      const b = blocks[blockIndex];
       if (b.kind === 'thinking') {
         const end = Math.min(thinking.length, b.start + b.length);
         if (b.start >= end) continue;
         let s = b.start;
         while (s < end && /\s/.test(thinking[s])) s++;
-        const e = s + thinking.slice(s, end).trimEnd().length;
-        if (e > s) entries.push({ kind: 'thinking', start: s, end: e });
+        let e = end;
+        while (e > s && /\s/.test(thinking[e - 1])) e--;
+        if (e > s) entries.push({ kind: 'thinking', key: `thinking:${s}`, blockIndex, start: s, end: e });
       } else if (b.kind === 'tool') {
-        const tool = b.toolId ? toolsById.get(b.toolId) : null;
-        if (tool) entries.push({ kind: 'tool', toolId: tool.id, tool });
+        const index = b.toolId ? toolIndexes.get(b.toolId) : undefined;
+        const tool = index === undefined ? null : toolItems[index];
+        if (tool) entries.push({ kind: 'tool', key: `tool:${tool.id}`, blockIndex, toolId: tool.id, tool });
       } else if (b.kind === 'text') {
         const end = Math.min(content.length, b.start + b.length);
         if (b.start >= end) continue;
         const slice = content.slice(b.start, end).trim();
-        if (slice) entries.push({ kind: 'text', start: b.start, end, slice });
+        if (slice) entries.push({ kind: 'text', key: `text:${b.start}`, blockIndex, start: b.start, end, slice });
       }
     }
     return entries;
   }
 
+  function updateDisplayItem(view, item, e, sync) {
+    item.blockIndex = e.blockIndex;
+    if (e.kind === 'thinking') {
+      const changed = sync.full && sync.previousThinking.slice(item.start, item.end) !==
+        (view.msg.thinking || '').slice(e.start, item.end);
+      if (changed || sync.full) {
+        item.paraOffset = 0;
+        item.priorSummary = '';
+      }
+      if (changed) {
+        if (view.activeRow === item) cancel(view);
+        item.translations.clear();
+        item.failed = false;
+        item.failReason = '';
+      }
+      if (changed || item.end !== e.end) {
+        item.end = e.end;
+        item.translatable = undefined;
+        sync.thoughtChanged = true;
+        sync.previewRows.add(item);
+        sync.bodyRows.add(item);
+      } else if (sync.full && item.textEl) {
+        sync.bodyRows.add(item);
+      }
+    } else if (e.kind === 'tool') {
+      const prev = item.tool;
+      const next = e.tool;
+      if ((prev !== next && (
+          prev.status !== next.status || prev.output !== next.output || prev.input !== next.input ||
+          prev.name !== next.name || prev.isError !== next.isError || prev.exitCode !== next.exitCode)) ||
+          (sync.streamingChanged && (prev.status === 'running' || next.status === 'running'))) {
+        updateToolRow(view, item, next);
+      }
+    } else if (item.end !== e.end || (sync.full && item.renderedText !== e.slice)) {
+      item.end = e.end;
+      item.renderedText = e.slice;
+      paintMarkdown(item.element, e.slice);
+    }
+  }
+
+  function syncDisplayItems(view, entries, fromIndex, sync) {
+    let i = 0;
+    while (i < entries.length && view.items[fromIndex + i]?.key === entries[i].key) {
+      updateDisplayItem(view, view.items[fromIndex + i], entries[i], sync);
+      i++;
+    }
+    const offset = fromIndex + i;
+    if (offset === view.items.length && i === entries.length) return;
+
+    // Appends touch only the suffix. A reordered snapshot can reuse rows and in-flight translations.
+    const reused = offset < view.items.length;
+    const buckets = new Map();
+    if (reused) {
+      for (const item of view.items.splice(offset)) {
+        const bucket = buckets.get(item.key);
+        if (bucket) bucket.push(item);
+        else buckets.set(item.key, [item]);
+      }
+    }
+    for (; i < entries.length; i++) {
+      const entry = entries[i];
+      const existing = reused ? buckets.get(entry.key)?.shift() : undefined;
+      const item = existing || (entry.kind === 'thinking'
+        ? createThoughtItem(view, entry.start, entry.end)
+        : entry.kind === 'tool'
+          ? createToolItem(view, entry.tool)
+          : createTextItem(entry.start, entry.end, entry.slice));
+      item.key = entry.key;
+      item.blockIndex = entry.blockIndex;
+      if (!existing) {
+        if (item.kind === 'thinking') {
+          sync.previewRows.add(item);
+          sync.thoughtChanged = true;
+        } else if (item.kind === 'tool') {
+          const rows = view.toolRows.get(item.toolId) || new Set();
+          rows.add(item);
+          view.toolRows.set(item.toolId, rows);
+        }
+      } else {
+        updateDisplayItem(view, item, entry, sync);
+      }
+      view.items.push(item);
+    }
+    for (const bucket of buckets.values()) {
+      for (const item of bucket) {
+        if (view.activeRow === item) cancel(view);
+        view.openThoughts.delete(item);
+        if (item.kind === 'tool') {
+          const rows = view.toolRows.get(item.toolId);
+          rows.delete(item);
+          if (!rows.size) view.toolRows.delete(item.toolId);
+        }
+        sync.discarded.add(item);
+      }
+    }
+    // Place only new or out-of-order nodes instead of detaching and reinserting the whole suffix.
+    let cursor = view.list.childNodes[offset] || null;
+    for (let k = offset; k < view.items.length; k++) {
+      const el = view.items[k].element;
+      if (el === cursor) cursor = cursor.nextSibling;
+      else view.list.insertBefore(el, cursor);
+    }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      cursor.remove();
+      cursor = next;
+    }
+  }
+
   function update(view, msg) {
-    const prevStreaming = view.msg.status === 'streaming';
-    const prevThinking = String(view.msg.thinking || '');
-    const nextThinking = String(msg.thinking || '');
+    const prevMsg = view.msg;
+    const prevStreaming = view.streaming;
+    const isStreaming = msg.status === 'streaming';
     const prevLast = view.lastItem;
     view.msg = msg;
+    view.streaming = isStreaming;
 
-    const entries = computeDisplayEntries(msg);
-    const prefixCompatible = entries.length >= view.items.length && view.items.every((item, i) => {
-      const e = entries[i];
-      if (!e || item.kind !== e.kind) return false;
-      if (item.kind === 'thinking') {
-        return item.start === e.start &&
-          nextThinking.slice(item.start, item.end) === prevThinking.slice(item.start, item.end);
+    messageTools(msg);
+    const toolsState = toolCache.get(msg);
+    if (view.dirtyToolIds.size) {
+      for (const id of view.dirtyToolIds) {
+        const rows = view.toolRows.get(id);
+        const index = toolsState.indexes.get(id);
+        if (!rows || index === undefined) continue;
+        const tool = toolsState.items[index];
+        if (tool) for (const row of rows) updateToolRow(view, row, tool);
       }
-      if (item.kind === 'tool') return item.toolId === e.toolId;
-      return item.start === e.start;
-    });
-
-    let thoughtChanged = false;
-    if (!prefixCompatible) {
-      cancel(view);
-      const savedThoughts = new Map();
-      const savedTools = new Map();
-      for (const item of view.items) {
-        if (item.kind === 'thinking') {
-          savedThoughts.set(item.start, {
-            open: item.element.open,
-            translations: item.translations,
-            translate: item.translate
-          });
-        } else if (item.kind === 'tool') {
-          savedTools.set(item.toolId, item.element.open);
-        }
-      }
-      view.list.replaceChildren();
-      view.items = [];
-      view.thoughts = [];
-      const fragment = document.createDocumentFragment();
-      for (const e of entries) {
-        let item;
-        if (e.kind === 'thinking') {
-          item = createThoughtItem(view, e.start, e.end, savedThoughts.get(e.start));
-          view.thoughts.push(item);
-        } else if (e.kind === 'tool') {
-          item = createToolItem(view, e.tool, savedTools.get(e.toolId));
-        } else {
-          item = createTextItem(e.start, e.end, e.slice);
-        }
-        view.items.push(item);
-        fragment.append(item.element);
-      }
-      if (fragment.childElementCount) view.list.append(fragment);
-      thoughtChanged = true;
-    } else {
-      for (let i = 0; i < view.items.length; i++) {
-        const item = view.items[i];
-        const e = entries[i];
-        if (item.kind === 'thinking') {
-          if (item.end !== e.end) {
-            item.end = e.end;
-            item.translatable = undefined;
-            thoughtChanged = true;
-            if (item.textEl) {
-              showThoughtText(view, item);
-              syncThoughtControls(view, item);
-            }
-          }
-        } else if (item.kind === 'tool') {
-          const prev = item.tool;
-          const next = e.tool;
-          if (view.dirtyToolIds.has(item.toolId) ||
-              prev.status === 'running' || prev.output !== next.output || prev.input !== next.input ||
-              prev.name !== next.name || prev.status !== next.status || prev.isError !== next.isError ||
-              prev.exitCode !== next.exitCode) {
-            updateToolRow(view, item, next);
-          }
-        } else if (item.kind === 'text') {
-          if (item.end !== e.end || item.renderedText !== e.slice) {
-            item.end = e.end;
-            item.renderedText = e.slice;
-            item.element.innerHTML = renderMarkdown(e.slice);
-          }
-        }
-      }
-      const fragment = document.createDocumentFragment();
-      for (let i = view.items.length; i < entries.length; i++) {
-        const e = entries[i];
-        let item;
-        if (e.kind === 'thinking') {
-          item = createThoughtItem(view, e.start, e.end);
-          view.thoughts.push(item);
-          thoughtChanged = true;
-        } else if (e.kind === 'tool') {
-          item = createToolItem(view, e.tool);
-        } else {
-          item = createTextItem(e.start, e.end, e.slice);
-        }
-        view.items.push(item);
-        fragment.append(item.element);
-      }
-      if (fragment.childElementCount) view.list.append(fragment);
     }
 
+    const { blocks } = blockState(msg);
+    const tailOnly = msg === prevMsg && view.blocks === blocks && view.scannedBlocks <= blocks.length;
+    let firstBlock = 0;
+    let fromItem = 0;
+    if (tailOnly) {
+      firstBlock = view.scannedBlocks > 0 ? view.scannedBlocks - 1 : 0;
+      fromItem = view.items.length && view.items[view.items.length - 1].blockIndex === firstBlock
+        ? view.items.length - 1
+        : view.items.length;
+    }
+    const entries = computeDisplayEntries(msg, blocks, firstBlock, toolsState);
+    const sync = {
+      full: !tailOnly,
+      previousThinking: prevMsg.thinking || '',
+      streamingChanged: prevStreaming !== isStreaming,
+      discarded: new Set(),
+      previewRows: new Set(),
+      bodyRows: new Set(),
+      thoughtChanged: false
+    };
+    syncDisplayItems(view, entries, fromItem, sync);
+
+    view.blocks = blocks;
+    view.scannedBlocks = blocks.length;
     view.dirtyToolIds.clear();
-    if (thoughtChanged) view.lastDelta = performance.now();
     view.lastItem = view.items[view.items.length - 1] || null;
-    if (thoughtChanged || prevLast !== view.lastItem || (prevStreaming && msg.status !== 'streaming')) {
-      for (const row of view.thoughts) updateThoughtPreview(view, row);
+    if (prevLast !== view.lastItem || prevStreaming !== isStreaming) {
+      if (prevLast?.kind === 'thinking' && !sync.discarded.has(prevLast)) sync.previewRows.add(prevLast);
+      if (view.lastItem?.kind === 'thinking') sync.previewRows.add(view.lastItem);
     }
-    const toolCount = messageTools(msg).length;
-    view.filter.hidden = view.collapsed || toolCount < 2;
-    schedule(view);
+    for (const row of sync.bodyRows) {
+      if (!sync.discarded.has(row) && row.textEl) {
+        showThoughtText(view, row);
+        syncThoughtControls(view, row);
+      }
+    }
+    for (const row of sync.previewRows) {
+      if (!sync.discarded.has(row)) updateThoughtPreview(view, row);
+    }
+    if (sync.thoughtChanged) view.lastDelta = performance.now();
+    const filterHidden = view.collapsed || toolsState.items.length < 2;
+    if (view.filter.hidden !== filterHidden) view.filter.hidden = filterHidden;
+    if (sync.thoughtChanged || sync.full || prevStreaming !== isStreaming || sync.bodyRows.size || view.timer) {
+      schedule(view);
+    }
   }
 
   function cancel(view) {
@@ -751,7 +804,7 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   function nextTranslationJob(view, allowTail) {
     const key = defaultModel();
     let waitingTail = false;
-    for (const row of view.thoughts) {
+    for (const row of view.openThoughts) {
       if (!row.element.open || !row.translate || row.failed) continue;
       const raw = (view.msg.thinking || '').slice(row.start, row.end);
       const cache = row.translations.get(key);
@@ -772,7 +825,7 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   }
 
   function schedule(view) {
-    if (view.collapsed || view.request || view.timer || !view.thoughts.length) return;
+    if (view.collapsed || view.request || view.timer || view.openThoughts.size === 0) return;
     const { job, waitingTail } = nextTranslationJob(view, false);
     if (job) {
       view.timer = setTimeout(() => translate(view), view.msg.status === 'streaming' ? 180 : 40);
@@ -812,7 +865,12 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       if (controller.signal.aborted) return;
       const translated = result?.translations?.[0];
       if (typeof translated !== 'string' || !translated.trim()) throw new Error('译文为空');
-      getRowCache(row, key).set(frag.text, translated);
+      let cache = row.translations.get(key);
+      if (!cache) {
+        cache = new Map();
+        row.translations.set(key, cache);
+      }
+      cache.set(frag.text, translated);
       showThoughtText(view, row);
       syncThoughtControls(view, row);
     } catch (error) {
@@ -865,8 +923,12 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
       conversationId: state.activeId,
       collapsed: box.dataset.collapsed === 'true',
       items: [],
-      thoughts: [],
+      openThoughts: new Set(),
+      toolRows: new Map(),
       dirtyToolIds: new Set(),
+      blocks: null,
+      scannedBlocks: 0,
+      streaming: msg.status === 'streaming',
       lastItem: null,
       lastDelta: 0,
       timer: null,
@@ -947,27 +1009,12 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
     update(view, msg);
   }
 
-  function restoreTimeline(timeline) {
-    for (const id of [...views.keys()]) {
-      const msg = findMsg(id);
-      if (!msg || !timeline.querySelector(`[data-msg-id="${id}"]`)) {
-        const view = views.get(id);
-        if (view) cancel(view);
-        views.delete(id);
-      }
-    }
-    for (const card of timeline.querySelectorAll('[data-msg-id]')) {
-      if (!card.querySelector('.thinking-box')) continue;
-      const msg = findMsg(Number(card.dataset.msgId));
-      if (msg) restore(msg, card);
-    }
-  }
-
   function settingsChanged() {
     const auto = state.settings.autoTranslateThinking !== false;
     for (const view of views.values()) {
       cancel(view);
-      for (const row of view.thoughts) {
+      for (const row of view.items) {
+        if (row.kind !== 'thinking') continue;
         row.translate = auto;
         row.failed = false;
         row.failReason = '';
@@ -981,8 +1028,8 @@ export function createThinkingTrace({ state, api, findMsg, getExecutableAgents, 
   }
 
   return {
-    bind, hasTrace, summary, restore, restoreTimeline,
-    textDelta, thinkingDelta, toolUpdate,
+    bind, hasTrace, summary, restore,
+    appendDelta, toolUpdate,
     discard, clear, readSettings, populateModels, settingsChanged
   };
 }

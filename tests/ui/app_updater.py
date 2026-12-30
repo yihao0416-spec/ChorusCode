@@ -133,7 +133,7 @@ def verify_corner_version_badge_and_interval_setting(page: Page) -> None:
     install_fixture(page)
     corner = page.locator("#cornerVersionTag")
     assert corner.is_visible()
-    assert corner.inner_text() == "v0.1.53"
+    assert corner.inner_text() == "v0.1.54"
     box = corner.bounding_box()
     assert box is not None and box["x"] > 1000 and box["y"] > 780, box
 
@@ -173,7 +173,7 @@ def install_update_api_stub(page: Page, check: dict, downloading: dict | None = 
 
 def available_update(version: str = "0.4.0") -> dict:
     return {
-        "currentVersion": "0.1.53",
+        "currentVersion": "0.1.54",
         "status": "available",
         "latestVersion": version,
         "releaseNotes": "- test: 内部记录\n- chore: 内部记录\n- feat: 可读的旧版更新",
@@ -314,7 +314,16 @@ def verify_prompt_downloads_and_installs_in_app(page: Page) -> None:
     assert "abcdef123456" in page.locator("#updatePromptProgressText").inner_text()
     assert not page.locator("#btnUpdatePromptPrimary").is_disabled()
 
+    page.evaluate("""() => {
+        const api = window.api;
+        window.api = async (path, opts) => {
+            if (path === '/api/update/apply') await new Promise(resolve => window.resumeInstall = resolve);
+            return api(path, opts);
+        };
+    }""")
     primary.click()
+    primary.click()
+    page.evaluate("window.resumeInstall()")
     page.wait_for_function(
         "() => window.updateTestCalls.filter(path => path === '/api/update/apply').length === 1"
     )
@@ -322,6 +331,12 @@ def verify_prompt_downloads_and_installs_in_app(page: Page) -> None:
         "() => document.getElementById('btnUpdatePromptPrimary').textContent === '正在安装并重启…'"
     )
     assert page.locator("#modalUpdatePrompt").is_visible()
+    page.evaluate("""() => {
+        window.api = async () => ({ ...state.updateState, status:'error', error:'安装未完成' });
+    }""")
+    page.wait_for_function("() => state.updateState.status === 'error'", timeout=5000)
+    assert not primary.is_disabled()
+    assert "安装未完成" in page.locator("#updatePromptSub").inner_text()
 
 
 def verify_permission_popover_only_controls_permissions(page: Page) -> None:
@@ -330,7 +345,7 @@ def verify_permission_popover_only_controls_permissions(page: Page) -> None:
 
     def handle_api(route):
         req = route.request
-        if req.url.endswith("/api/settings") and req.method == "PUT":
+        if req.url.endswith("/api/settings") and req.method == "PATCH":
             body = req.post_data_json
             captured.append(body)
             route.fulfill(content_type="application/json", json=body)
@@ -353,7 +368,7 @@ def verify_permission_popover_only_controls_permissions(page: Page) -> None:
 
     pop.locator('[data-perm-pick="safe"]').click()
     page.wait_for_function("() => document.getElementById('permPopover').hidden === true", timeout=2000)
-    assert len(captured) == 1 and captured[0]["permissionPolicy"] == "safe", captured
+    assert captured == [{"permissionPolicy": "safe"}], captured
     assert "安全审批" in pill.inner_text()
 
     pill.click()

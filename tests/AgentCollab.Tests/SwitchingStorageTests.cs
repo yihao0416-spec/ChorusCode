@@ -342,6 +342,61 @@ public sealed class SwitchingStorageTests : IDisposable
     }
 
     [Fact]
+    public void SwitchingNeverRestoresAClearedSessionFromAnOldMemberCopy()
+    {
+        var (db, member) = Seed();
+        var before = db.GetMember(member.Id)!;
+        db.UpdateMemberRuntime(member.Id, clearSession: true, lastSeenMessageId: 0);
+        var next = new ConversationMember { Id = member.Id, AgentId = "codex" };
+        db.CommitAgentSwitch(before, next, "permanent", "", "", 45, preserveSession: true);
+        Assert.Null(db.GetAgentSession(member.Id, "claude", before.ModelOverride));
+    }
+
+    [Theory]
+    [InlineData("permanent")]
+    [InlineData("once")]
+    public void SwitchingRejectsChangedModelOnSameAgent(string mode)
+    {
+        var (db, member) = Seed();
+        var before = db.GetMember(member.Id)!;
+        db.UpdateMemberRuntime(member.Id, modelOverride: "updated-model", clearSession: true);
+        var after = new ConversationMember { Id = member.Id, AgentId = "codex" };
+        Assert.Throws<InvalidOperationException>(() =>
+            db.CommitAgentSwitch(before, after, mode, "", "stale", 45, preserveSession: true));
+        Assert.Equal("updated-model", db.GetMember(member.Id)!.ModelOverride);
+        Assert.Empty(db.GetAgentSwitchHistory("room", member.Id));
+        Assert.Null(db.GetPendingTransfer(member.Id));
+        Assert.Null(db.GetAgentSession(member.Id, "claude", "updated-model"));
+    }
+
+    [Fact]
+    public void SwitchHistoryWriteFailureRollsBackMemberSessionAndHandoff()
+    {
+        var (db, member) = Seed();
+        using var conn = new SqliteConnection($"Data Source={db.DbPath};Pooling=false");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TRIGGER reject_history BEFORE INSERT ON agent_switch_history
+            BEGIN SELECT RAISE(ABORT,'history unavailable'); END;
+            """;
+        cmd.ExecuteNonQuery();
+        var before = db.GetMember(member.Id)!;
+        var after = new ConversationMember { Id = member.Id, AgentId = "codex" };
+        void Switch() => db.CommitAgentSwitch(before, after, "permanent", "", "handoff", 45, true);
+        Assert.Contains("history unavailable", Assert.Throws<SqliteException>(Switch).Message);
+        var current = db.GetMember(member.Id)!;
+        Assert.Equal((before.AgentId, before.ProviderSessionId), (current.AgentId, current.ProviderSessionId));
+        Assert.Null(db.GetPendingTransfer(member.Id));
+        Assert.Null(db.GetAgentSession(member.Id, before.AgentId, before.ModelOverride));
+        cmd.CommandText = "DROP TRIGGER reject_history";
+        cmd.ExecuteNonQuery();
+        Switch();
+        Assert.Single(db.GetAgentSwitchHistory("room", member.Id));
+        Assert.Equal("handoff", db.GetPendingTransfer(member.Id)!.Value.Summary);
+    }
+
+    [Fact]
     public void CommitAgentSwitchBacksUpLatestPersistedSessionProgress()
     {
         var (db, member) = Seed();

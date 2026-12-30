@@ -7,6 +7,72 @@ namespace AgentCollab.Tests;
 
 public class InterjectQueueTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetryUsesTheCurrentTaskEvenWhenACompletedRunPredatesTheHistoryWindow(bool group)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-retry-window-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, group ? ConversationKinds.Group : ConversationKinds.Direct);
+            if (group) db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent" });
+            var prior = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "previous task", SenderType = "user" });
+            db.SaveRunProgress(room.Id, new RunProgress(prior.Id, prior.Id, 0, "completed", ["member"], []));
+            File.WriteAllText(Path.Combine(root, "requirements.txt"), "keep the launch screen");
+            var current = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "latest task @file:requirements.txt", SenderType = "user" });
+            for (int i = 0; i < 33; i++) db.InsertMessage(ChatMessage.Notice(room.Id, "log", "step"));
+            var parent = group ? db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "assignment",
+                SenderType = "agent", SenderMemberId = "lead", ParentMessageId = current.Id }) : current;
+            var failed = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent",
+                SenderAgentId = "agent", SenderMemberId = "member", ParentMessageId = parent.Id, Status = MessageStatuses.Error });
+            string? prompt = null;
+            var orch = CreateOrchestrator(root, db, new CallbackDriver(req => { prompt = req.Prompt; return EmptyEvents(); }));
+            await orch.RetryAgentMessageAsync(room.Id, failed.Id);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Contains(current.Content, prompt);
+            Assert.Contains("keep the launch screen", prompt);
+            Assert.DoesNotContain(prior.Content, prompt);
+            if (group) Assert.Contains(parent.Content, prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetryingAfterFileChangedUsesCurrentAttachmentContents(bool separateWorktree)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-refresh-files-").FullName;
+        try
+        {
+            var worktree = separateWorktree ? Directory.CreateDirectory(Path.Combine(root, "branch")).FullName : "";
+            var db = CreateDatabase(root, out var room, worktree: worktree);
+            if (separateWorktree) File.WriteAllText(Path.Combine(root, "sample.txt"), "wrong workspace");
+            var path = Path.Combine(separateWorktree ? worktree : root, "sample.txt");
+            File.WriteAllText(path, "obsolete version");
+            string? prompt = null;
+            async IAsyncEnumerable<AgentStreamEvent> Fail(AgentRunRequest req)
+            {
+                prompt = req.Prompt;
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.Error, Text: "driver stopped");
+            }
+            var orch = CreateOrchestrator(root, db, new CallbackDriver(Fail));
+            await orch.HandleUserMessageAsync(room.Id, "read @file:sample.txt");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Contains("obsolete version", prompt);
+            Assert.DoesNotContain("wrong workspace", prompt);
+            var reply = Assert.Single(db.GetMessages(room.Id), message => message.SenderType == "agent");
+            File.WriteAllText(path, "corrected version");
+            await orch.RetryAgentMessageAsync(room.Id, reply.Id);
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Contains("corrected version", prompt);
+            Assert.DoesNotContain("obsolete version", prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
     [Fact]
     public async Task RestartRestoresClaimedAndPendingMessagesWithoutAutomaticReplay()
     {
@@ -125,6 +191,80 @@ public class InterjectQueueTests
         {
             TryDelete(root);
         }
+    }
+
+    [Theory]
+    [InlineData("UPDATE ON run_progress", MessageStatuses.Error)]
+    [InlineData("INSERT ON run_progress WHEN json_extract(NEW.payload,'$.Reason') <> 'running'", MessageStatuses.Completed)]
+    [InlineData("INSERT ON message_usage", MessageStatuses.Completed)]
+    [InlineData("UPDATE OF last_seen_message_id ON conversation_members", MessageStatuses.Completed)]
+    public async Task FailedMetadataWriteReleasesRoomAndDeliversGeneratedText(string condition, string expectedStatus)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-progress-failure-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + db.DbPath);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"CREATE TRIGGER reject_progress BEFORE {condition} BEGIN SELECT RAISE(ABORT,'write failure'); END;";
+            cmd.ExecuteNonQuery();
+
+            static async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: "generated text");
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var bus = new EventBus();
+            using var subscription = bus.Subscribe(room.Id, out var events);
+            var orch = CreateOrchestrator(root, db, new CallbackDriver(Reply), bus);
+            await orch.SubmitUserMessageAsync(room.Id, "first");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            var reply = Assert.Single(db.GetMessages(room.Id), message => message.SenderType == "agent");
+            Assert.Contains("generated text", reply.Content);
+            Assert.Equal(expectedStatus, reply.Status);
+            var delivered = new List<ChatMessage>();
+            while (events.TryRead(out var evt))
+                if (evt is { Type: "message_completed", Payload: ChatMessage { SenderType: "agent" } msg }) delivered.Add(msg);
+            Assert.Equal(reply.Content, Assert.Single(delivered).Content);
+            if (expectedStatus == MessageStatuses.Error)
+                Assert.Equal("member", Assert.Single(Assert.Single(db.GetRunProgress(room.Id)!.Stages)));
+            if (condition == "INSERT ON message_usage") Assert.Equal("completed", db.GetRunProgress(room.Id)?.Reason);
+
+            cmd.CommandText = "DROP TRIGGER reject_progress";
+            cmd.ExecuteNonQuery();
+            await orch.SubmitUserMessageAsync(room.Id, "next");
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.Equal("completed", db.GetRunProgress(room.Id)?.Reason);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("missing")]
+    public async Task UnavailableFileCheckpointKeepsHistoryAndQueue(string gitRef)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-checkpoint-queue-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var orch = CreateOrchestrator(root, db, new CallbackDriver(_ => EmptyEvents()));
+            var first = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "checkpoint" });
+            db.InsertCheckpoint(new CheckpointRecord
+            {
+                Id = "cp", ConversationId = room.Id, MessageId = first.Id, WorkingDirectory = root, GitRef = gitRef
+            });
+            var next = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "keep" });
+            var pending = orch.EnqueueUserMessage(room.Id, "still pending");
+            var result = await orch.RestoreCheckpointAsync(room.Id, "cp", new RestoreCheckpointRequest(true, true));
+            await WaitUntilAsync(() => !orch.IsRunning(room.Id));
+            Assert.False(result.Ok);
+            Assert.Equal(next.Id, db.GetMessages(room.Id).Last().Id);
+            Assert.Equal(pending.Id, Assert.Single(orch.GetQueuedMessages(room.Id)).Id);
+        }
+        finally { TryDelete(root); }
     }
 
     [Fact]
@@ -317,9 +457,9 @@ public class InterjectQueueTests
         }
     }
 
-    private static GroupChatOrchestrator CreateOrchestrator(string root, AppDatabase db, IAgentDriver driver)
+    private static GroupChatOrchestrator CreateOrchestrator(string root, AppDatabase db, IAgentDriver driver, EventBus? bus = null)
     {
-        var bus = new EventBus();
+        bus ??= new EventBus();
         var approvals = new ApprovalService(bus);
         var git = new GitWorktreeService(root);
         var delegation = new DelegationService(db, bus, git, [driver]);
@@ -327,7 +467,7 @@ public class InterjectQueueTests
             new WorkspaceToolService(root), approvals, new AcpAgentDriver(approvals), [driver]);
     }
 
-    private static AppDatabase CreateDatabase(string root, out Conversation room, string kind = ConversationKinds.Direct)
+    private static AppDatabase CreateDatabase(string root, out Conversation room, string kind = ConversationKinds.Direct, string worktree = "")
     {
         var db = new AppDatabase(root);
         db.UpsertAgent(new AgentConfig
@@ -342,7 +482,7 @@ public class InterjectQueueTests
         };
         db.InsertConversation(room);
         if (kind == ConversationKinds.Direct)
-            db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent" });
+            db.UpsertMember(new ConversationMember { Id = "member", ConversationId = room.Id, AgentId = "agent", WorktreePath = worktree });
         return db;
     }
 

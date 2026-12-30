@@ -3,6 +3,9 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
   let selected = 0;
   let branch = '';
   let line = null;
+  let viewRoom = '';
+  let viewMode = '';
+  const noteChecks = new Map();
   const scope = $('reviewScope');
   const recipient = $('reviewRecipient');
   const notes = new Map();
@@ -31,15 +34,24 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
 
   async function validateNotes(id) {
     const list = notes.get(id) || [];
+    const ticket = (noteChecks.get(id) || 0) + 1;
+    noteChecks.set(id, ticket);
+    const noteKey = item => JSON.stringify([item.mode, item.path]);
     const versions = new Map();
     for (const item of list) {
-      const fileKey = item.mode + item.path;
-      if (!versions.has(fileKey)) versions.set(fileKey, fileDiff(id, item.path, item.mode));
+      const key = noteKey(item);
+      if (!versions.has(key)) versions.set(key, fileDiff(id, item.path, item.mode).catch(() => null));
     }
-    await Promise.all(list.map(async item => {
-      const current = await versions.get(item.mode + item.path);
-      item.stale = !current.files?.length || current.version !== item.version;
-    }));
+    const resolved = new Map();
+    await Promise.all([...versions].map(async ([key, promise]) => resolved.set(key, await promise)));
+    if (noteChecks.get(id) !== ticket) return;
+    const currentList = notes.get(id) || [];
+    for (const item of currentList) {
+      if (list.includes(item)) {
+        const current = resolved.get(noteKey(item));
+        item.stale = !current?.files?.length || current.version !== item.version;
+      }
+    }
     if (state.activeId === id) renderNotes();
   }
 
@@ -59,12 +71,13 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
     const discard = $('reviewFile').querySelector('button');
     if (discard) discard.onclick = async () => {
       const ok = await showConfirmDialog({title:action, message:path, detail:`${staging || '本地改动'}。${file.status === '??' ? '文件将从磁盘删除。' : '暂存区和工作区都会恢复到 HEAD。'}操作前会保存可恢复副本。`,confirmText:action,danger:true});
-      if (!ok || id !== state.activeId) return;
+      if (!ok || id !== state.activeId || viewRoom !== id) return;
       discard.disabled = true;
       try {
         await api(`${root(id)}/revert-file`, {method:'POST', body:JSON.stringify({filePath:path,version})});
-        if (id === state.activeId) await load();
-      } finally { discard.disabled = false; }
+        if (id === state.activeId && viewRoom === id) await load();
+      } catch (error) { if (!error.reported) showToast(error.message, 'error'); }
+      finally { discard.disabled = false; }
     };
     let before = 1, after = 1;
     $('gitDiffBox').innerHTML = file.diff.split('\n').map(text => {
@@ -80,7 +93,7 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
     }).join('') || '没有可预览的文本差异';
     $('gitDiffBox').onclick = event => {
       const row = event.target.closest('[data-row]')?.dataset.row;
-      if (!row || id !== state.activeId) return;
+      if (!row || id !== state.activeId || viewRoom !== id) return;
       line = {id, path, version, row, mode};
       $('reviewLine').textContent = `${path}:${row}`;
       $('reviewForm').hidden = false;
@@ -88,25 +101,54 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
     };
   }
 
+  function clearPanel(statusText = '') {
+    selected++;
+    branch = '';
+    line = null;
+    recoveryToken = null;
+    $('gitFilesList').replaceChildren();
+    $('gitDiffBox').replaceChildren();
+    $('reviewFile').replaceChildren();
+    $('reviewForm').hidden = true;
+    $('gitMergeBar').hidden = true;
+    $('gitStatusBox').textContent = statusText;
+    $('reviewUndo').hidden = true;
+    $('reviewUndo').disabled = false;
+    renderNotes();
+  }
+
+  function selectRoom() {
+    const current = state.activeId || '';
+    if (viewRoom === current) return;
+    viewRoom = current;
+    viewMode = scope.value;
+    revision++;
+    clearPanel();
+  }
+
   async function load(offset = 0) {
-    const id = state.activeId;
+    const id = state.activeId || '';
     const mode = scope.value;
+    if (offset && (viewRoom !== id || viewMode !== mode)) offset = 0;
     const request = ++revision;
     const host = $('gitFilesList');
     if (!offset) {
-      host.replaceChildren();
-      $('gitDiffBox').replaceChildren();
-      $('reviewFile').replaceChildren();
-      $('reviewForm').hidden = true;
-      $('gitMergeBar').hidden = true;
-      $('gitStatusBox').textContent = id ? '加载中…' : '请先选择会话';
-      $('reviewUndo').hidden = true;
-      recoveryToken = null;
-      renderNotes();
+      viewRoom = id;
+      viewMode = mode;
+      clearPanel(id ? '加载中…' : '请先选择会话');
     }
     if (!id) return;
-    const data = await api(`${root(id)}/diff?scope=${mode}&offset=${offset}&listOnly=true`);
-    if (request !== revision || state.activeId !== id) return;
+    let data;
+    try { data = await api(`${root(id)}/diff?scope=${mode}&offset=${offset}&listOnly=true`); }
+    catch (error) {
+      if (request === revision && viewRoom === id) {
+        if (offset) { const more = host.querySelector('[data-more]'); if (more) more.disabled = false; }
+        else $('gitStatusBox').textContent = error.message || '加载失败';
+        if (!error.reported) showToast(error.message, 'error');
+      }
+      return;
+    }
+    if (request !== revision || state.activeId !== id || viewRoom !== id || viewMode !== mode) return;
     if (!offset) {
       recoveryToken = data.recoveryToken;
       $('reviewUndo').hidden = !recoveryToken;
@@ -127,8 +169,13 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
       row.textContent = `${file.status} · ${file.path}`;
       row.onclick = async () => {
         const ticket = ++selected;
-        const diff = await fileDiff(id,file.path,mode);
-        if (ticket !== selected || id !== state.activeId || scope.value !== mode || !row.isConnected) return;
+        let diff;
+        try { diff = await fileDiff(id,file.path,mode); }
+        catch (error) {
+          if (ticket === selected && viewRoom === id && !error.reported) showToast(error.message, 'error');
+          return;
+        }
+        if (ticket !== selected || id !== state.activeId || viewRoom !== id || scope.value !== mode || !row.isConnected) return;
         if (!diff.files?.length) return load();
         $('reviewForm').hidden = true;
         row.classList.toggle('review-read',read.has(JSON.stringify([id,mode,file.path,diff.version])));
@@ -141,10 +188,10 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
       more.className = 'btn btn-ghost btn-xs';
       more.dataset.more = 'true';
       more.textContent = `加载剩余 ${data.total-count} 个文件`;
-      more.onclick = () => load(count);
+      more.onclick = () => { more.disabled = true; load(count); };
       host.append(more);
     }
-    if (files.length) host.querySelectorAll('[data-path]')[offset]?.click();
+    if (!offset && files.length) host.querySelector('[data-path]')?.click();
     await validateNotes(id);
   }
   scope.onchange = () => load();
@@ -161,19 +208,24 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
   };
   $('reviewNotes').onclick = e => {
     const index = e.target.closest('[data-remove-note]')?.dataset.removeNote;
-    if (index !== undefined) { notes.get(state.activeId).splice(Number(index),1); renderNotes(); }
+    const list = notes.get(state.activeId);
+    if (index !== undefined && list?.[Number(index)]) { list.splice(Number(index),1); renderNotes(); }
   };
   $('reviewUndo').onclick = async () => {
     const id = state.activeId;
+    const token = recoveryToken;
+    if (!id || id !== viewRoom || !token || $('reviewUndo').disabled) return;
     $('reviewUndo').disabled = true;
     try {
-      await api(`${root(id)}/undo/${recoveryToken}`, {method:'POST'});
-      if (state.activeId === id) await load();
-      showToast('已恢复工作区和暂存区');
-    } finally { $('reviewUndo').disabled = false; }
+      await api(`${root(id)}/undo/${token}`, {method:'POST'});
+      if (state.activeId === id && viewRoom === id) await load();
+      if (state.activeId === id) showToast('已恢复工作区和暂存区');
+    } catch (error) { if (!error.reported) showToast(error.message, 'error'); }
+    finally { if (viewRoom === id) $('reviewUndo').disabled = false; }
   };
   $('reviewBatch').onclick = async () => {
     const id = state.activeId;
+    if (!id || id !== viewRoom) return;
     await validateNotes(id);
     if (id !== state.activeId) return;
     const list = notes.get(id) || [];
@@ -191,5 +243,5 @@ export function initReview({state, $, api, escapeHtml, showToast, showConfirmDia
     const handle = /^@(\S+) \d+ 条审查意见$/m.exec(text)?.[1];
     if (handle) return state.detail?.members.find(member => member.effectiveHandle === handle)?.id;
   }
-  return {load, targetBranch: () => branch, recipientFor};
+  return {selectRoom, load, targetBranch: () => viewRoom === (state.activeId || '') && viewMode === scope.value ? branch : '', recipientFor};
 }

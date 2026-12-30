@@ -218,12 +218,7 @@ public sealed class ArenaService
                 var root = await _git.GetRepoRootAsync(task.WorkingDirectory) ?? task.WorkingDirectory;
                 var (removed, report) = await _git.CleanupWorktreeAsync(run.WorkspacePath, root, task.BranchName, true, otherConversations);
                 msg += $"\n{task.BranchName} · {(removed ? "已清理" : "已保留")} · {report}";
-                if (removed && _db.GetConversation(task.ChildConversationId) is { } child)
-                {
-                    child.WorktreePath = "";
-                    child.BranchName = "";
-                    _db.UpdateConversation(child);
-                }
+                if (removed) _db.DetachWorktree(task.ChildConversationId, task.WorkingDirectory);
             }
         }
 
@@ -234,8 +229,7 @@ public sealed class ArenaService
     private ChatMessage? GetChildReply(DelegationTask? task)
     {
         if (task is null || string.IsNullOrWhiteSpace(task.ChildConversationId)) return null;
-        var msgs = _db.GetMessages(task.ChildConversationId);
-        var lastAgent = msgs.LastOrDefault(m => m.SenderType == "agent");
-        return lastAgent;
+        var id = _db.LatestMessageId(task.ChildConversationId, "agent");
+        return id == 0 ? null : _db.GetMessage(id);
     }
 }

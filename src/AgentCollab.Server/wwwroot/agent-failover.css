@@ -106,7 +106,9 @@
   user-select: none;
   transition: border-color 0.15s ease, opacity 0.15s ease, box-shadow 0.12s ease;
 }
-#agentFailoverSettings .af-row:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
+#agentFailoverSettings .af-row:hover,
+#agentFailoverSettings .af-trigger:hover,
+#agentFailoverSettings .af-toggle:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
 #agentFailoverSettings .af-row:active { cursor: grabbing; }
 #agentFailoverSettings .af-row.is-unavailable {
   border-style: dashed;
@@ -236,7 +238,6 @@
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease;
 }
-#agentFailoverSettings .af-trigger:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
 #agentFailoverSettings .af-trigger.is-checked {
   border-color: rgba(129, 140, 248, 0.55);
   background: rgba(99, 102, 241, 0.1);
@@ -274,7 +275,6 @@
   cursor: pointer;
   transition: border-color 0.15s ease;
 }
-#agentFailoverSettings .af-toggle:hover { border-color: var(--border-strong, rgba(255, 255, 255, 0.14)); }
 #agentFailoverSettings .af-toggle:last-child { margin-bottom: 0; }
 #agentFailoverSettings .af-toggle input { flex: none; width: 16px; height: 16px; margin: 0; }
 #agentFailoverSettings .af-toggle-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

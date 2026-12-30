@@ -78,17 +78,70 @@ public sealed class RecoveryAndPrivacyTests : IDisposable
     }
 
     [Fact]
+    public void FreshContextRespectsPinsResetBoundariesAndEmptyWindows()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(new Conversation { Id = "room" });
+        db.InsertConversation(new Conversation { Id = "other" });
+        long Add(string text, string type = "user", string room = "room") =>
+            db.InsertMessage(new ChatMessage { ConversationId = room, SenderType = type, SenderName = text, Content = text }).Id;
+        db.SetPin("room", Add("old"), true);
+        Add("新会话上下文", "system");
+        db.SetPin("room", Add("decision"), true);
+        db.SetPin("other", Add("foreign", room: "other"), true);
+        Add("one");
+        Add("two");
+        Assert.Equal(["decision", "one", "two"], db.GetFreshContext("room", 2).Select(m => m.Content));
+        Add("上下文压缩 (/compact)", "system");
+        db.SetPin("room", Add("new"), true);
+        Add("three");
+        Add("four");
+        Assert.Equal(["上下文压缩 (/compact)", "new", "three", "four"], db.GetFreshContext("room", 2).Select(m => m.Content));
+        Assert.Empty(db.GetFreshContext("room", 0));
+    }
+
+    [Fact]
+    public async Task HistoryReaderDoesNotBlockAnotherRoomFromSavingReplies()
+    {
+        var db = new AppDatabase(_root);
+        foreach (var room in new[] { "export", "chat" }) db.InsertConversation(new Conversation { Id = room });
+        db.InsertMessage(new ChatMessage { ConversationId = "export", Content = "one" });
+        db.InsertMessage(new ChatMessage { ConversationId = "export", Content = "two" });
+        using var rows = db.ReadHistory("export").GetEnumerator();
+        Assert.True(rows.MoveNext());
+        var writer = Task.Run(() => db.InsertMessage(new ChatMessage { ConversationId = "chat", Content = "reply" }));
+        try
+        {
+            await writer.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(rows.MoveNext());
+            Assert.Equal("two", rows.Current.Content);
+        }
+        finally
+        {
+            rows.Dispose();
+            await writer;
+        }
+    }
+
+    [Fact]
     public void PagesKeepStableBoundariesWithGapsFromOtherRooms()
     {
         var db = new AppDatabase(_root);
         foreach (var id in new[] { "a", "b" }) db.InsertConversation(new Conversation { Id = id, WorkspacePath = _root });
         for (var i = 0; i < 53; i++)
-            foreach (var id in new[] { "a", "b" }) db.InsertMessage(new ChatMessage { ConversationId = id, Content = i.ToString() });
+            foreach (var id in new[] { "a", "b" })
+            {
+                var message = db.InsertMessage(new ChatMessage { ConversationId = id, Content = i.ToString() });
+                if (i is 2 or 3 or 52)
+                    db.InsertCheckpoint(new CheckpointRecord { Id = $"{id}-{i}", ConversationId = id, MessageId = message.Id });
+            }
         var latest = db.GetMessagePage("a");
+        Assert.Equal(["a-3", "a-52"], latest.Checkpoints.Select(c => c.Id));
         Assert.Equal(50, latest.Messages.Count);
         Assert.True(latest.HasOlder);
         Assert.False(latest.HasNewer);
         var first = db.GetMessagePage("a", before: latest.Messages[0].Id);
+        Assert.Equal("a-2", Assert.Single(first.Checkpoints).Id);
         Assert.Equal(3, first.Messages.Count);
         Assert.True(first.HasNewer);
         Assert.False(first.HasOlder);

@@ -17,8 +17,6 @@
   --as-warning: #f59e0b;
   --as-panel: rgba(255, 255, 255, 0.035);
   --as-panel-strong: rgba(255, 255, 255, 0.06);
-  --as-hover: rgba(255, 255, 255, 0.075);
-  --as-input-bg: rgba(255, 255, 255, 0.05);
 }
 
 .as-backdrop {
@@ -34,7 +32,10 @@
   color: var(--as-text);
   font-family: inherit;
 }
-.as-backdrop[hidden] { display: none !important; }
+.as-backdrop[hidden],
+.as-alert[hidden],
+.as-alert-error[hidden],
+.as-matches[hidden] { display: none !important; }
 .as-backdrop.is-submitting { cursor: progress; }
 
 .as-dialog {
@@ -296,7 +297,8 @@
 }
 .as-pill.is-muted { color: var(--as-text-muted); }
 
-.as-backup {
+.as-backup,
+.as-error-buttons {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -352,7 +354,6 @@
   color: var(--as-text);
   overflow-wrap: anywhere;
 }
-.as-alert[hidden] { display: none !important; }
 .as-alert p { margin: 0; }
 .as-alert p + p { margin-top: 4px; }
 .as-alert strong { font-weight: 600; }
@@ -377,18 +378,14 @@
   justify-content: space-between;
   gap: 8px;
 }
-.as-alert-error[hidden] { display: none !important; }
 
-.as-mode-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
+.as-mode-grid,
 .as-busy-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+.as-mode-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.as-busy-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .as-choice {
   display: flex;
   align-items: flex-start;
@@ -469,7 +466,6 @@
   overflow-y: auto;
   font-size: 12px;
 }
-.as-matches[hidden] { display: none !important; }
 .as-matches-head { font-size: 11.5px; color: var(--as-text-muted); }
 .as-match-list {
   list-style: none;
@@ -591,7 +587,6 @@
 }
 .as-dialog .btn { line-height: 1.45; }
 .as-dialog .btn:disabled { opacity: 0.52; cursor: not-allowed; }
-.as-dialog .btn-primary:hover:not(:disabled) { background: #5558e6; }
 .as-dialog .btn-secondary:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.09);
   background: color-mix(in srgb, var(--as-text) 9%, transparent);
@@ -645,12 +640,6 @@
   background: color-mix(in srgb, var(--danger, #ef4444) 12%, transparent);
   white-space: nowrap;
 }
-.as-error-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
 .as-error-actions .as-backup-chip {
   border: 1px solid var(--as-border-strong, var(--border-strong, rgba(255, 255, 255, 0.14)));
   border-color: var(--border-strong, rgba(255, 255, 255, 0.14));
@@ -677,7 +666,7 @@
   .as-header { padding: 12px 13px 10px; }
   .as-body { padding: 12px 13px 14px; gap: 11px; }
   .as-grid-2 { grid-template-columns: minmax(0, 1fr); gap: 10px; }
-  .as-mode-grid { grid-template-columns: minmax(0, 1fr); }
+  .as-mode-grid,
   .as-busy-grid { grid-template-columns: minmax(0, 1fr); }
   .as-choice { padding: 8px 10px; }
   .as-footer {

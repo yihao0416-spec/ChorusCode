@@ -28,6 +28,12 @@ public static class AutoHopLimits
     public static bool Allows(int limit, int hop) => limit <= 0 || hop <= limit;
 }
 
+public static class MemoryBoundary
+{
+    public const string Clear = "新会话上下文";
+    public const string Compact = "上下文压缩 (/compact)";
+}
+
 public static class MessageStatuses
 {
     public const string Streaming = "streaming";
@@ -98,10 +104,31 @@ public sealed class ConversationMember
 
     public string EffectiveName => string.IsNullOrWhiteSpace(DisplayName) ? AgentName : DisplayName;
     public string EffectiveHandle => string.IsNullOrWhiteSpace(MemberHandle) ? AgentHandle : MemberHandle;
+
+    internal static string UniqueHandle(HashSet<string> used, string? desired, string fallback)
+    {
+        static string Clean(string? value) =>
+            new((value ?? "").Where(ch => char.IsLetterOrDigit(ch) || ch is '_' or '-').ToArray());
+        var handle = Clean(desired);
+        if (handle.Length == 0) handle = Clean(fallback);
+        if (handle.Length == 0) handle = "agent";
+        var candidate = handle;
+        for (var suffix = 2; !used.Add(candidate); suffix++) candidate = $"{handle}-{suffix}";
+        return candidate;
+    }
 }
 
 public sealed class ChatMessage
 {
+    // All message fields are scalars or immutable strings.
+    internal ChatMessage Copy() => (ChatMessage)MemberwiseClone();
+
+    internal static ChatMessage Notice(string room, string title, string content, string color = "#818CF8") => new()
+    {
+        ConversationId = room, SenderType = "system", SenderName = title, SenderColor = color,
+        Content = content, CreatedAt = DateTimeOffset.UtcNow.ToString("O")
+    };
+
     public long Id { get; set; }
     public string ConversationId { get; set; } = string.Empty;
     public string SenderType { get; set; } = "user"; // user | agent | system

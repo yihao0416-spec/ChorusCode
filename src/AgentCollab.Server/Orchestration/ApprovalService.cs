@@ -6,32 +6,18 @@ namespace AgentCollab.Server.Orchestration;
 /// <summary>
 /// Manages interactive human-in-the-loop approvals when PermissionPolicy is set to "safe".
 /// </summary>
-public sealed class ApprovalService
+public sealed class ApprovalService(EventBus bus)
 {
-    private sealed class PendingEntry
-    {
-        public required ApprovalRequestDto Dto { get; set; }
-        public required TaskCompletionSource<bool> Tcs { get; init; }
-    }
-
-    private readonly EventBus _bus;
+    private sealed record PendingEntry(ApprovalRequestDto Dto, TaskCompletionSource<bool> Tcs);
     private readonly ConcurrentDictionary<string, PendingEntry> _pending = new();
     private Func<string, string, string?, Task>? _notifyAsync;
 
-    public ApprovalService(EventBus bus)
-    {
-        _bus = bus;
-    }
+    public void SetNotifier(Func<string, string, string?, Task>? notifyAsync) =>
+        _notifyAsync = Notifications.BestEffort(notifyAsync);
 
-    public void SetNotifier(Func<string, string, string?, Task>? notifyAsync)
-    {
-        _notifyAsync = notifyAsync;
-    }
-
-    public List<ApprovalRequestDto> GetPending(string conversationId) =>
-        _pending.Values
-            .Where(x => x.Dto.ConversationId == conversationId && x.Dto.Status == "pending")
-            .Select(x => x.Dto)
+    public List<ApprovalRequestDto> GetPending(string? conversationId = null) =>
+        _pending.Values.Select(x => x.Dto)
+            .Where(x => conversationId == null || x.ConversationId == conversationId)
             .OrderBy(x => x.CreatedAt)
             .ToList();
 
@@ -43,6 +29,7 @@ public sealed class ApprovalService
         string detail,
         CancellationToken ct)
     {
+        if (ct.IsCancellationRequested) return false;
         var id = $"apr_{Guid.NewGuid():N}"[..16];
         var dto = new ApprovalRequestDto(
             Id: id,
@@ -56,48 +43,32 @@ public sealed class ApprovalService
         );
 
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[id] = new PendingEntry { Dto = dto, Tcs = tcs };
-        _bus.Publish(conversationId, "approval_requested", dto);
+        _pending[id] = new(dto, tcs);
+        bus.Publish(conversationId, "approval_requested", dto);
+        using var reg = ct.Register(() => Resolve(id, "cancelled"));
 
         if (_notifyAsync is not null)
         {
             _ = _notifyAsync("ChorusCode · 需要确认高危操作", $"{agentName}: {actionTitle}", conversationId);
         }
 
-        using var reg = ct.Register(() =>
-        {
-            if (_pending.TryRemove(id, out var entry))
-            {
-                entry.Dto = entry.Dto with { Status = "cancelled" };
-                _bus.Publish(conversationId, "approval_resolved", entry.Dto);
-                entry.Tcs.TrySetResult(false);
-            }
-        });
-
         return await tcs.Task;
     }
 
-    public bool ResolveApproval(string approvalId, bool approved)
-    {
-        if (!_pending.TryRemove(approvalId, out var entry))
-            return false;
+    public bool ResolveApproval(string approvalId, bool approved) =>
+        Resolve(approvalId, approved ? "approved" : "rejected");
 
-        entry.Dto = entry.Dto with { Status = approved ? "approved" : "rejected" };
-        _bus.Publish(entry.Dto.ConversationId, "approval_resolved", entry.Dto);
-        entry.Tcs.TrySetResult(approved);
+    private bool Resolve(string id, string status)
+    {
+        if (!_pending.TryRemove(id, out var entry)) return false;
+        try { bus.Publish(entry.Dto.ConversationId, "approval_resolved", entry.Dto with { Status = status }); }
+        finally { entry.Tcs.TrySetResult(status == "approved"); }
         return true;
     }
 
     public void CancelAllForConversation(string conversationId)
     {
-        foreach (var kv in _pending)
-        {
-            if (kv.Value.Dto.ConversationId == conversationId && _pending.TryRemove(kv.Key, out var entry))
-            {
-                entry.Dto = entry.Dto with { Status = "cancelled" };
-                _bus.Publish(conversationId, "approval_resolved", entry.Dto);
-                entry.Tcs.TrySetResult(false);
-            }
-        }
+        foreach (var (id, entry) in _pending)
+            if (entry.Dto.ConversationId == conversationId) Resolve(id, "cancelled");
     }
 }

@@ -185,7 +185,11 @@ public sealed partial class GitWorktreeService
         await CheckedGitAsync(root, ["update-ref", "-d", $"refs/chorus/cp/{cp.Id}", cp.GitRef]);
     }
 
-    public async Task<(bool Ok, string Error)> RestoreCheckpointAsync(string cwd, string snapSha, string headSha)
+    public Task<(bool Ok, string Error)> RestoreCheckpointAsync(string cwd, string snapSha, string headSha) =>
+        RestoreCheckpointAsync(cwd, snapSha, headSha, () => { });
+
+    internal async Task<(bool Ok, string Error)> RestoreCheckpointAsync(
+        string cwd, string snapSha, string headSha, Action commit)
     {
         var root = await GetRepoRootAsync(cwd);
         if (root is null) return (false, "找不到快照原仓库。");
@@ -197,22 +201,70 @@ public sealed partial class GitWorktreeService
                 return (false, "工作树或分支与快照不符，或快照来自旧版。可仅恢复对话记录。");
             if (string.IsNullOrWhiteSpace(branch) && await CheckedGitAsync(root, ["rev-parse", "HEAD"]) != headSha)
                 return (false, "分离 HEAD 已发生变化。");
-            var indexTree = await CheckedGitAsync(root, ["rev-parse", "--verify", snapSha + "^2^{tree}"]);
+            await CheckedGitAsync(root, ["rev-parse", "--verify", snapSha + "^2^{tree}"]);
             if (!string.IsNullOrWhiteSpace(await CheckedGitAsync(cwd, ["ls-files", "-u", "--", "."])))
                 return (false, "请先处理当前仓库的合并冲突。");
-            if (Path.GetRelativePath(root, cwd) == ".")
+
+            // Preserve the worktree and index separately until the caller has committed its history.
+            var backupId = $"undo-{Guid.NewGuid():N}";
+            var backup = await CreateCheckpointSnapshotAsync(cwd, backupId);
+            if (!backup.Ok) return (false, $"无法保存回退前的工作区。{backup.Summary}");
+            var reference = $"refs/chorus/cp/{backupId}";
+            var release = false;
+            var applied = false;
+            try
             {
-                await CheckedGitAsync(root, ["read-tree", "--reset", "-u", snapSha]);
-                await CheckedGitAsync(root, ["clean", "-fd"]);
-                await CheckedGitAsync(root, ["read-tree", indexTree]);
+                if ((branch.Length == 0 && backup.HeadSha != headSha) || !await SameCheckoutAsync())
+                    return (false, $"生成备份时仓库已切换，备份保留在 {reference}。");
+                await ApplyAsync(snapSha);
+                applied = true;
+                commit();
+                release = true;
+                return (true, "");
             }
-            else
+            catch (Exception ex)
             {
-                await RestoreScopedTreeAsync(cwd, snapSha, updateFiles: true);
-                await CheckedGitAsync(cwd, ["clean", "-fd", "--", "."]);
-                await RestoreScopedTreeAsync(cwd, indexTree, updateFiles: false);
+                try
+                {
+                    if (applied && !await MatchesSnapshotAsync(cwd, snapSha))
+                        throw new InvalidOperationException("检测到恢复期间新增的编辑，已保留当前文件。");
+                    if (!await SameCheckoutAsync()) throw new InvalidOperationException("仓库已切换。");
+                    await ApplyAsync(backup.GitRef);
+                    release = true;
+                }
+                catch (Exception failure) when (failure is InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    return (false, $"恢复失败，回退前的文件与暂存区已保留在 {reference}。{failure.Message}");
+                }
+                return (false, $"恢复失败，已还原操作前的文件和暂存区。{ex.Message}");
             }
-            return (true, "");
+            finally
+            {
+                if (release) await RunGitAsync(root, ["update-ref", "-d", reference, backup.GitRef]);
+            }
+
+            async Task<bool> SameCheckoutAsync()
+            {
+                var (code, current, _) = await RunGitAsync(root, ["symbolic-ref", "-q", "HEAD"]);
+                return code is 0 or 1 && current == branch && await CheckedGitAsync(root, ["rev-parse", "HEAD"]) == backup.HeadSha;
+            }
+
+            async Task ApplyAsync(string snapshot)
+            {
+                var indexTree = snapshot + "^2^{tree}";
+                if (Path.GetRelativePath(root, cwd) == ".")
+                {
+                    await CheckedGitAsync(root, ["read-tree", "--reset", "-u", snapshot]);
+                    await CheckedGitAsync(root, ["clean", "-fd"]);
+                    await CheckedGitAsync(root, ["read-tree", indexTree]);
+                }
+                else
+                {
+                    await RestoreScopedTreeAsync(cwd, snapshot, updateFiles: true);
+                    await CheckedGitAsync(cwd, ["clean", "-fd", "--", "."]);
+                    await RestoreScopedTreeAsync(cwd, indexTree, updateFiles: false);
+                }
+            }
         }
         catch (InvalidOperationException ex) { return (false, ex.Message); }
     }
@@ -228,6 +280,22 @@ public sealed partial class GitWorktreeService
         await CheckedGitAsync(cwd, [.. options]);
     }
 
+    // The target may contain untracked files. Compare it with the working copy using a temporary
+    // index, then check the user's staging area separately. Never clean new edits on a failed commit.
+    private static async Task<bool> MatchesSnapshotAsync(string cwd, string snapshot)
+    {
+        var index = Path.Combine(Path.GetTempPath(), $"chorus-verify-{Guid.NewGuid():N}");
+        var env = new Dictionary<string, string> { ["GIT_INDEX_FILE"] = index };
+        try
+        {
+            await CheckedGitAsync(cwd, ["read-tree", snapshot], env);
+            return (await RunGitAsync(cwd, ["diff", "--quiet", "--no-ext-diff", "--", "."], env)).ExitCode == 0
+                && (await CheckedGitAsync(cwd, ["ls-files", "-z", "--others", "--exclude-standard", "--", "."], env)).Length == 0
+                && (await RunGitAsync(cwd, ["diff", "--cached", "--quiet", "--no-ext-diff", snapshot + "^2", "--", "."])).ExitCode == 0;
+        }
+        finally { File.Delete(index); File.Delete(index + ".lock"); }
+    }
+
     private static async Task<List<(string Code, string Path)>> StatusAsync(string root, string? scope = null)
     {
         scope ??= root;
@@ -236,10 +304,22 @@ public sealed partial class GitWorktreeService
             .Select(x => (x[..2], Path.GetRelativePath(scope, Path.Join(root, x[3..])).Replace('\\', '/'))).ToList();
     }
 
+    // Avoid spawning a process for ordinary directories. Let Git resolve worktrees, links and overrides.
+    private static bool MayHaveRepository(string cwd)
+    {
+        if (Environment.GetEnvironmentVariable("GIT_DIR") != null ||
+            Environment.GetEnvironmentVariable("GIT_WORK_TREE") != null) return true;
+        if (string.IsNullOrWhiteSpace(cwd) || !Directory.Exists(cwd)) return false;
+        for (var dir = new DirectoryInfo(cwd); dir != null; dir = dir.Parent)
+            if (Path.Exists(Path.Combine(dir.FullName, ".git")) || (dir.Attributes & FileAttributes.ReparsePoint) != 0)
+                return true;
+        return false;
+    }
+
     public async Task<GitDiffResponse> GetDiffSummaryAsync(string cwd, bool isWorktreeBranch = false,
         int offset = 0, string? selected = null, string? checkpoint = null, bool listOnly = false)
     {
-        var repoRoot = await GetRepoRootAsync(cwd);
+        var repoRoot = MayHaveRepository(cwd) ? await GetRepoRootAsync(cwd) : null;
         if (repoRoot is null)
             return new GitDiffResponse(false, cwd, "", "", "", "当前工作区不是 Git 仓库。");
 
@@ -263,6 +343,7 @@ public sealed partial class GitWorktreeService
     private static async Task<GitDiffResponse> ReadDiffAsync(string repoRoot, string cwd, string branch,
         bool isWorktreeBranch, int offset, string? selected, bool listOnly, string? baseline, Dictionary<string,string>? env)
     {
+        var headTask = RunGitAsync(repoRoot, ["rev-parse", "--short", "--verify", "HEAD"]);
         var changes = await StatusAsync(repoRoot, cwd);
         var local = changes.GroupBy(c => c.Path, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Count() > 1 ? "DM" : g.First().Code, StringComparer.Ordinal);
@@ -277,7 +358,7 @@ public sealed partial class GitWorktreeService
         }
         var files = new List<GitFileDiff>();
         var comparison = baseline ?? "HEAD";
-        var (headCode, _, _) = await RunGitAsync(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+        var (headCode, head, _) = await headTask;
         var combined = new StringBuilder();
         var page = selected == null ? changes.Skip(offset).Take(60) : changes.Where(change => change.Path == selected);
         foreach (var (code, path) in page)
@@ -311,7 +392,8 @@ public sealed partial class GitWorktreeService
         }
         if (selected == null && changes.Count > offset + files.Count) combined.AppendLine($"另有 {changes.Count - offset - files.Count} 个文件，可在工作区查看。");
         return new GitDiffResponse(true, cwd, branch, string.Join('\n', changes.Select(c => $"{c.Code.Trim()} {c.Path}")),
-            combined.ToString().TrimEnd(), Files: files, CanMergeToMain: isWorktreeBranch, Total: changes.Count);
+            combined.ToString().TrimEnd(), Files: files, CanMergeToMain: isWorktreeBranch, Total: changes.Count)
+            { ShortHead = headCode == 0 ? head.Trim() : null };
     }
 
     public async Task<(bool Ok, string Error)> RevertFileAsync(string cwd, string relativePath)

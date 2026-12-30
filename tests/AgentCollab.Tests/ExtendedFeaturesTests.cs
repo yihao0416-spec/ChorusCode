@@ -200,6 +200,24 @@ public class ExtendedFeaturesTests
             Assert.Single(hits);
             Assert.Equal("conv-ext", hits[0].ConversationId);
             Assert.Equal(m1.Id, hits[0].MessageId);
+            var m2 = db.InsertMessage(new ChatMessage
+            {
+                ConversationId = "conv-ext", SenderType = "agent", SenderName = "审阅",
+                Content = "长文", Thinking = new string('甲', 200) + "🌟" + new string('乙', 47) + "A%_\nB"
+            });
+            var found = Assert.Single(db.SearchMessagesGlobal("a%_\nB", project: @"e:\repo\demo", role: "审阅"));
+            Assert.Equal(m2.Id, found.MessageId);
+            Assert.Contains("A%_ B", found.Snippet);
+            Assert.DoesNotContain("甲", found.Snippet);
+            Assert.Equal(found.Snippet, System.Text.Encoding.UTF8.GetString(System.Text.Encoding.UTF8.GetBytes(found.Snippet)));
+            Assert.Empty(db.SearchMessagesGlobal("a%_\nB", project: "other"));
+            Assert.Empty(db.SearchMessagesGlobal("a%_\nB", role: "我"));
+            Assert.Throws<OperationCanceledException>(() => db.SearchMessagesGlobal("Payment", ct: new CancellationToken(true)));
+            Assert.Equal(2, db.SearchMessagesGlobal("Payment").Count);
+            var largeQuery = string.Concat(Enumerable.Repeat("中文%_a", 9000));
+            Assert.Empty(db.SearchMessagesGlobal(largeQuery));
+            var largeMessage = db.InsertMessage(new ChatMessage { ConversationId = "conv-ext", Thinking = largeQuery });
+            Assert.Equal(largeMessage.Id, Assert.Single(db.SearchMessagesGlobal(largeQuery)).MessageId);
 
             var md = db.BuildConversationMarkdownExport("conv-ext");
             Assert.NotNull(md);

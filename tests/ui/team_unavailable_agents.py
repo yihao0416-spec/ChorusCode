@@ -87,6 +87,16 @@ def verify_team_launch_preserves_explicit_identity(page: Page) -> None:
     assert member_select.input_value() == "offline"
     assert "不可用" in member_select.locator("option:checked").inner_text()
 
+    # A model chosen on a preset must be sent with the edited roles on first launch.
+    page.evaluate("""() => {
+      state.agents[0].availableModels = [{id: 'override', label: 'Override'}];
+      window.api = async () => state.settings;
+      document.querySelector('[data-roster-idx="1"]').click();
+      document.querySelector('#rosterModelPopover [data-cascade-model="override"]').click();
+    }""")
+    assert page.evaluate("state.draftRoom.members[1].modelOverride") == "override"
+    assert page.evaluate("state.draftRoom.customized")
+
 
 def verify_create_flow_preserves_explicit_metadata(page: Page) -> None:
     load_ui(page)
@@ -228,6 +238,33 @@ def verify_file_choice_preserves_surrounding_whitespace(page: Page) -> None:
     assert page.evaluate("state.pendingFiles") == ["docs/note.txt"]
 
 
+def verify_pending_file_search_follows_composer(page: Page) -> None:
+    load_ui(page)
+    page.evaluate("""() => {
+        window.api = path => path.startsWith('/api/workspace/files?')
+            ? new Promise(resolve => { window.filesReady = resolve; }) : Promise.resolve({});
+    }""")
+    field = page.locator('#heroInput')
+    popup = page.locator('#heroMentionPopup')
+    field.fill('@doc')
+    field.press('Escape')
+    page.evaluate("filesReady([{relativePath:'docs/old.txt'}])")
+    assert popup.is_hidden()
+    field.fill('@')
+    assert '@ready' in popup.inner_text()
+    field.press('ArrowDown')
+    page.evaluate("filesReady([{relativePath:'docs/new.txt'}])")
+    assert '@all' in popup.locator('.active').inner_text()
+    field.press('Tab')
+    assert field.input_value() == '@all '
+    field.fill('/mo')
+    assert '/model' in popup.inner_text()
+    field.fill('@rea')
+    field.press('Tab')
+    page.evaluate("filesReady([{relativePath:'readme.md'}])")
+    assert field.input_value() == '@ready ' and popup.is_hidden()
+
+
 def verify_home_draft_survives_reload(page: Page) -> None:
     load_ui(page)
     page.locator("#heroInput").fill("home draft")
@@ -274,6 +311,10 @@ def verify_conversation_draft_survives_reload(page: Page) -> None:
           renderAttachmentStrips();
         }"""
     )
+    page.locator("#btnSlashTrigger").click()
+    page.locator("#composerInput").press("m")
+    page.locator("#composerInput").press("Escape")
+    assert page.locator("#composerInput").input_value() == "room draft"
     page.reload(wait_until="domcontentloaded", timeout=15000)
     install_ui(page)
     install_conversation_fixture(page)
@@ -298,6 +339,26 @@ def verify_conversation_draft_survives_reload(page: Page) -> None:
     assert page.evaluate("state.pendingFiles") == ["src/room.txt"]
     assert page.evaluate("state.pendingAttachments.map(a => a.id)") == ["att-room"]
     assert page.locator("#heroView").is_hidden()
+
+
+def verify_legacy_and_inactive_drafts(page: Page) -> None:
+    load_ui(page)
+    page.evaluate("""() => {
+        const draft = text => ({ text, files: ['test.txt'], attachments: [] });
+        window.addEventListener('pagehide', () => sessionStorage.setItem('choruscode:composer-drafts:v1', JSON.stringify({
+            version: 1, composerKey: 'room-a',
+            drafts: { 'room-a': draft('old A'), 'room-b': draft('old B') }
+        })), {once: true});
+    }""")
+    for text in ['old A', 'new A']:
+        page.reload(wait_until="domcontentloaded", timeout=15000)
+        install_ui(page)
+        page.evaluate("switchComposer('room-a')")
+        assert page.locator("#composerInput").input_value() == text
+        page.evaluate("document.getElementById('composerInput').value = 'new A'; persistComposerSession()")
+        page.evaluate("switchComposer('room-b')")
+        assert page.locator("#composerInput").input_value() == "old B"
+        assert page.evaluate("state.pendingFiles") == ["test.txt"]
 
 
 def verify_altgr_does_not_trigger_global_shortcuts(page: Page) -> None:
@@ -497,8 +558,10 @@ def main() -> None:
         verify_dirty_member_fields_survive_redraw_and_save,
         verify_edit_resend_preserves_existing_draft,
         verify_file_choice_preserves_surrounding_whitespace,
+        verify_pending_file_search_follows_composer,
         verify_home_draft_survives_reload,
         verify_conversation_draft_survives_reload,
+        verify_legacy_and_inactive_drafts,
         verify_altgr_does_not_trigger_global_shortcuts,
         verify_clipboard_fallback_restores_focus,
         verify_clipboard_failure_is_reported,

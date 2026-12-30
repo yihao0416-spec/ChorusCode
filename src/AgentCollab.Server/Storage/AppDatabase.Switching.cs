@@ -14,9 +14,8 @@ public sealed record AgentSwitchEntry(
 
 public sealed partial class AppDatabase
 {
-    private void InitializeSwitching()
+    private static void InitializeSwitching(SqliteConnection conn)
     {
-        using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -72,7 +71,8 @@ public sealed partial class AppDatabase
         string reason,
         string summary,
         long throughId,
-        bool preserveSession)
+        bool preserveSession,
+        UpdateMemberRequest? edit = null)
     {
         ArgumentNullException.ThrowIfNull(before);
         ArgumentNullException.ThrowIfNull(after);
@@ -81,275 +81,129 @@ public sealed partial class AppDatabase
         if (!string.IsNullOrEmpty(after.Id) && !string.Equals(after.Id, memberId, StringComparison.Ordinal))
             throw new InvalidOperationException("切换前后的成员不一致。");
 
-        var beforeAgentId = (before.AgentId ?? string.Empty).Trim();
-        var afterAgentId = (after.AgentId ?? string.Empty).Trim();
-        var normalizedMode = (mode ?? string.Empty).Trim();
-        var isOnce = normalizedMode.Equals("once", StringComparison.OrdinalIgnoreCase);
-        var normalizedReason = reason ?? string.Empty;
-        var normalizedSummary = summary ?? string.Empty;
-        var now = DateTimeOffset.UtcNow.ToString("O");
+        var from = before.AgentId?.Trim() ?? "";
+        var target = after.AgentId?.Trim() ?? "";
+        var normalizedMode = mode?.Trim() ?? "";
+        var once = normalizedMode.Equals("once", StringComparison.OrdinalIgnoreCase);
+        var model = before.ModelOverride?.Trim() ?? "";
+        const string changed = "成员智能体绑定已变化，切换未生效。";
 
-        lock (_writeLock)
+        InTransaction((conn, tx) =>
         {
-            using var conn = OpenConnection();
-            using var tx = conn.BeginTransaction();
-
-            string conversationId;
-            string currentAgentId;
-            string dbSessionId;
-            long dbLastSeen;
-            string dbModelOverride;
-            using (var read = conn.CreateCommand())
+            using var cmd = Command(conn, """
+                SELECT m.conversation_id, m.agent_id, m.model_override, m.reasoning_effort_override,
+                       m.provider_session_id, m.last_seen_message_id, a.name, b.name
+                FROM conversation_members m
+                LEFT JOIN agents a ON a.id=m.agent_id LEFT JOIN agents b ON b.id=$target
+                WHERE m.id=$member
+                """, [("$member", memberId), ("$target", target), ("$from", from),
+                    ("$model", model), ("$now", DateTimeOffset.UtcNow.ToString("O")),
+                    ("$mode", normalizedMode), ("$reason", reason ?? ""), ("$summary", summary ?? ""), ("$through", throughId)]);
+            cmd.Transaction = tx;
+            string session;
+            long seen;
+            using (var row = cmd.ExecuteReader())
             {
-                read.Transaction = tx;
-                read.CommandText = """
-                    SELECT conversation_id, agent_id, provider_session_id, last_seen_message_id, model_override
-                    FROM conversation_members WHERE id = $id;
+                if (!row.Read()) throw new InvalidOperationException("成员不存在，切换未生效。");
+                var room = row.GetString(0);
+                if (row.GetString(1) != from || row.GetString(2).Trim() != model ||
+                    row.GetString(3) != (before.ReasoningEffortOverride ?? "") ||
+                    (!string.IsNullOrEmpty(before.ConversationId) && before.ConversationId != room) ||
+                    (!string.IsNullOrEmpty(after.ConversationId) && after.ConversationId != room))
+                    throw new InvalidOperationException(changed);
+                if (target.Length == 0 || row.IsDBNull(7)) throw new InvalidOperationException("目标智能体不存在。");
+                // A reset or newer cursor can supersede both fields while a switch is being prepared.
+                session = row.GetString(4);
+                seen = row.GetInt64(5);
+                cmd.Parameters.AddWithValue("$room", room);
+                cmd.Parameters.AddWithValue("$fromName", AgentName(row, 6, before));
+                cmd.Parameters.AddWithValue("$toName", AgentName(row, 7, after));
+            }
+
+            if (!once)
+            {
+                cmd.CommandText = """
+                    UPDATE conversation_members SET agent_id=$target, model_override=$newModel,
+                        reasoning_effort_override=$effort, display_name=$displayName, member_handle=$handle,
+                        provider_session_id=$session, last_seen_message_id=$seen
+                    WHERE id=$member AND agent_id=$from
                     """;
-                read.Parameters.AddWithValue("$id", memberId);
-                using var reader = read.ExecuteReader();
-                if (!reader.Read()) throw new InvalidOperationException("成员不存在，切换未生效。");
-                conversationId = reader.GetString(0);
-                currentAgentId = reader.GetString(1);
-                dbSessionId = reader.GetString(2);
-                dbLastSeen = reader.GetInt64(3);
-                dbModelOverride = reader.GetString(4);
-            }
+                cmd.Parameters.AddWithValue("$newModel", after.ModelOverride?.Trim() ?? "");
+                cmd.Parameters.AddWithValue("$effort", after.ReasoningEffortOverride?.Trim() ?? "");
+                cmd.Parameters.AddWithValue("$displayName", after.DisplayName?.Trim() ?? "");
+                cmd.Parameters.AddWithValue("$handle", after.MemberHandle?.Trim() ?? "");
+                cmd.Parameters.AddWithValue("$session", after.ProviderSessionId ?? "");
+                cmd.Parameters.AddWithValue("$seen", after.LastSeenMessageId);
+                if (cmd.ExecuteNonQuery() != 1) throw new InvalidOperationException(changed);
 
-            if (!string.Equals(currentAgentId, beforeAgentId, StringComparison.Ordinal))
-                throw new InvalidOperationException("成员智能体绑定已变化，切换未生效。");
-            if (afterAgentId.Length == 0)
-                throw new InvalidOperationException("目标智能体不存在。");
-            if (!AgentExists(conn, tx, afterAgentId))
-                throw new InvalidOperationException("目标智能体不存在。");
-
-            var fromName = ResolveAgentName(conn, tx, beforeAgentId, before);
-            var toName = ResolveAgentName(conn, tx, afterAgentId, after);
-
-            if (!isOnce)
-            {
-                using (var update = conn.CreateCommand())
-                {
-                    update.Transaction = tx;
-                    update.CommandText = """
-                        UPDATE conversation_members SET
-                            agent_id = $afterAgent,
-                            model_override = $modelOverride,
-                            reasoning_effort_override = $effortOverride,
-                            display_name = $displayName,
-                            member_handle = $memberHandle,
-                            provider_session_id = $sessionId,
-                            last_seen_message_id = $lastSeen
-                        WHERE id = $id AND agent_id = $beforeAgent;
-                        """;
-                    update.Parameters.AddWithValue("$afterAgent", afterAgentId);
-                    update.Parameters.AddWithValue("$modelOverride", (after.ModelOverride ?? string.Empty).Trim());
-                    update.Parameters.AddWithValue("$effortOverride", (after.ReasoningEffortOverride ?? string.Empty).Trim());
-                    update.Parameters.AddWithValue("$displayName", (after.DisplayName ?? string.Empty).Trim());
-                    update.Parameters.AddWithValue("$memberHandle", (after.MemberHandle ?? string.Empty).Trim());
-                    update.Parameters.AddWithValue("$sessionId", after.ProviderSessionId ?? string.Empty);
-                    update.Parameters.AddWithValue("$lastSeen", after.LastSeenMessageId);
-                    update.Parameters.AddWithValue("$id", memberId);
-                    update.Parameters.AddWithValue("$beforeAgent", beforeAgentId);
-                    if (update.ExecuteNonQuery() != 1)
-                        throw new InvalidOperationException("成员智能体绑定已变化，切换未生效。");
-                }
-
-                // Back up (or drop, when preservation is disabled) the native session we are leaving.
-                var oldModel = string.IsNullOrWhiteSpace(dbModelOverride) ? (before.ModelOverride ?? string.Empty).Trim() : dbModelOverride.Trim();
-                var oldSessionId = string.IsNullOrEmpty(dbSessionId) ? (before.ProviderSessionId ?? string.Empty) : dbSessionId;
-                var oldLastSeen = Math.Max(before.LastSeenMessageId, dbLastSeen);
-                using (var session = conn.CreateCommand())
-                {
-                    session.Transaction = tx;
-                    session.Parameters.AddWithValue("$member", memberId);
-                    session.Parameters.AddWithValue("$room", conversationId);
-                    session.Parameters.AddWithValue("$agent", beforeAgentId);
-                    session.Parameters.AddWithValue("$model", oldModel);
-                    if (preserveSession && (oldSessionId.Length > 0 || oldLastSeen > 0))
-                    {
-                        session.CommandText = """
-                            INSERT INTO agent_sessions (
-                                member_id, conversation_id, agent_id, model, session_id, last_seen_message_id, updated_at
-                            ) VALUES ($member, $room, $agent, $model, $session, $lastSeen, $now)
-                            ON CONFLICT(member_id, agent_id, model) DO UPDATE SET
-                                conversation_id = excluded.conversation_id,
-                                session_id = excluded.session_id,
-                                last_seen_message_id = excluded.last_seen_message_id,
-                                updated_at = excluded.updated_at;
-                            """;
-                        session.Parameters.AddWithValue("$session", oldSessionId);
-                        session.Parameters.AddWithValue("$lastSeen", oldLastSeen);
-                        session.Parameters.AddWithValue("$now", now);
-                    }
-                    else
-                    {
-                        session.CommandText = """
-                            DELETE FROM agent_sessions
-                            WHERE member_id = $member AND agent_id = $agent AND model = $model;
-                            """;
-                    }
-                    session.ExecuteNonQuery();
-                }
-
-                // A persistent switch leaves a one-shot handoff for the incoming agent.
-                using (var pending = conn.CreateCommand())
-                {
-                    pending.Transaction = tx;
-                    pending.CommandText = """
-                        INSERT INTO agent_pending_transfers (member_id, conversation_id, summary, through_id, created_at)
-                        VALUES ($member, $room, $summary, $through, $now)
-                        ON CONFLICT(member_id) DO UPDATE SET
-                            conversation_id = excluded.conversation_id,
-                            summary = excluded.summary,
-                            through_id = excluded.through_id,
-                            created_at = excluded.created_at;
-                        """;
-                    pending.Parameters.AddWithValue("$member", memberId);
-                    pending.Parameters.AddWithValue("$room", conversationId);
-                    pending.Parameters.AddWithValue("$summary", normalizedSummary);
-                    pending.Parameters.AddWithValue("$through", throughId);
-                    pending.Parameters.AddWithValue("$now", now);
-                    pending.ExecuteNonQuery();
-                }
-            }
-
-            using (var history = conn.CreateCommand())
-            {
-                history.Transaction = tx;
-                history.CommandText = """
-                    INSERT INTO agent_switch_history (
-                        conversation_id, member_id, from_agent_id, to_agent_id, from_name, to_name,
-                        created_at, mode, reason, summary, through_id
-                    ) VALUES ($room, $member, $fromAgent, $toAgent, $fromName, $toName, $now, $mode, $reason, $summary, $through);
+                cmd.Parameters.AddWithValue("$oldSession", session);
+                cmd.Parameters.AddWithValue("$oldSeen", seen);
+                cmd.CommandText = preserveSession && (session.Length > 0 || seen > 0) ? """
+                    INSERT INTO agent_sessions (member_id,conversation_id,agent_id,model,session_id,last_seen_message_id,updated_at)
+                    VALUES ($member,$room,$from,$model,$oldSession,$oldSeen,$now)
+                    ON CONFLICT(member_id,agent_id,model) DO UPDATE SET
+                        conversation_id=$room, session_id=$oldSession, last_seen_message_id=$oldSeen, updated_at=$now
+                    """ : "DELETE FROM agent_sessions WHERE member_id=$member AND agent_id=$from AND model=$model";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = """
+                    INSERT INTO agent_pending_transfers (member_id,conversation_id,summary,through_id,created_at)
+                    VALUES ($member,$room,$summary,$through,$now)
+                    ON CONFLICT(member_id) DO UPDATE SET
+                        conversation_id=$room, summary=$summary, through_id=$through, created_at=$now
                     """;
-                history.Parameters.AddWithValue("$room", conversationId);
-                history.Parameters.AddWithValue("$member", memberId);
-                history.Parameters.AddWithValue("$fromAgent", beforeAgentId);
-                history.Parameters.AddWithValue("$toAgent", afterAgentId);
-                history.Parameters.AddWithValue("$fromName", fromName);
-                history.Parameters.AddWithValue("$toName", toName);
-                history.Parameters.AddWithValue("$now", now);
-                history.Parameters.AddWithValue("$mode", normalizedMode);
-                history.Parameters.AddWithValue("$reason", normalizedReason);
-                history.Parameters.AddWithValue("$summary", normalizedSummary);
-                history.Parameters.AddWithValue("$through", throughId);
-                history.ExecuteNonQuery();
+                cmd.ExecuteNonQuery();
+                if (edit != null)
+                {
+                    var members = Rows(cmd, RoomMembers, ReadMember);
+                    SaveMemberFields(cmd, members.Single(m => m.Id == memberId), edit, members);
+                }
             }
 
-            tx.Commit();
-        }
+            cmd.CommandText = """
+                INSERT INTO agent_switch_history (conversation_id,member_id,from_agent_id,to_agent_id,from_name,
+                    to_name,created_at,mode,reason,summary,through_id)
+                VALUES ($room,$member,$from,$target,$fromName,$toName,$now,$mode,$reason,$summary,$through)
+                """;
+            cmd.ExecuteNonQuery();
+        });
     }
 
-    public (string SessionId, long LastSeen)? GetAgentSession(string memberId, string agentId, string model)
+    private static string AgentName(SqliteDataReader row, int column, ConversationMember member)
     {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            SELECT session_id, last_seen_message_id FROM agent_sessions
-            WHERE member_id = $member AND agent_id = $agent AND model = $model
-            LIMIT 1;
-            """;
-        cmd.Parameters.AddWithValue("$member", memberId ?? string.Empty);
-        cmd.Parameters.AddWithValue("$agent", (agentId ?? string.Empty).Trim());
-        cmd.Parameters.AddWithValue("$model", (model ?? string.Empty).Trim());
-        using var reader = cmd.ExecuteReader();
-        if (!reader.Read()) return null;
-        return (reader.GetString(0), reader.GetInt64(1));
+        if (row[column] is string name && !string.IsNullOrWhiteSpace(name)) return name;
+        if (!string.IsNullOrWhiteSpace(member.AgentName)) return member.AgentName;
+        return string.IsNullOrWhiteSpace(member.DisplayName) ? member.AgentId.Trim() : member.DisplayName;
     }
 
-    public List<AgentSwitchEntry> GetAgentSwitchHistory(string room, string memberId)
-    {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+    public (string SessionId, long LastSeen)? GetAgentSession(string memberId, string agentId, string model) =>
+        Query<(string, long)?>("""
+            SELECT session_id,last_seen_message_id FROM agent_sessions
+            WHERE member_id=$member AND agent_id=$agent AND model=$model
+            """, row => (row.GetString(0), row.GetInt64(1)), ("$member", memberId ?? ""),
+            ("$agent", agentId?.Trim() ?? ""), ("$model", model?.Trim() ?? "")).FirstOrDefault();
+
+    public List<AgentSwitchEntry> GetAgentSwitchHistory(string room, string memberId) =>
+        Query("""
             SELECT id, from_name, to_name, created_at, mode, reason
             FROM agent_switch_history
             WHERE conversation_id = $room AND member_id = $member
-            ORDER BY created_at DESC, id DESC
-            LIMIT 50;
-            """;
-        cmd.Parameters.AddWithValue("$room", room ?? string.Empty);
-        cmd.Parameters.AddWithValue("$member", memberId ?? string.Empty);
-        using var reader = cmd.ExecuteReader();
-        var entries = new List<AgentSwitchEntry>();
-        while (reader.Read())
-        {
-            entries.Add(new AgentSwitchEntry(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetString(3),
-                reader.GetString(4),
-                reader.GetString(5)));
-        }
-        return entries;
-    }
+            ORDER BY created_at DESC, id DESC LIMIT 50
+            """, row => new AgentSwitchEntry(row.GetInt64(0), row.GetString(1), row.GetString(2),
+                row.GetString(3), row.GetString(4), row.GetString(5)),
+            ("$room", room ?? string.Empty), ("$member", memberId ?? string.Empty)).ToList();
 
-    public (string Summary, long ThroughId)? GetPendingTransfer(string memberId)
-    {
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT summary, through_id FROM agent_pending_transfers WHERE member_id = $member;";
-        cmd.Parameters.AddWithValue("$member", memberId ?? string.Empty);
-        using var reader = cmd.ExecuteReader();
-        if (!reader.Read()) return null;
-        return (reader.IsDBNull(0) ? string.Empty : reader.GetString(0), reader.GetInt64(1));
-    }
+    public (string Summary, long ThroughId)? GetPendingTransfer(string memberId) =>
+        Query<(string, long)?>("SELECT IFNULL(summary,''),through_id FROM agent_pending_transfers WHERE member_id=$member",
+            row => (row.GetString(0), row.GetInt64(1)), ("$member", memberId ?? "")).FirstOrDefault();
 
-    public void CompleteTransfer(string memberId)
-    {
-        lock (_writeLock)
-        {
-            using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "DELETE FROM agent_pending_transfers WHERE member_id = $member;";
-            cmd.Parameters.AddWithValue("$member", memberId ?? string.Empty);
-            cmd.ExecuteNonQuery();
-        }
-    }
+    public void CompleteTransfer(string memberId) =>
+        Write("DELETE FROM agent_pending_transfers WHERE member_id=$member", ("$member", memberId ?? string.Empty));
 
-    public void ClearAgentSessions(string room, string? memberId = null)
-    {
-        var member = string.IsNullOrWhiteSpace(memberId) ? null : memberId;
-        lock (_writeLock)
-        {
-            using var conn = OpenConnection();
-            using var tx = conn.BeginTransaction();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                DELETE FROM agent_sessions WHERE conversation_id = $room AND ($member IS NULL OR member_id = $member);
-                DELETE FROM agent_pending_transfers WHERE conversation_id = $room AND ($member IS NULL OR member_id = $member);
-                """;
-            cmd.Parameters.AddWithValue("$room", room ?? string.Empty);
-            cmd.Parameters.AddWithValue("$member", (object?)member ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
-            tx.Commit();
-        }
-    }
+    private const string ClearSessionsSql = """
+        DELETE FROM agent_sessions WHERE conversation_id = $room AND ($member IS NULL OR member_id = $member);
+        DELETE FROM agent_pending_transfers WHERE conversation_id = $room AND ($member IS NULL OR member_id = $member);
+        """;
 
-    private static bool AgentExists(SqliteConnection conn, SqliteTransaction tx, string agentId)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = "SELECT 1 FROM agents WHERE id = $id;";
-        cmd.Parameters.AddWithValue("$id", agentId);
-        return cmd.ExecuteScalar() is not null;
-    }
-
-    private static string ResolveAgentName(SqliteConnection conn, SqliteTransaction tx, string agentId, ConversationMember member)
-    {
-        if (!string.IsNullOrWhiteSpace(agentId))
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = "SELECT name FROM agents WHERE id = $id;";
-            cmd.Parameters.AddWithValue("$id", agentId);
-            if (cmd.ExecuteScalar() is string name && !string.IsNullOrWhiteSpace(name)) return name;
-        }
-        if (!string.IsNullOrWhiteSpace(member.AgentName)) return member.AgentName;
-        if (!string.IsNullOrWhiteSpace(member.DisplayName)) return member.DisplayName;
-        return agentId;
-    }
+    public void ClearAgentSessions(string room, string? memberId = null) =>
+        WriteBatch(ClearSessionsSql, ("$room", room ?? ""), ("$member", string.IsNullOrWhiteSpace(memberId) ? null : memberId));
 }

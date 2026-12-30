@@ -2,13 +2,62 @@ using AgentCollab.Server.Drivers;
 using AgentCollab.Server.Models;
 using AgentCollab.Server.Orchestration;
 using AgentCollab.Server.Storage;
+using Microsoft.Data.Sqlite;
 
 namespace AgentCollab.Tests;
 
 public class OrchestrationRegressionTests
 {
     [Fact]
-    public async Task DelegatedCancellationPreservesPartialMessage()
+    public async Task FailedDelegationInsertLeavesNoChildAndQueuedCancellationSurvivesDependencyCompletion()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-delegate-").FullName;
+        var resume = NewSignal();
+        try
+        {
+            var db = CreateDatabase(root, out var parent);
+            async IAsyncEnumerable<AgentStreamEvent> Reply(AgentRunRequest request)
+            {
+                await resume.Task.WaitAsync(request.CancellationToken);
+                yield return new(AgentEventKind.TextDelta, Text: "done");
+            }
+            var service = new DelegationService(db, new EventBus(), new GitWorktreeService(root), [new CallbackDriver(Reply)]);
+            Task<DelegationTask> Start(string title, params string[] dependencies) =>
+                service.StartDelegationAsync(parent.Id, "user", "agent", title, title, false, dependencies: [.. dependencies]);
+            using var conn = new SqliteConnection("Data Source=" + db.DbPath);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TRIGGER reject_task BEFORE INSERT ON delegation_tasks WHEN NEW.title='fail'
+                BEGIN SELECT RAISE(ABORT,'task insert failed'); END;
+                """;
+            cmd.ExecuteNonQuery();
+            await Assert.ThrowsAsync<SqliteException>(() => Start("fail"));
+            Assert.Equal(parent.Id, Assert.Single(db.GetConversations()).Id);
+            var first = await Start("first");
+            var queued = await Start("queued", first.Id);
+            Assert.Equal(TaskStatuses.Queued, queued.Status);
+            Assert.True(service.CancelTask(queued.Id));
+            resume.SetResult();
+            await WaitUntilAsync(() => !service.IsChildRunning(first.ChildConversationId));
+            Assert.Equal(TaskStatuses.Cancelled, db.GetTask(queued.Id)?.Status);
+            Assert.Empty(db.GetActiveTaskDirectories());
+            Assert.Empty(db.GetMessages(queued.ChildConversationId));
+            service.ChangeStep(first.Id, true);
+            service.ChangeStep(first.Id, true);
+            Assert.True(db.GetTask(first.Id)!.Accepted);
+            service.ChangeStep(queued.Id, false);
+            await WaitUntilAsync(() => !service.IsChildRunning(queued.ChildConversationId));
+            Assert.Equal(TaskStatuses.Completed, db.GetTask(queued.Id)?.Status);
+            Assert.Equal("done", Assert.Single(db.GetMessages(queued.ChildConversationId), m => m.SenderType == "agent").Content);
+        }
+        finally { resume.TrySetResult(); TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DelegatedCancellationPreservesPartialMessage(bool viaChild)
     {
         var root = Directory.CreateTempSubdirectory("chorus-delegation-cancel-").FullName;
         try
@@ -21,10 +70,13 @@ public class OrchestrationRegressionTests
 
             var task = await delegation.StartDelegationAsync(parent.Id, "user", "agent", "cancel", "work", false);
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.True(delegation.CancelTask(task.Id));
+            Assert.True(delegation.IsChildRunning(task.ChildConversationId));
+            Assert.True(viaChild ? delegation.CancelChild(task.ChildConversationId) : delegation.CancelTask(task.Id));
             await WaitUntilAsync(() =>
                 db.GetTask(task.Id)?.Status == TaskStatuses.Cancelled
+                && !delegation.IsChildRunning(task.ChildConversationId)
                 && db.GetMessages(parent.Id).Any(m => m.SenderType == "system"));
+            Assert.False(delegation.CancelChild(task.ChildConversationId));
 
             var message = Assert.Single(db.GetMessages(task.ChildConversationId), m => m.SenderType == "agent");
             Assert.Equal(MessageStatuses.Cancelled, message.Status);
@@ -241,6 +293,80 @@ public class OrchestrationRegressionTests
         }
     }
 
+    [Fact]
+    public async Task FailedCheckpointCommitKeepsConcurrentEditsAndTheRollbackReference()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-checkpoint-edit-").FullName;
+        try
+        {
+            var (_, git, repo, _, file) = await CreateRestoreRepositoryAsync(root);
+            var target = await git.CreateCheckpointSnapshotAsync(repo, "target");
+            Assert.True(target.Ok, target.Summary);
+            await File.WriteAllTextAsync(file, "before restore");
+            var note = Path.Combine(repo, "during.txt");
+            var result = await git.RestoreCheckpointAsync(repo, target.GitRef, target.HeadSha, () =>
+            {
+                File.WriteAllText(file, "concurrent edit");
+                File.WriteAllText(note, "new file");
+                throw new InvalidOperationException("commit failed");
+            });
+            Assert.False(result.Ok);
+            Assert.Equal("concurrent edit", await File.ReadAllTextAsync(file));
+            Assert.Equal("new file", await File.ReadAllTextAsync(note));
+            var backup = Assert.Single(Directory.GetFiles(Path.Combine(repo, ".git", "refs", "chorus", "cp"), "undo-*"));
+            Assert.Contains(Path.GetFileName(backup), result.Error);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedCheckpointCommitRestoresIndexEditsAndUntrackedFiles(bool truncate)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-checkpoint-commit-").FullName;
+        try
+        {
+            var (db, git, repo, project, file) = await CreateRestoreRepositoryAsync(root);
+            AddRestoreConversations(db, repo, project);
+            await CreateSourceCheckpointAsync(db, git, repo);
+            var orch = CreateOrchestrator(db, git, root);
+            var later = db.InsertMessage(new ChatMessage { ConversationId = "source", Content = "later" });
+            await File.WriteAllTextAsync(file, "staged");
+            await RunGit(repo, "add", "shared.txt");
+            await File.WriteAllTextAsync(file, "unstaged");
+            var note = Path.Combine(repo, "new.txt");
+            await File.WriteAllTextAsync(note, "keep");
+            using var conn = new SqliteConnection("Data Source=" + db.DbPath);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TRIGGER reject_restore BEFORE INSERT ON messages WHEN NEW.sender_name='Checkpoint 已恢复'
+                BEGIN SELECT RAISE(ABORT,'test failure'); END
+                """;
+            cmd.ExecuteNonQuery();
+            var request = new RestoreCheckpointRequest(true, truncate);
+            var result = await orch.RestoreCheckpointAsync("source", "cp-shared", request);
+            Assert.False(result.Ok);
+            Assert.Equal("unstaged", await File.ReadAllTextAsync(file));
+            Assert.Equal("keep", await File.ReadAllTextAsync(note));
+            await RunGit(repo, "restore", "--worktree", "shared.txt");
+            Assert.Equal("staged", await File.ReadAllTextAsync(file));
+            Assert.NotNull(db.GetMessage(later.Id));
+            Assert.False(orch.IsRunning("source"));
+
+            cmd.CommandText = "DROP TRIGGER reject_restore";
+            cmd.ExecuteNonQuery();
+            var retried = await orch.RestoreCheckpointAsync("source", "cp-shared", request);
+            Assert.True(retried.Ok, retried.Message);
+            Assert.Equal("base", await File.ReadAllTextAsync(file));
+            Assert.False(File.Exists(note));
+            Assert.Equal(truncate, db.GetMessage(later.Id) is null);
+            Assert.Single(Directory.GetFiles(Path.Combine(repo, ".git", "refs", "chorus", "cp")));
+        }
+        finally { TryDelete(root); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -452,6 +578,64 @@ public class OrchestrationRegressionTests
         await WaitUntilAsync(() => !orchestrator.IsRunning(conversationId));
     }
 
+    [Theory]
+    [InlineData("cleared")]
+    [InlineData("other-room")]
+    [InlineData("other-parent")]
+    public async Task StaleProgressCannotResumeAcrossRoomOrClearBoundary(string source)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-stale-progress-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            db.InsertConversation(new Conversation { Id = "other", Title = "Other", WorkspacePath = root });
+            var trigger = db.InsertMessage(new ChatMessage { ConversationId = source == "other-room" ? "other" : room.Id,
+                SenderType = "user", Content = "previous task" });
+            var parent = source == "other-parent" ? db.InsertMessage(new ChatMessage {
+                ConversationId = "other", SenderType = "agent", Content = "unrelated" }) : trigger;
+            if (source == "cleared") Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/clear")).Ok);
+            for (var i = 0; i < 33; i++) db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent" });
+            db.SaveRunProgress(room.Id, new RunProgress(trigger.Id, parent.Id, 0, "paused", [], [["member"]]));
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => orch.ResumeRun(room.Id, trigger.Id));
+                Assert.False(orch.IsRunning(room.Id));
+            }
+            finally { await StopConversationAsync(orch, room.Id); }
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task SummaryUsesOnlyCurrentContextAndKeepsPartialRepliesWithoutDiagnostics()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-summary-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            async IAsyncEnumerable<AgentStreamEvent> Capture(AgentRunRequest request)
+            {
+                await Task.Yield();
+                yield return new AgentStreamEvent(AgentEventKind.TextDelta, Text: request.Prompt);
+                yield return new AgentStreamEvent(AgentEventKind.TurnCompleted);
+            }
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root, new CallbackDriver(Capture));
+            var old = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "before-clear" });
+            db.SetPin(room.Id, old.Id, true, true);
+            Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/clear")).Ok);
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "user", Content = "after-clear" });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent",
+                Content = "completed work\n[错误] upstream diagnostic", Status = MessageStatuses.Error });
+            var prompt = await orch.GenerateSummaryAsync(room.Id, new SummarizeRequest());
+            Assert.Contains("after-clear", prompt);
+            Assert.Contains("completed work", prompt);
+            Assert.DoesNotContain("before-clear", prompt);
+            Assert.DoesNotContain("upstream diagnostic", prompt);
+        }
+        finally { TryDelete(root); }
+    }
+
     private static AppDatabase CreateDatabase(string root, out Conversation parent, string kind = ConversationKinds.Direct)
     {
         var db = new AppDatabase(root);
@@ -641,6 +825,147 @@ public class OrchestrationRegressionTests
     }
 
     [Fact]
+    public async Task ForkPreservesRoleAndApprovalAndRemapsPinnedHistoryAcrossIdGaps()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-fork-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            room.RequireStageApproval = true;
+            db.UpdateConversation(room);
+            db.SaveRoomPermission(room.Id, PermissionPolicies.Safe);
+            var member = Assert.Single(db.GetMembers(room.Id));
+            member.RoleKey = "coder";
+            db.UpsertMember(member);
+            db.UpdateMemberRuntime(member.Id, providerSessionId: "source-only", lastSeenMessageId: 7);
+            var request = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "request" });
+            db.SetPin(room.Id, request.Id, true, requirement: true);
+            db.InsertConversation(new Conversation { Id = "other", WorkspacePath = root });
+            db.InsertMessage(new ChatMessage { ConversationId = "other", Content = "unrelated" });
+            var reply = db.InsertMessage(new ChatMessage { ConversationId = room.Id, SenderType = "agent",
+                SenderMemberId = member.Id, ParentMessageId = request.Id, Content = "answer", ModelRoute = "route" });
+            db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "later" });
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            var copy = await orch.ForkConversationAsync(room.Id, new ForkConversationRequest(reply.Id));
+            Assert.True(db.GetConversation(copy.Id)!.RequireStageApproval);
+            Assert.Equal(PermissionPolicies.Safe, db.GetRoomPermission(copy.Id));
+            var role = Assert.Single(db.GetMembers(copy.Id));
+            Assert.Equal("coder", role.RoleKey);
+            Assert.NotEqual(member.Id, role.Id);
+            Assert.Empty(role.ProviderSessionId);
+            Assert.Equal(0, role.LastSeenMessageId);
+            var history = db.GetMessages(copy.Id);
+            Assert.Equal(3, history.Count);
+            Assert.Equal("request", history[0].Content);
+            Assert.Equal(history[0].Id, Assert.Single(db.GetProjectRequirementIds(copy.Id)));
+            Assert.Equal(role.Id, history[1].SenderMemberId);
+            Assert.Equal(history[0].Id, history[1].ParentMessageId);
+            Assert.Equal("route", history[1].ModelRoute);
+            Assert.Equal("会话分支", history[2].SenderName);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Theory]
+    [InlineData("/clear")]
+    [InlineData("/compact")]
+    [InlineData("/model new-model")]
+    [InlineData("/model @agent new-model")]
+    [InlineData("/mode broadcast")]
+    [InlineData("fork")]
+    [InlineData("restore")]
+    public async Task FailedHistoryChangeLeavesOriginalRoomIntactAndCanRetry(string operation)
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-history-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room);
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            var member = Assert.Single(db.GetMembers(room.Id));
+            var user = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "request" });
+            db.UpdateMemberRuntime(member.Id, providerSessionId: "session", lastSeenMessageId: user.Id);
+            db.SaveRunProgress(room.Id, new RunProgress(user.Id, user.Id, 0, "failed", [], [[member.Id]]));
+            var queued = orch.EnqueueUserMessage(room.Id, "old queued request");
+            if (operation == "restore")
+            {
+                db.InsertCheckpoint(new CheckpointRecord { Id = "cp", ConversationId = room.Id, MessageId = user.Id });
+                var later = db.InsertMessage(new ChatMessage { ConversationId = room.Id, Content = "preserve on rollback" });
+                db.SetPin(room.Id, later.Id, true, requirement: true);
+            }
+            using var conn = new SqliteConnection("Data Source=" + db.DbPath);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TRIGGER reject_history BEFORE INSERT ON messages WHEN NEW.sender_type='system'
+                BEGIN SELECT RAISE(ABORT,'history insert failed'); END;
+                """;
+            cmd.ExecuteNonQuery();
+            Task Apply() => operation switch
+            {
+                "fork" => orch.ForkConversationAsync(room.Id, new ForkConversationRequest()),
+                "restore" => orch.RestoreCheckpointAsync(room.Id, "cp", new RestoreCheckpointRequest(false, true)),
+                _ => orch.ExecuteSlashCommandAsync(room.Id, operation)
+            };
+            await Assert.ThrowsAsync<SqliteException>(Apply);
+            Assert.Single(db.GetConversations());
+            if (operation == "restore")
+                Assert.Equal("preserve on rollback", db.GetMessage(Assert.Single(db.GetProjectRequirementIds(room.Id)))!.Content);
+            else Assert.Single(db.GetMessages(room.Id));
+            Assert.Equal("session", Assert.Single(db.GetMembers(room.Id)).ProviderSessionId);
+            Assert.Equal(room.GroupMode, db.GetConversation(room.Id)!.GroupMode);
+            Assert.Empty(db.GetMember(member.Id)!.ModelOverride);
+            Assert.Equal(user.Id, db.GetRunProgress(room.Id)!.TriggerId);
+            Assert.False(Assert.Single(orch.GetQueuedMessages(room.Id)).Recovered);
+            cmd.CommandText = "DROP TRIGGER reject_history";
+            cmd.ExecuteNonQuery();
+            await Apply();
+            var waiting = Assert.Single(orch.GetQueuedMessages(room.Id));
+            Assert.Equal(queued.Id, waiting.Id);
+            Assert.Equal(operation is "/clear" or "restore", waiting.Recovered);
+            if (operation == "restore")
+            {
+                Assert.Empty(db.GetPins(room.Id));
+                Assert.Null(db.GetRunProgress(room.Id));
+                Assert.Equal("Checkpoint 已恢复", db.GetMessages(room.Id).Last().SenderName);
+            }
+            if (operation.StartsWith("/mode ", StringComparison.Ordinal))
+            {
+                Assert.Equal(GroupModes.Broadcast, db.GetConversation(room.Id)!.GroupMode);
+                Assert.Equal("session", db.GetMember(member.Id)!.ProviderSessionId);
+            }
+            else if (operation == "fork") Assert.Equal(2, db.GetConversations().Count);
+            else Assert.Empty(Assert.Single(db.GetMembers(room.Id)).ProviderSessionId);
+            if (operation.StartsWith("/model")) Assert.Equal("new-model", db.GetMember(member.Id)!.ModelOverride);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
+    public async Task ModelCommandValidatesTheRecipientBeforeEditingAnyRole()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-model-").FullName;
+        try
+        {
+            var db = CreateDatabase(root, out var room, ConversationKinds.Group);
+            db.UpsertMember(new ConversationMember { Id = "review", ConversationId = room.Id,
+                AgentId = "agent", MemberHandle = "review", ProviderSessionId = "native" });
+            var orch = CreateOrchestrator(db, new GitWorktreeService(root), root);
+            Assert.False((await orch.ExecuteSlashCommandAsync(room.Id, "/model @agent")).Ok);
+            Assert.False((await orch.ExecuteSlashCommandAsync(room.Id, "/model @missing test")).Ok);
+            Assert.Empty(db.GetMessages(room.Id));
+            Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/model @agent first")).Ok);
+            Assert.Equal("first", db.GetMember("member")!.ModelOverride);
+            Assert.Equal("native", db.GetMember("review")!.ProviderSessionId);
+            Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/model second")).Ok);
+            Assert.All(db.GetMembers(room.Id), m => Assert.Equal("second", m.ModelOverride));
+            Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/model @review default")).Ok);
+            Assert.Equal("second", db.GetMember("member")!.ModelOverride);
+            Assert.Empty(db.GetMember("review")!.ModelOverride);
+        }
+        finally { TryDelete(root); }
+    }
+
+    [Fact]
     public async Task PinsSurviveHistoryLimitCompactAndForkButRespectClear()
     {
         var root = Directory.CreateTempSubdirectory("chorus-pins-").FullName;
@@ -707,6 +1032,11 @@ public class OrchestrationRegressionTests
             var second = await afterRestart.HandleUserMessageAsync(handoff.Id, "follow up");
             await WaitUntilAsync(() => !afterRestart.IsRunning(handoff.Id));
             Assert.DoesNotContain(file.Id, second.AttachmentsJson);
+            Assert.True((await orch.ExecuteSlashCommandAsync(room.Id, "/clear")).Ok);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.CreateHandoffAsync(room.Id, request));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => orch.CreateHandoffAsync(room.Id,
+                request with { ClearId = 0, AttachmentIds = null }));
+            Assert.Equal(2, db.GetConversations().Count);
         }
         finally { TryDelete(root); }
     }

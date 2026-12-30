@@ -87,7 +87,8 @@ public sealed record QueuedMessageDto(
     List<AttachmentRef> Attachments,
     string CreatedAt,
     bool Recovered = false,
-    string? RecipientMemberId = null
+    string? RecipientMemberId = null,
+    bool Unreadable = false
 );
 
 public sealed record RunProgress(
@@ -121,7 +122,8 @@ public sealed record HandoffRequest(
     bool UseWorktree = false,
     string? Summary = null,
     List<string>? AttachmentIds = null,
-    string? Model = null
+    string? Model = null,
+    long? ClearId = null
 );
 
 public sealed record DelegateTaskRequest(
@@ -306,7 +308,10 @@ public sealed record GitDiffResponse(
     string? Version = null,
     string? TargetBranch = null,
     string? RecoveryToken = null
-);
+)
+{
+    internal string? ShortHead { get; init; }
+}
 
 public sealed record WorktreeInfo(
     string Path,

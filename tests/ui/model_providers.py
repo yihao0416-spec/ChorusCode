@@ -177,10 +177,31 @@ def verify_protocol_filtering_and_optgroup_rendering(page: Page) -> None:
     page.keyboard.press("Escape")
 
 
+def verify_partial_discovery_keeps_available_agents(page: Page) -> None:
+    install_fixture(page)
+    for button in ['btnQuickRediscover', 'btnRediscoverAgents']:
+        calls, hint, agents = page.evaluate("""async button => {
+          const calls = [];
+          window.api = async path => {
+            calls.push(path);
+            if (path === '/api/agents/discovery-status') return {pending:[],error:'one probe failed'};
+            return state.agents;
+          };
+          await document.getElementById(button).onclick();
+          return [calls, document.getElementById('probeStatus').textContent, state.agents.length];
+        }""", button)
+        assert agents > 0 and '失败' in hint, (hint, calls)
+        assert calls == ['/api/agents/discover', '/api/agents/discovery-status'], calls
+
+
 def verify_max_effort_in_model_picker(page: Page) -> None:
     install_fixture(page)
     page.evaluate("""() => {
-        window.api = async (path, options) => JSON.parse(options.body);
+        state.settings.modelDefaultEfforts = { 'other::model': 'high' };
+        window.api = async (path, options) => {
+            window.delta = JSON.parse(options.body);
+            return { modelDefaultEfforts: { ...state.settings.modelDefaultEfforts, ...delta.modelDefaultEfforts } };
+        };
         const provider = state.agents.find(a => a.id === 'prov-ant');
         provider.availableModels[0].supportedEfforts = ['high', 'xhigh'];
         const picker = document.getElementById('heroDirectAgent');
@@ -195,7 +216,82 @@ def verify_max_effort_in_model_picker(page: Page) -> None:
     page.locator('[data-cascade-model="claude-sonnet-4-6"]').click()
     page.locator('#modelEffortSubPane [data-pick-effort="max"]').click()
     assert page.evaluate('state.heroDirectEffort') == 'max'
+    assert page.evaluate("window.delta") == {'modelDefaultEfforts': {'claude::claude-sonnet-4-6': 'max'}}
     assert page.evaluate("state.settings.modelDefaultEfforts['claude::claude-sonnet-4-6']") == 'max'
+    assert page.evaluate("state.settings.modelDefaultEfforts['other::model']") == 'high'
+
+
+def verify_settings_only_save_user_edits(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""() => {
+        window.api = async (path, options) => {
+            if (path !== '/api/settings') return {};
+            window.patch = JSON.parse(options.body);
+            return { ...state.settings, ...patch };
+        };
+        document.querySelector('#btnOpenSettings').click();
+        // A separate save can refresh local settings while the old form is still open.
+        state.settings.defaultWorkspace = 'C:/other';
+        state.settings.sendOnEnter = false;
+        document.querySelector('#settingCompactMessages').checked = true;
+        document.querySelector('#btnSaveSettings').click();
+    }""")
+    page.wait_for_function("document.querySelector('#modalSettings').hidden && !!window.patch")
+    assert page.evaluate("window.patch") == {'compactMessages': True}
+    assert page.evaluate("state.settings.defaultWorkspace") == 'C:/other'
+    assert not page.evaluate("state.settings.sendOnEnter")
+
+    # A reply to a save from a previous opening must not close the new form.
+    page.evaluate("""() => {
+        window.api = async (path, options) => {
+            if (path !== '/api/settings') return {};
+            await new Promise(resolve => { window.completeSave = resolve; });
+            return { ...state.settings, ...JSON.parse(options.body) };
+        };
+        document.querySelector('#btnOpenSettings').click();
+        document.querySelector('#settingCompactMessages').checked = false;
+        document.querySelector('#btnSaveSettings').click();
+    }""")
+    page.wait_for_function("!!window.completeSave")
+    page.evaluate("""() => {
+        document.querySelector('[data-close="modalSettings"]').click();
+        document.querySelector('#btnOpenSettings').click();
+        document.querySelector('#settingCompactMessages').checked = false;
+        window.completeSave();
+    }""")
+    page.wait_for_function("state.settings.compactMessages === false")
+    assert page.locator('#modalSettings').is_visible()
+
+
+def verify_latest_effort_survives_slow_save(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""() => {
+        window.saves = [];
+        window.api = async (path, options) => {
+            const snapshot = JSON.parse(options.body);
+            saves.push(snapshot.reasoningEffort);
+            if (saves.length === 1) await new Promise(resolve => window.releaseSave = resolve);
+            return snapshot;
+        };
+        state.settings.reasoningEffort = 'auto';
+    }""")
+    page.locator('[data-open-effort]:visible').first.click()
+    page.locator('.effort-tick-btn[data-effort-pick="low"]').click()
+    page.wait_for_function('window.releaseSave !== undefined')
+    page.locator('.effort-tick-btn[data-effort-pick="max"]').click()
+    page.evaluate('releaseSave()')
+    page.wait_for_function("saves.length === 2")
+    assert page.evaluate("saves") == ['low', 'max']
+    assert page.evaluate("state.settings.reasoningEffort") == 'max'
+    page.locator('.effort-pop-reset').click()
+    page.wait_for_function("saves.at(-1) === 'auto'")
+    assert page.locator('.effort-pop-reset').is_hidden()
+    page.evaluate("""() => {
+        window.api = async () => { throw new Error('test write failed'); };
+    }""")
+    page.locator('.effort-tick-btn[data-effort-pick="high"]').click()
+    assert page.evaluate("state.settings.reasoningEffort") == 'auto'
+    assert page.locator('.effort-pop-reset').is_hidden()
 
 
 def verify_agy_max_variant_in_model_picker(page: Page) -> None:
@@ -252,6 +348,59 @@ def verify_settings_provider_tab_and_legacy_warning(page: Page) -> None:
     )
     first_member_opt = page.locator('#memberList [data-draft-agent-idx="0"] option:checked').inner_text()
     assert "仅作模型提供方，请改选本地 CLI" in first_member_opt, first_member_opt
+
+
+def verify_relay_results_follow_the_configuration(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""() => {
+        window.api = async (path, opts = {}) => {
+          if (path === '/api/agents' && opts.method !== 'POST') return state.agents;
+          if (opts.method === 'PUT') {
+            const { customApiKey, ...fields } = JSON.parse(opts.body);
+            return { ...state.agents.find(a => a.id === 'prov-oai'), ...fields };
+          }
+          window.lastProbe = JSON.parse(opts.body);
+          return new Promise(resolve => { window.finishProbe = resolve; });
+        };
+        renderAgentManagerList();
+        $('modalSettings').hidden = false;
+        switchSettingsTab('relays');
+    }""")
+    card = page.locator('[data-mgr-agent="prov-oai"]')
+    status = card.locator('[data-relay-card-status]')
+    button = card.locator('[data-mgr-test-relay]')
+    button.click()
+    page.evaluate("finishProbe({ok:true, recorded:true, message:'first check', model:'gpt-5.4'})")
+    page.wait_for_function("document.querySelector('[data-relay-card-status=\"prov-oai\"]').textContent === 'first check'")
+    card.locator('[data-mgr-apikey]').fill('new-test-value')
+    card.locator('[data-mgr-save]').click()
+    page.wait_for_function("!state.dirtyAgentIds.has('prov-oai')")
+    assert '未测试' in status.text_content(), status.text_content()
+    button.click()
+    card.locator('[data-mgr-baseurl]').fill('https://new.example.test/v1')
+    page.evaluate("finishProbe({ok:true, recorded:true, message:'stale result'})")
+    assert 'stale result' not in status.text_content()
+    card.locator('[data-mgr-clear-key]').check()
+    button.click()
+    preview = page.evaluate('lastProbe')
+    assert not preview.get('agentId') and not preview.get('customApiKey')
+    page.evaluate("finishProbe({ok:true, recorded:false})")
+    page.locator('#relayEndpoint').fill('https://preview.example.test/v1')
+    page.locator('#btnProbeRelayModels').click()
+    page.locator('#relayEndpoint').fill('https://other.example.test/v1')
+    page.evaluate("finishProbe({ok:true, models:[{id:'stale-model'}]})")
+    assert page.locator('#relayModel').input_value() == ''
+    page.locator('#btnAddRelay').click()
+    page.locator('#relayEndpoint').fill('https://next.example.test/v1')
+    page.locator('#relayName').fill('Next provider')
+    page.evaluate("finishProbe({name:'Saved provider', defaultModel:'first'})")
+    page.wait_for_function("!$('btnAddRelay').disabled")
+    assert page.locator('#relayEndpoint').input_value() == 'https://next.example.test/v1'
+    assert page.locator('#relayName').input_value() == 'Next provider'
+    page.locator('#btnAddRelay').click()
+    page.evaluate("finishProbe({name:'Next provider', defaultModel:'second'})")
+    page.wait_for_function("!$('btnAddRelay').disabled")
+    assert page.locator('#relayName').input_value() == ''
 
 
 def verify_group_roster_always_visible(page: Page) -> None:
@@ -311,13 +460,48 @@ def verify_sidebar_conv_item_no_hover_shift(page: Page) -> None:
     assert actions.evaluate("el => getComputedStyle(el).position") == "absolute"
 
 
+def verify_failover_reorder_and_isolation(page: Page) -> None:
+    install_fixture(page)
+    page.evaluate("""async () => {
+      const {createFailoverSettings} = await import('/agent-failover.js');
+      const root = document.getElementById('agentFailoverSettings');
+      document.body.replaceChildren(root);
+      const setup = ids => createFailoverSettings({
+        state:{settings:{agentFailover:{enabled:true,agentIds:ids}}},
+        getExecutableAgents:()=>[' one ', 'two', 'three'].map(id=>({id,name:id}))
+      });
+      window.panel = setup(['one', 'two', 'three']);
+      panel.render();
+      window.unopened = setup(['two']);
+      const rows = root.querySelectorAll('[data-af-row]');
+      const dataTransfer = new DataTransfer();
+      const drag = (el, name, y) => el.dispatchEvent(new DragEvent(name, {
+        bubbles:true, cancelable:true, clientY:y, dataTransfer
+      }));
+      drag(rows[2], 'dragstart', 0);
+      drag(rows[0], 'dragover', rows[0].getBoundingClientRect().top);
+      drag(rows[0], 'drop', rows[0].getBoundingClientRect().bottom + 1);
+    }""")
+    assert page.evaluate('panel.read().agentIds') == ['three', 'one', 'two']
+    assert page.evaluate("document.activeElement.closest('[data-af-row]')?.dataset.failoverId") == 'three'
+    assert page.locator('.af-row.is-unavailable').count() == 0
+    page.click('[data-failover-id="three"] [data-af-move="down"]')
+    assert page.evaluate('panel.read().agentIds') == ['one', 'three', 'two']
+    assert page.evaluate('[unopened.read().agentIds, unopened.read().agentIds]') == [['two'], ['two']]
+
+
 def main() -> None:
     tests = [
         verify_providers_never_appear_as_executable_agents,
         verify_protocol_filtering_and_optgroup_rendering,
         verify_max_effort_in_model_picker,
+        verify_partial_discovery_keeps_available_agents,
+        verify_latest_effort_survives_slow_save,
+        verify_settings_only_save_user_edits,
         verify_agy_max_variant_in_model_picker,
         verify_settings_provider_tab_and_legacy_warning,
+        verify_relay_results_follow_the_configuration,
+        verify_failover_reorder_and_isolation,
         verify_group_roster_always_visible,
         verify_sidebar_conv_item_no_hover_shift,
     ]

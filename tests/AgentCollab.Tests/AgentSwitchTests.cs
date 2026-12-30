@@ -155,6 +155,14 @@ public sealed class AgentSwitchTests
             Assert.Equal(AgentB, switched.AgentId);
             Assert.Equal("model-b-77", switched.ModelOverride);
             Assert.Equal("high", switched.ReasoningEffortOverride);
+            foreach (var (model, effort) in new[] { ("old-model", "high"), ("model-b-77", "") })
+            {
+                var stale = new AgentSwitchRequest(AgentA, ExpectedAgentId: AgentB,
+                    ExpectedModel: model, ExpectedReasoningEffort: effort);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    orchestrator.SwitchAgentAsync(room.Id, "member-1", stale));
+            }
+            Assert.Single(db2.GetAgentSwitchHistory(room.Id, "member-1"));
             Assert.Equal(string.Empty, switched.ProviderSessionId);
             var savedA = db2.GetAgentSession("member-1", AgentA, "");
             Assert.NotNull(savedA);

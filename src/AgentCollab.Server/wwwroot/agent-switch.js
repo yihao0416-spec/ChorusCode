@@ -3,7 +3,11 @@
 // not interfere with app.js modal bookkeeping), delegated click handling for
 // error-card actions, focus/keyboard management, and all network/refresh flows.
 
-import { REASONING_ORDER as EFFORT_ORDER, normalizeEffortId, resolveModelEfforts } from './model-efforts.js';
+import {
+  REASONING_ORDER as EFFORT_ORDER, agentIdKey, isExecutableAgent, isModelProviderAgent,
+  normalizeEffortId, resolveModelEfforts, savedModelEffort
+} from './model-efforts.js';
+import { normalizeFailoverSettings } from './agent-failover.js';
 
 const MODAL_ID = 'modalAgentSwitch';
 const EFFORT_LABELS = {
@@ -36,6 +40,10 @@ const REASON_LABELS = {
 };
 const QUOTA_KINDS = new Set(['quota', 'balance']);
 const SCARCITY_KINDS = new Set(['quota', 'balance', 'rate']);
+// Keep the request URL bounded; the preview endpoint clamps queries to 180 chars too.
+const MAX_SEARCH_QUERY = 180;
+const SEARCH_DEBOUNCE_MS = 300;
+const SENDER_CACHE_LIMIT = 256;
 const FAILURE_META = {
   quota: { badge: '额度不足', desc: '当前智能体额度已用尽，可切换到其他智能体继续这一轮。' },
   balance: { badge: '余额不足', desc: '当前智能体账户余额不足，可切换到其他智能体继续这一轮。' },
@@ -125,7 +133,7 @@ const WIDGET_HTML = `
         </div>
         <div class="as-search-row">
           <label class="as-sr-only" for="agentSwitchSearch">搜索要纳入交接的历史消息</label>
-          <input id="agentSwitchSearch" class="input-compact" type="search" placeholder="搜索要纳入交接的历史消息…" autocomplete="off" />
+          <input id="agentSwitchSearch" class="input-compact" type="search" maxlength="180" placeholder="搜索要纳入交接的历史消息…" autocomplete="off" />
           <button id="agentSwitchSearchBtn" class="btn btn-secondary btn-xs" type="button">搜索</button>
         </div>
         <div id="agentSwitchMatches" class="as-matches" aria-live="polite" hidden></div>
@@ -165,9 +173,6 @@ export function createAgentSwitch(deps = {}) {
     member: null,
     options: {},
     expectedAgentId: '',
-    currentName: '',
-    currentHandle: '',
-    currentAgent: null,
     conversationKind: 'direct',
     conversationTitle: '',
     dialogAgents: [],
@@ -175,49 +180,43 @@ export function createAgentSwitch(deps = {}) {
     model: '',
     customModel: false,
     modelOptionsHtml: '',
-    modelOptionsKey: '',
-    modelOptionsAppliedKey: '',
-    modelIsCustom: false,
     effort: 'auto',
     effortLevels: [],
-    effortAppliedKey: '',
     mode: 'switch',
     busy: 'wait',
     preview: null,
     previewLoading: false,
+    resyncing: false,
     previewError: '',
-    previewRunning: false,
+    previewCancelled: false,
     forceBusy: false,
-    throughId: null,
-    history: [],
-    matches: [],
     query: '',
-    originalSummary: '',
+    searchPending: false,
     summary: '',
-    summaryEdited: false,
+    originalSummary: '',
     openSeq: 0,
     previewSeq: 0,
     previousFocus: null,
     lastFocus: null,
-    agentOptionsKey: '',
-    agentStatusKey: '',
-    backupKey: '',
-    modeKey: '',
-    busyKey: '',
-    alertsKey: '',
-    statsKey: '',
-    matchesKey: '',
-    historyKey: '',
-    footerKey: ''
   };
 
   const quotaRisk = new Map();
+  const htmlCache = new WeakMap();
+  const senderCache = new Map();
+  const backupCache = new Map();
+  let backupCacheResetQueued = false;
+  let unmatchedHistoryRisks = [];
+  let dialogAgentsById = new Map();
+  let renderCache = {};
+  let loadedQuery = '';
   let els = null;
   let modalObserver = null;
   let wrapGuardObserver = null;
   let unwrappingSelects = false;
   let isolated = null;
   let searchTimer = 0;
+  let activePreview = null;
+  let submitRequest = null;
   let waitingRequest = null;
 
   // ---- Small utilities -------------------------------------------------
@@ -247,6 +246,50 @@ export function createAgentSwitch(deps = {}) {
 
   function state() {
     return D.state || {};
+  }
+
+  function isSessionActive(convId = ui.conversationId) {
+    const st = state();
+    const detailId = st.detail?.conversation?.id;
+    return String(st.activeId || detailId || '') === String(convId)
+      && (!detailId || String(detailId) === String(convId));
+  }
+
+  function closeStaleSession() {
+    if (!ui.open || isSessionActive()) return false;
+    closeSession();
+    if (els?.modal) els.modal.hidden = true;
+    restoreIsolation();
+    restoreFocus();
+    return true;
+  }
+
+  function currentName() {
+    const m = ui.member || {};
+    return m.effectiveName || m.displayName || m.agentName || m.agentId || '原智能体';
+  }
+
+  function setText(el, value) {
+    const text = String(value ?? '');
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+
+  function setHtml(el, html) {
+    if (!el || htmlCache.get(el) === html) return;
+    htmlCache.set(el, html);
+    el.innerHTML = html;
+  }
+
+  function setHidden(el, hidden) {
+    if (el && el.hidden !== hidden) el.hidden = hidden;
+  }
+
+  function setDisabled(el, disabled) {
+    if (el && el.disabled !== disabled) el.disabled = disabled;
+  }
+
+  function setAriaBusy(el, busy) {
+    if (el && el.getAttribute('aria-busy') !== busy) el.setAttribute('aria-busy', busy);
   }
 
   function normalizeFailureKind(raw) {
@@ -302,15 +345,7 @@ export function createAgentSwitch(deps = {}) {
   }
 
   function failoverInfo() {
-    const f = state().settings?.agentFailover || {};
-    return {
-      enabled: !!f.enabled,
-      automatic: !!f.automatic,
-      agentIds: Array.isArray(f.agentIds) ? f.agentIds.map((x) => String(x)) : [],
-      triggers: Array.isArray(f.triggers) ? f.triggers.map((x) => String(x).toLowerCase()) : [],
-      notify: !!f.notify,
-      preserveSession: !!f.preserveSession
-    };
+    return normalizeFailoverSettings(state().settings?.agentFailover);
   }
 
   // ---- Agent catalog helpers ------------------------------------------
@@ -323,13 +358,13 @@ export function createAgentSwitch(deps = {}) {
       } catch { /* fall through */ }
     }
     const agents = Array.isArray(state().agents) ? state().agents : [];
-    return agents.filter((a) => a && a.id && a.installed !== false && a.enabled !== false && a.driver !== 'OpenAiCompatible');
+    return agents.filter(isExecutableAgent);
   }
 
   function collectDialogAgents() {
     const all = Array.isArray(state().agents) ? state().agents.slice() : [];
     const exec = getExecutableList();
-    const execIds = new Set(exec.map((a) => a && a.id).filter(Boolean));
+    const execIds = new Set(exec.map((a) => agentIdKey(a?.id)).filter(Boolean));
     const hasExecFn = typeof D.getExecutableAgents === 'function';
     const member = ui.member;
     if (member?.agentId && !all.some((a) => a && a.id === member.agentId)) {
@@ -347,30 +382,31 @@ export function createAgentSwitch(deps = {}) {
     }
     const rows = [];
     for (const a of all) {
-      if (!a || !a.id || a.driver === 'OpenAiCompatible') continue;
+      if (!a || !a.id || isModelProviderAgent(a)) continue;
       const installed = a.installed !== false;
       const enabled = a.enabled !== false;
-      const usable = hasExecFn ? execIds.has(a.id) : (installed && enabled);
+      const usable = hasExecFn ? execIds.has(agentIdKey(a.id)) : (installed && enabled);
       const auth = authInfo(a);
       const rank = usable ? ((auth.key === 'logged_in' || auth.key === 'custom_api') ? 0 : 1) : 2;
       rows.push({ agent: a, usable: usable && installed && enabled, installed, enabled, auth, rank });
     }
-    return rows
-      .map((row, idx) => ({ row, idx }))
-      .sort((x, y) => x.row.rank - y.row.rank || x.idx - y.idx)
-      .map((x) => x.row);
+    return rows.sort((x, y) => x.rank - y.rank);
   }
 
   function rebuildDialogAgents() {
     ui.dialogAgents = collectDialogAgents();
-    if (!ui.dialogAgents.some((x) => x.agent.id === ui.targetAgentId)) {
+    dialogAgentsById = new Map(ui.dialogAgents.map((item) => [agentIdKey(item.agent.id), item]));
+    const current = dialogItem(ui.targetAgentId);
+    if (current) {
+      ui.targetAgentId = current.agent.id;
+    } else {
       const usable = ui.dialogAgents.find((x) => x.usable);
       ui.targetAgentId = usable?.agent.id || ui.dialogAgents[0]?.agent.id || '';
     }
   }
 
   function dialogItem(agentId) {
-    return ui.dialogAgents.find((x) => x.agent.id === agentId) || null;
+    return dialogAgentsById.get(agentIdKey(agentId)) || null;
   }
 
   function findDialogAgent(agentId) {
@@ -393,10 +429,8 @@ export function createAgentSwitch(deps = {}) {
     const byName = agent.name ? quotaRisk.get(`name:${String(agent.name).trim().toLowerCase()}`) : null;
     const local = byId || byName;
     if (local) return { kind: normalizeFailureKind(local.kind), fromHistory: false };
-    for (const h of ui.history) {
-      const kind = normalizeFailureKind(h?.reason);
-      if (!QUOTA_KINDS.has(kind)) continue;
-      if (credentialFileAgentNameMatches(h?.fromName, agent)) return { kind, fromHistory: true };
+    for (const item of unmatchedHistoryRisks) {
+      if (credentialFileAgentNameMatches(item.name, agent)) return { kind: item.kind, fromHistory: true };
     }
     return null;
   }
@@ -404,13 +438,21 @@ export function createAgentSwitch(deps = {}) {
   function rememberQuotaRisk(agentId, agentName, kind) {
     const normalized = normalizeFailureKind(kind);
     if (!QUOTA_KINDS.has(normalized)) return;
-    const at = Date.now();
-    if (agentId) quotaRisk.set(`id:${agentId}`, { kind: normalized, at });
-    if (agentName) quotaRisk.set(`name:${String(agentName).trim().toLowerCase()}`, { kind: normalized, at });
+    const keys = [];
+    if (agentId) keys.push(`id:${agentId}`);
+    if (agentName) keys.push(`name:${String(agentName).trim().toLowerCase()}`);
+    let changed = false;
+    for (const key of keys) {
+      if (quotaRisk.get(key)?.kind === normalized) continue;
+      quotaRisk.set(key, { kind: normalized });
+      changed = true;
+    }
+    if (changed) backupCache.clear();
   }
 
   function rememberHistoryQuotaRisks(history) {
     const agents = Array.isArray(state().agents) ? state().agents : [];
+    const unmatched = [];
     for (const h of (Array.isArray(history) ? history : [])) {
       const kind = normalizeFailureKind(h?.reason);
       if (!QUOTA_KINDS.has(kind)) continue;
@@ -420,38 +462,60 @@ export function createAgentSwitch(deps = {}) {
         rememberQuotaRisk(a.id, a.name, kind);
         matched = true;
       }
-      if (!matched && h?.fromName) rememberQuotaRisk('', h.fromName, kind);
+      if (!matched && h?.fromName) unmatched.push({ name: String(h.fromName), kind });
     }
+    unmatchedHistoryRisks = unmatched;
+    backupCache.clear();
   }
 
   function getRecommendedBackups({ excludeIds = [], limit = 3, includeRisk = true, onlySafe = false } = {}) {
-    const exclude = new Set(excludeIds.filter((x) => x != null && x !== '').map(String));
-    const seen = new Set();
-    const exec = [];
-    for (const a of getExecutableList()) {
-      if (!a || !a.id || a.driver === 'OpenAiCompatible') continue;
-      if (exclude.has(String(a.id)) || seen.has(String(a.id))) continue;
-      seen.add(String(a.id));
-      exec.push(a);
+    const excludeList = excludeIds.filter((x) => x != null && x !== '').map(String);
+    const cacheKey = JSON.stringify([excludeList, limit, includeRisk, onlySafe]);
+    if (backupCache.has(cacheKey)) return backupCache.get(cacheKey);
+    if (!backupCacheResetQueued) {
+      backupCacheResetQueued = true;
+      queueMicrotask(() => {
+        backupCache.clear();
+        backupCacheResetQueued = false;
+      });
     }
-    const failoverIds = failoverInfo().agentIds;
-    const rankOf = (a) => {
-      const idx = failoverIds.indexOf(String(a.id));
-      const auth = authInfo(a).key;
-      let score = idx >= 0 ? 1000 - idx : 0;
-      if (auth === 'logged_in' || auth === 'custom_api') score += 100;
-      else if (auth === 'unknown') score += 20;
+
+    const exclude = new Set(excludeList.map(agentIdKey));
+    const seen = new Set();
+    const failoverOrder = new Map(failoverInfo().agentIds.map((id, index) => [agentIdKey(id), index]));
+    const ready = [];
+    const notReady = [];
+    const risky = [];
+    for (const a of getExecutableList()) {
+      if (!a || !a.id || isModelProviderAgent(a)) continue;
+      const id = agentIdKey(a.id);
+      if (exclude.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      const authKey = authInfo(a).key;
+      const risk = agentQuotaRisk(a);
+      if (risk && (onlySafe || !includeRisk)) continue;
+      const failoverIndex = failoverOrder.get(id);
+      let score = failoverIndex !== undefined ? 1000 - failoverIndex : 0;
+      if (authKey === 'logged_in' || authKey === 'custom_api') score += 100;
+      else if (authKey === 'unknown') score += 20;
       else score -= 50;
-      return score;
-    };
-    const sortByRank = (list) => list.slice().sort((x, y) => rankOf(y) - rankOf(x));
-    const safe = exec.filter((a) => !agentQuotaRisk(a));
-    const risky = exec.filter((a) => !!agentQuotaRisk(a));
-    const ready = safe.filter((a) => authInfo(a).key !== 'logged_out');
-    const notReady = safe.filter((a) => authInfo(a).key === 'logged_out');
-    const ordered = [...sortByRank(ready), ...sortByRank(notReady)];
-    if (!onlySafe && includeRisk) ordered.push(...sortByRank(risky));
-    return ordered.slice(0, limit);
+      const entry = { agent: a, score };
+      if (risk) risky.push(entry);
+      else if (authKey === 'logged_out') notReady.push(entry);
+      else ready.push(entry);
+    }
+
+    const byScore = (x, y) => y.score - x.score;
+    ready.sort(byScore);
+    notReady.sort(byScore);
+    risky.sort(byScore);
+    const ordered = [...ready, ...notReady].map((entry) => entry.agent);
+    if (!onlySafe && includeRisk) {
+      for (const entry of risky) ordered.push(entry.agent);
+    }
+    const result = ordered.slice(0, limit);
+    if (backupCache.size < 64) backupCache.set(cacheKey, result);
+    return result;
   }
 
   // ---- Reasoning effort helpers ---------------------------------------
@@ -467,15 +531,7 @@ export function createAgentSwitch(deps = {}) {
   }
 
   function rememberedEffort(agent, modelId) {
-    if (!agent) return '';
-    const map = state().settings?.modelDefaultEfforts || {};
-    const raw = String(modelId || agent.defaultModel || agent.cliDefaultModel || '').trim().toLowerCase();
-    if (!raw) return '';
-    const id = String(agent.id || '').toLowerCase();
-    const hit = map[`${id}::${raw}`] || map[`${id}::${raw.replace(/-(ultra|max|xhigh|high|medium|low|minimal)$/, '')}`];
-    if (!hit) return '';
-    const norm = normalizeEffortId(hit);
-    return norm === 'auto' ? '' : norm;
+    return savedModelEffort(state().settings, agent, modelId);
   }
 
   function effectiveModel(agent) {
@@ -511,15 +567,17 @@ export function createAgentSwitch(deps = {}) {
       } catch { /* fall through */ }
     }
     const avail = Array.isArray(agent?.availableModels) ? agent.availableModels : [];
+    const modelIdOf = (m) => (typeof m === 'string' ? m : String(m?.id || m?.name || ''));
     const defLabel = agent?.cliDefaultModel
       ? `跟随 CLI 默认 (${esc(agent.cliDefaultModel)})`
       : '跟随 CLI 默认';
     const lower = cur.toLowerCase();
-    const inList = !cur || avail.some((m) => String(m?.id || '').toLowerCase() === lower);
+    const inList = !cur || avail.some((m) => modelIdOf(m).toLowerCase() === lower);
     let html = `<option value="" ${!cur ? 'selected' : ''}>${defLabel}</option>`;
     html += avail.map((m) => {
-      const id = String(m?.id || '');
-      const label = m?.label && m.label !== id ? m.label : id;
+      const id = modelIdOf(m);
+      if (!id) return '';
+      const label = typeof m !== 'string' && m?.label && m.label !== id ? m.label : id;
       const sel = cur && id.toLowerCase() === lower ? 'selected' : '';
       return `<option value="${esc(id)}" ${sel}>${esc(label)}</option>`;
     }).join('');
@@ -531,15 +589,11 @@ export function createAgentSwitch(deps = {}) {
     const agent = findDialogAgent(ui.targetAgentId);
     if (!agent) {
       ui.modelOptionsHtml = '<option value="">—</option>';
-      ui.modelOptionsKey = `none:${ui.targetAgentId}`;
-      ui.modelIsCustom = false;
       return;
     }
     const res = buildModelOptions(agent, ui.model);
     ui.modelOptionsHtml = res.html;
-    ui.modelOptionsKey = `${ui.targetAgentId}|${res.html}`;
-    ui.modelIsCustom = !!res.isCustomSelected;
-    if (ui.modelIsCustom) ui.customModel = true;
+    if (res.isCustomSelected) ui.customModel = true;
   }
 
   // ---- Modal DOM & lifecycle ------------------------------------------
@@ -559,14 +613,12 @@ export function createAgentSwitch(deps = {}) {
       document.body.appendChild(modal);
     }
     const byId = (id) => modal.querySelector(`#${id}`);
+    renderCache = {};
     els = {
       modal,
       dialog: modal.querySelector('[data-as-dialog]'),
-      header: modal.querySelector('.as-header'),
-      title: byId('agentSwitchTitle'),
       subtitle: byId('agentSwitchSubtitle'),
       closeBtn: byId('agentSwitchCloseBtn'),
-      body: byId('agentSwitchBody'),
       current: byId('agentSwitchCurrent'),
       error: byId('agentSwitchError'),
       agent: byId('agentSwitchAgent'),
@@ -595,7 +647,11 @@ export function createAgentSwitch(deps = {}) {
       history: byId('agentSwitchHistory'),
       footerHint: byId('agentSwitchFooterHint'),
       cancelBtn: byId('agentSwitchCancelBtn'),
-      confirmBtn: byId('btnAgentSwitchConfirm')
+      confirmBtn: byId('btnAgentSwitchConfirm'),
+      radioGroups: {
+        agentSwitchMode: [...modal.querySelectorAll('input[name="agentSwitchMode"]')].map((input) => [input, input.closest('.as-choice')]),
+        agentSwitchBusy: [...modal.querySelectorAll('input[name="agentSwitchBusy"]')].map((input) => [input, input.closest('.as-choice')])
+      }
     };
     modal.addEventListener('click', onModalClick);
     modal.addEventListener('change', onModalChange);
@@ -685,11 +741,24 @@ export function createAgentSwitch(deps = {}) {
     }
   }
 
-  function onExternalHide() {
+  function closeSession() {
+    cancelActivePreview();
+    if (submitRequest) {
+      submitRequest.abort();
+      submitRequest = null;
+    }
+    waitingRequest = null;
+    ui.submitting = false;
+    ui.resyncing = false;
     ui.open = false;
     ui.openSeq += 1;
-    ui.previewSeq += 1;
     clearTimeout(searchTimer);
+    searchTimer = 0;
+    ui.searchPending = false;
+  }
+
+  function onExternalHide() {
+    closeSession();
     restoreIsolation();
     restoreFocus();
   }
@@ -697,16 +766,8 @@ export function createAgentSwitch(deps = {}) {
   function closeModal() {
     if (!els?.modal) return false;
     if (ui.submitting && !waitingRequest) return false;
-    if (waitingRequest) {
-      waitingRequest.abort();
-      waitingRequest = null;
-      ui.submitting = false;
-    }
-    if (!ui.open && els.modal.hidden) return false;
-    ui.open = false;
-    ui.openSeq += 1;
-    ui.previewSeq += 1;
-    clearTimeout(searchTimer);
+    if (!ui.open && els.modal.hidden && !waitingRequest) return false;
+    closeSession();
     els.modal.hidden = true;
     restoreIsolation();
     restoreFocus();
@@ -741,15 +802,44 @@ export function createAgentSwitch(deps = {}) {
     if (msg.senderMemberId != null && msg.senderMemberId !== '') {
       return members.find((m) => m && String(m.id) === String(msg.senderMemberId)) || null;
     }
+    // Mirror the server's ResolveRetryMember order so cards never target a role
+    // that RequireFailedMessage will reject.
+    if (members.length === 1) return members[0];
     if (msg.senderName) {
-      const named = members.filter(m => m?.displayName && msg.senderName.startsWith(m.displayName + ' ('));
+      const senderName = String(msg.senderName);
+      const named = members.filter((m) => m?.displayName && senderName.startsWith(m.displayName + ' ('));
       if (named.length === 1) return named[0];
     }
     if (msg.senderAgentId) {
-      const candidates = members.filter(m => m && m.agentId === msg.senderAgentId);
+      const candidates = members.filter((m) => m && m.agentId === msg.senderAgentId);
       if (candidates.length === 1) return candidates[0];
     }
     return null;
+  }
+
+  function rememberMessageSender(message) {
+    if (!message || message.id == null) return;
+    const detail = state().detail;
+    const convId = detail?.conversation?.id || message.conversationId || '';
+    const key = `${convId}:${message.id}`;
+    senderCache.delete(key);
+    senderCache.set(key, {
+      id: message.id,
+      senderMemberId: message.senderMemberId ?? null,
+      senderName: message.senderName || '',
+      senderAgentId: message.senderAgentId || ''
+    });
+    while (senderCache.size > SENDER_CACHE_LIMIT) {
+      senderCache.delete(senderCache.keys().next().value);
+    }
+  }
+
+  function findMessageSender(messageId, detail) {
+    const messages = Array.isArray(detail?.messages) ? detail.messages : [];
+    const loaded = messages.find((m) => m && String(m.id) === String(messageId));
+    if (loaded) return loaded;
+    const convId = detail?.conversation?.id || state().activeId || '';
+    return senderCache.get(`${convId}:${messageId}`) || null;
   }
 
   function resolveMember(memberId, opts, detail) {
@@ -757,39 +847,31 @@ export function createAgentSwitch(deps = {}) {
     if (memberId !== undefined && memberId !== null && memberId !== '') {
       return members.find((m) => m && String(m.id) === String(memberId)) || null;
     }
-    let member = null;
     if (opts?.messageId != null) {
-      const msg = (Array.isArray(detail?.messages) ? detail.messages : []).find((m) => m && String(m.id) === String(opts.messageId));
-      member = matchMessageToMember(msg, members);
+      const msg = findMessageSender(opts.messageId, detail);
+      if (msg) return matchMessageToMember(msg, members);
+      return members.length === 1 ? members[0] : null;
     }
-    if (!member && detail?.conversation?.kind === 'direct' && members.length) member = members[0];
-    if (!member && members.length === 1) member = members[0];
-    return member || null;
-  }
-
-  function resolveMemberForMessage(message) {
-    const detail = state().detail;
-    const members = Array.isArray(detail?.members) ? detail.members : [];
-    let member = matchMessageToMember(message, members);
-    if (!member && detail?.conversation?.kind === 'direct' && members.length) member = members[0];
-    if (!member && members.length === 1) member = members[0];
-    return member || null;
+    if (!members.length) return null;
+    return detail?.conversation?.kind === 'direct' || members.length === 1 ? members[0] : null;
   }
 
   function pickInitialTarget(opts, member) {
-    if (opts.agentId && ui.dialogAgents.some((x) => x.agent.id === opts.agentId)) return opts.agentId;
+    const requested = opts.agentId ? dialogItem(opts.agentId) : null;
+    if (requested) return requested.agent.id;
     if (opts.messageId != null || opts.reason) {
       const rec = getRecommendedBackups({ excludeIds: member.agentId ? [member.agentId] : [], limit: 1, includeRisk: false });
       if (rec.length) return rec[0].id;
     }
-    if (member.agentId && ui.dialogAgents.some((x) => x.agent.id === member.agentId)) return member.agentId;
+    const current = member.agentId ? dialogItem(member.agentId) : null;
+    if (current) return current.agent.id;
     const usable = ui.dialogAgents.find((x) => x.usable);
     return usable?.agent.id || ui.dialogAgents[0]?.agent.id || '';
   }
 
   function selectAgentInternal(agentId, { preferredModel, initial = false } = {}) {
-    ui.targetAgentId = String(agentId || '');
-    const agent = findDialogAgent(ui.targetAgentId);
+    const agent = findDialogAgent(agentId);
+    ui.targetAgentId = agent ? agent.id : String(agentId || '');
     const sameAsCurrent = !!(agent && ui.expectedAgentId && agent.id === ui.expectedAgentId);
     if (!initial) ui.customModel = false;
     if (preferredModel !== undefined && preferredModel !== null) {
@@ -799,10 +881,6 @@ export function createAgentSwitch(deps = {}) {
       ui.model = sameAsCurrent ? String(ui.member?.modelOverride || '') : '';
     }
     ui.effort = sameAsCurrent ? normalizeEffortId(ui.member?.reasoningEffortOverride) : 'auto';
-    if (ui.effort === 'auto' && agent) {
-      const rem = rememberedEffort(agent, ui.model || agent.defaultModel || agent.cliDefaultModel || '');
-      if (rem) ui.effort = rem;
-    }
     syncModelOptions();
     syncEffortOptions();
   }
@@ -815,7 +893,7 @@ export function createAgentSwitch(deps = {}) {
     const st = state();
     const detail = st.detail;
     const convId = st.activeId || detail?.conversation?.id;
-    if (!convId || !detail?.conversation) {
+    if (!convId || !detail?.conversation || !isSessionActive(convId)) {
       toast('请先打开一个会话，再切换智能体', 'error');
       return false;
     }
@@ -828,53 +906,26 @@ export function createAgentSwitch(deps = {}) {
     ensureModal();
     if (!els?.modal) return false;
     const priorFocus = (ui.open && ui.previousFocus) ? ui.previousFocus : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    const currentAgent = (Array.isArray(st.agents) ? st.agents : []).find((a) => a && a.id === member.agentId) || null;
     const reasonKind = normalizeFailureKind(opts.reason);
 
     ui.open = true;
     ui.openSeq += 1;
-    ui.previewSeq += 1;
+    cancelActivePreview();
     ui.submitting = false;
     ui.submitError = '';
     ui.conversationId = String(convId);
     ui.memberId = member.id != null ? String(member.id) : '';
-    ui.member = member;
+    ui.member = { ...member };
     ui.options = opts;
     ui.expectedAgentId = String(member.agentId || '');
-    ui.currentAgent = currentAgent;
-    ui.currentName = member.effectiveName || member.displayName || member.agentName || member.agentId || '原智能体';
-    ui.currentHandle = member.effectiveHandle || member.memberHandle || member.agentHandle || '';
     ui.conversationKind = detail.conversation.kind === 'group' ? 'group' : 'direct';
     ui.conversationTitle = String(detail.conversation.title || '');
     ui.previousFocus = priorFocus;
-    ui.preview = null;
-    ui.previewLoading = true;
-    ui.previewError = '';
-    ui.previewRunning = false;
+    resetPreview();
     ui.forceBusy = false;
-    ui.throughId = null;
-    ui.history = [];
-    ui.matches = [];
     ui.query = '';
-    ui.originalSummary = '';
-    ui.summary = '';
-    ui.summaryEdited = false;
     ui.modelOptionsHtml = '';
-    ui.modelOptionsKey = '';
-    ui.modelOptionsAppliedKey = '';
-    ui.modelIsCustom = false;
     ui.customModel = false;
-    ui.agentOptionsKey = '';
-    ui.agentStatusKey = '';
-    ui.backupKey = '';
-    ui.modeKey = '';
-    ui.busyKey = '';
-    ui.alertsKey = '';
-    ui.statsKey = '';
-    ui.matchesKey = '';
-    ui.historyKey = '';
-    ui.footerKey = '';
-    ui.effortAppliedKey = '';
     ui.mode = opts.mode && VALID_MODES.has(opts.mode)
       ? opts.mode
       : ((opts.messageId != null || opts.reason) ? 'continue' : 'switch');
@@ -882,20 +933,22 @@ export function createAgentSwitch(deps = {}) {
     if (QUOTA_KINDS.has(reasonKind)) {
       rememberQuotaRisk(member.agentId, member.agentName || member.effectiveName || '', reasonKind);
     }
-    ui.dialogAgents = collectDialogAgents();
+    rebuildDialogAgents();
     selectAgentInternal(pickInitialTarget(opts, member), { preferredModel: opts.model, initial: true });
     if (els.search) els.search.value = '';
     if (els.summary) els.summary.value = '';
-    render();
     showModal();
-    loadPreview({ initial: true });
+    loadPreview();
     return true;
   }
 
   // ---- Preview loading / search ---------------------------------------
 
   function fallbackThroughId() {
-    const messages = Array.isArray(state().detail?.messages) ? state().detail.messages : [];
+    const detail = state().detail;
+    // A paged window looking at older history does not reach the latest message.
+    if (!isSessionActive() || detail?.hasNewer) return null;
+    const messages = Array.isArray(detail?.messages) ? detail.messages : [];
     let max = null;
     for (const m of messages) {
       const id = Number(m?.id);
@@ -909,94 +962,200 @@ export function createAgentSwitch(deps = {}) {
     return ui.query ? `${base}?query=${encodeURIComponent(ui.query)}` : base;
   }
 
-  async function loadPreview({ initial = false } = {}) {
-    if (!ui.open) return;
-    const seq = ++ui.previewSeq;
+  function cancelActivePreview() {
+    if (activePreview) {
+      activePreview.controller?.abort();
+      activePreview = null;
+    }
+    ui.previewSeq += 1;
+  }
+
+  function resetPreview() {
+    ui.preview = null;
+    ui.previewLoading = true;
+    ui.resyncing = false;
+    ui.previewError = '';
+    ui.previewCancelled = false;
+    ui.searchPending = false;
+    ui.originalSummary = '';
+    ui.summary = '';
+    loadedQuery = '';
+    unmatchedHistoryRisks = [];
+    backupCache.clear();
+  }
+
+  function loadPreview() {
+    if (!ui.open || ui.resyncing || closeStaleSession()) return Promise.resolve();
+    clearTimeout(searchTimer);
+    searchTimer = 0;
+    ui.searchPending = false;
+    const url = previewUrl();
+    if (activePreview?.url === url) {
+      renderPreviewAndFooter();
+      return activePreview.promise;
+    }
+
+    cancelActivePreview();
+    const seq = ui.previewSeq;
+    const controller = new AbortController();
+    const request = { url, controller, promise: null };
     ui.previewLoading = true;
     ui.previewError = '';
-    if (initial) {
-      ui.preview = null;
-      ui.throughId = null;
-      ui.history = [];
-      ui.matches = [];
-      ui.originalSummary = '';
-      ui.summary = '';
-      ui.summaryEdited = false;
-      ui.previewRunning = false;
-    }
+    ui.previewCancelled = false;
+    activePreview = request;
     render();
-    try {
-      const data = await api(previewUrl());
-      if (seq !== ui.previewSeq || !ui.open) return;
-      applyPreview(data);
-      render();
-    } catch (err) {
-      if (seq !== ui.previewSeq || !ui.open) return;
-      ui.previewLoading = false;
-      ui.previewError = String(err?.message || '加载交接预览失败');
-      if (initial) ui.preview = null;
-      render();
-    }
+
+    request.promise = (async () => {
+      try {
+        const data = await api(url, { signal: controller.signal, silent: true });
+        if (closeStaleSession() || seq !== ui.previewSeq || !ui.open) return;
+        applyPreview(data);
+      } catch (err) {
+        if (closeStaleSession() || seq !== ui.previewSeq || !ui.open || err?.name === 'AbortError') return;
+        ui.previewLoading = false;
+        ui.previewError = String(err?.message || '加载交接预览失败');
+      } finally {
+        if (activePreview === request) activePreview = null;
+        if (seq === ui.previewSeq && ui.open) renderPreviewState();
+      }
+    })();
+    return request.promise;
   }
 
   function applyPreview(data) {
     const obj = data && typeof data === 'object' ? data : {};
-    const wasEdited = ui.summaryEdited;
-    ui.preview = obj;
+    const wasEdited = ui.summary !== ui.originalSummary;
+    const history = Array.isArray(obj.history) ? obj.history.filter((x) => x && typeof x === 'object') : [];
     const rawThrough = obj.throughId;
     const through = (rawThrough === null || rawThrough === undefined || rawThrough === '') ? NaN : Number(rawThrough);
-    ui.throughId = Number.isFinite(through) ? through : fallbackThroughId();
-    ui.previewRunning = obj.running === true;
-    ui.history = Array.isArray(obj.history) ? obj.history.filter((x) => x && typeof x === 'object') : [];
-    rememberHistoryQuotaRisks(ui.history);
-    ui.matches = Array.isArray(obj.matches) ? obj.matches.filter((x) => x && typeof x === 'object') : [];
+    ui.preview = {
+      ...obj,
+      throughId: Number.isFinite(through) ? through : fallbackThroughId(),
+      history,
+      matches: Array.isArray(obj.matches) ? obj.matches.filter((x) => x && typeof x === 'object') : []
+    };
+    rememberHistoryQuotaRisks(history);
     const summary = typeof obj.summary === 'string' ? obj.summary : '';
     if (!wasEdited) {
       ui.originalSummary = summary;
       ui.summary = summary;
-      ui.summaryEdited = false;
     }
     ui.previewError = '';
     ui.previewLoading = false;
+    ui.previewCancelled = false;
+    loadedQuery = ui.query;
     ui.forceBusy = obj.running === true ? false : ui.forceBusy;
   }
 
   function runSearch(rawQuery) {
-    if (!ui.open) return;
+    if (!ui.open || ui.submitting) return;
     clearTimeout(searchTimer);
-    const q = String(rawQuery ?? els?.search?.value ?? '').trim();
+    searchTimer = 0;
+    const q = String(rawQuery ?? els?.search?.value ?? '').trim().slice(0, MAX_SEARCH_QUERY);
+    if (els?.search && els.search.value !== q) els.search.value = q;
+    if (ui.resyncing) {
+      ui.searchPending = false;
+      renderPreviewAndFooter();
+      return;
+    }
     ui.query = q;
-    loadPreview({ initial: false });
+    ui.previewCancelled = false;
+    ui.searchPending = false;
+    return loadPreview();
+  }
+
+  function queueSearch(rawQuery) {
+    clearTimeout(searchTimer);
+    searchTimer = 0;
+    if (ui.resyncing) {
+      ui.searchPending = false;
+      ui.previewCancelled = false;
+      renderPreviewAndFooter();
+      return;
+    }
+    const q = String(rawQuery ?? '').trim().slice(0, MAX_SEARCH_QUERY);
+    ui.searchPending = q !== ui.query;
+    ui.previewCancelled = false;
+    if (ui.searchPending) {
+      searchTimer = setTimeout(() => {
+        searchTimer = 0;
+        if (!ui.open || ui.submitting || !els?.search) return;
+        const next = els.search.value.trim().slice(0, MAX_SEARCH_QUERY);
+        ui.searchPending = false;
+        if (next === ui.query) {
+          renderPreviewAndFooter();
+          return;
+        }
+        ui.query = next;
+        loadPreview();
+      }, SEARCH_DEBOUNCE_MS);
+    }
+    renderPreviewAndFooter();
+  }
+
+  function cancelPreviewLoad() {
+    if (!ui.open || ui.submitting || ui.resyncing || !ui.previewLoading || ui.searchPending) return;
+    cancelActivePreview();
+    ui.previewLoading = false;
+    ui.previewError = '';
+    ui.previewCancelled = true;
+    ui.query = loadedQuery;
+    if (els?.search) els.search.value = loadedQuery;
+    renderPreviewState();
   }
 
   // ---- Rendering -------------------------------------------------------
 
+  function isPreviewBusy() {
+    return ui.previewLoading || ui.searchPending || ui.resyncing;
+  }
+
+  function hasPreviewRange() {
+    return ui.preview?.throughId != null && Number.isFinite(Number(ui.preview.throughId));
+  }
+
+  function renderPreviewAndFooter() {
+    renderPreview();
+    renderFooter();
+  }
+
+  function renderPreviewState() {
+    renderBackup();
+    renderAlerts();
+    renderBusy();
+    renderPreview();
+    renderHistory();
+    renderFooter();
+  }
+
   function isBusyNow() {
     if (ui.preview && typeof ui.preview.running === 'boolean') return ui.preview.running || ui.forceBusy;
-    return ui.previewRunning || ui.forceBusy || state().isRunning === true;
+    return ui.forceBusy || state().isRunning === true;
   }
 
   function renderHeader() {
     const kindLabel = ui.conversationKind === 'group' ? '群聊' : '单聊';
     const titlePart = ui.conversationTitle ? ` · ${ui.conversationTitle}` : '';
-    const handlePart = ui.currentHandle ? ` · 成员 @${ui.currentHandle}` : '';
-    els.subtitle.textContent = `${kindLabel}${titlePart}${handlePart}`;
-    const curModel = String(ui.member?.modelOverride || ui.currentAgent?.defaultModel || ui.currentAgent?.cliDefaultModel || '').trim() || '默认';
+    const handle = ui.member?.effectiveHandle || ui.member?.memberHandle || ui.member?.agentHandle || '';
+    const handlePart = handle ? ` · 成员 @${handle}` : '';
+    setText(els.subtitle, `${kindLabel}${titlePart}${handlePart}`);
+    const currentAgent = findDialogAgent(ui.expectedAgentId);
+    const curModel = String(ui.member?.modelOverride || currentAgent?.defaultModel || currentAgent?.cliDefaultModel || '').trim() || '默认';
     const curEffort = ui.member?.reasoningEffortOverride ? effortLabel(ui.member.reasoningEffortOverride) : '自动';
     const groupNote = ui.conversationKind === 'group' ? '仅调整该成员，不影响群内其他成员。' : '在当前会话内直接切换，不新建会话。';
-    els.current.innerHTML =
+    setHtml(els.current,
       `<div class="as-current-main">` +
         `<span class="as-current-tag">当前智能体</span>` +
-        `<span class="as-current-name">${esc(ui.currentName)}</span>` +
-        (ui.currentHandle ? `<span class="as-current-handle">@${esc(ui.currentHandle)}</span>` : '') +
+        `<span class="as-current-name">${esc(currentName())}</span>` +
+        (handle ? `<span class="as-current-handle">@${esc(handle)}</span>` : '') +
       `</div>` +
-      `<div class="as-current-meta"><span>模型：${esc(curModel)}</span><span>强度：${esc(curEffort)}</span><span>${esc(groupNote)}</span></div>`;
+      `<div class="as-current-meta"><span>模型：${esc(curModel)}</span><span>强度：${esc(curEffort)}</span><span>${esc(groupNote)}</span></div>`);
   }
 
   function renderError() {
     const text = String(ui.submitError || '').trim();
-    els.error.hidden = !text;
-    els.error.textContent = text;
+    setHidden(els.error, !text);
+    setText(els.error, text);
   }
 
   function renderAgentSelect() {
@@ -1012,15 +1171,11 @@ export function createAgentSwitch(deps = {}) {
       const label = `${a.name || a.id}${a.handle ? ` (@${a.handle})` : ''} · ${parts.join(' · ')}`;
       return `<option value="${esc(a.id)}"${item.usable ? '' : ' disabled'}>${esc(label)}</option>`;
     });
-    const key = rows.join('|');
-    if (key !== ui.agentOptionsKey) {
-      ui.agentOptionsKey = key;
-      els.agent.innerHTML = rows.length ? rows.join('') : '<option value="">暂无可用智能体</option>';
+    setHtml(els.agent, rows.length ? rows.join('') : '<option value="">暂无可用智能体</option>');
+    if (ui.targetAgentId && dialogItem(ui.targetAgentId) && els.agent.value !== ui.targetAgentId) {
+      els.agent.value = ui.targetAgentId;
     }
-    if (ui.targetAgentId && Array.from(els.agent.options).some((o) => o.value === ui.targetAgentId)) {
-      if (els.agent.value !== ui.targetAgentId) els.agent.value = ui.targetAgentId;
-    }
-    els.agent.disabled = ui.submitting || !rows.length;
+    setDisabled(els.agent, ui.submitting || !rows.length);
   }
 
   function renderAgentStatus() {
@@ -1037,65 +1192,85 @@ export function createAgentSwitch(deps = {}) {
       const note = a.authSummary ? `<span class="as-status-note">${esc(a.authSummary)}</span>` : '';
       html = `<span class="as-status-title">目标状态</span>${chips}${note}`;
     }
-    if (html !== ui.agentStatusKey) {
-      ui.agentStatusKey = html;
-      els.agentStatus.innerHTML = html;
-    }
-    els.agentStatus.hidden = !html;
+    setHtml(els.agentStatus, html);
+    setHidden(els.agentStatus, !html);
   }
 
-  function renderModelAndEffort() {
+  function renderModel() {
     const agent = findDialogAgent(ui.targetAgentId);
     if (!agent) {
-      els.model.innerHTML = '<option value="">—</option>';
-      ui.modelOptionsAppliedKey = ui.modelOptionsKey;
-      els.model.disabled = true;
-      els.customModel.hidden = true;
-      els.modelHint.textContent = '';
-      const fallbackHtml = `<option value="auto">${EFFORT_LABELS.auto}</option>`;
-      if (ui.effortAppliedKey !== fallbackHtml) {
-        ui.effortAppliedKey = fallbackHtml;
-        els.effort.innerHTML = fallbackHtml;
-      }
-      els.effort.disabled = true;
-      els.effortHint.textContent = '';
+      setHtml(els.model, '<option value="">—</option>');
+      setDisabled(els.model, true);
+      setHidden(els.customModel, true);
+      setText(els.modelHint, '');
+      renderCache.model = null;
       return;
     }
-    if (ui.modelOptionsAppliedKey !== ui.modelOptionsKey) {
-      els.model.innerHTML = ui.modelOptionsHtml || '<option value="">跟随 CLI 默认</option>';
-      ui.modelOptionsAppliedKey = ui.modelOptionsKey;
+    const optsHtml = ui.modelOptionsHtml || '<option value="">跟随 CLI 默认</option>';
+    setHtml(els.model, optsHtml);
+    const desired = ui.model || '';
+    const showCustom = ui.customModel;
+    const prev = renderCache.model;
+    let targetValue;
+    if (prev && prev.optsHtml === optsHtml && prev.desired === desired && prev.showCustom === showCustom) {
+      targetValue = prev.targetValue;
+    } else {
+      const options = els.model.options;
+      const desiredKey = desired.toLowerCase();
+      let hasCustomOption = false;
+      let hasDesired = false;
+      let matchedValue = '';
+      for (let i = 0; i < options.length; i++) {
+        const value = options[i].value;
+        if (value === '__custom__') hasCustomOption = true;
+        if (value === desired) {
+          hasDesired = true;
+          matchedValue = value;
+        } else if (!hasDesired && desired && value !== '__custom__' && value.toLowerCase() === desiredKey) {
+          hasDesired = true;
+          matchedValue = value;
+        }
+      }
+      targetValue = showCustom
+        ? (hasCustomOption ? '__custom__' : null)
+        : (hasDesired ? matchedValue : (hasCustomOption ? '__custom__' : ''));
+      renderCache.model = { optsHtml, desired, showCustom, targetValue };
     }
-    const optionValues = Array.from(els.model.options).map((o) => o.value);
-    const hasCustomOption = optionValues.includes('__custom__');
-    const showCustom = ui.customModel || (hasCustomOption && els.model.value === '__custom__');
+    if (targetValue !== null && els.model.value !== targetValue) els.model.value = targetValue;
     if (showCustom) {
-      if (hasCustomOption && els.model.value !== '__custom__') els.model.value = '__custom__';
-      els.customModel.hidden = false;
+      setHidden(els.customModel, false);
       if (document.activeElement !== els.customModel && els.customModel.value !== (ui.model || '')) {
         els.customModel.value = ui.model || '';
       }
-      els.modelHint.textContent = '手动输入模型 ID；留空则跟随该智能体默认模型。';
+      setText(els.modelHint, '手动输入模型 ID；留空则跟随该智能体默认模型。');
     } else {
-      const desired = ui.model || '';
-      if (els.model.value !== desired) {
-        if (optionValues.includes(desired)) els.model.value = desired;
-        else if (hasCustomOption) els.model.value = '__custom__';
-      }
-      els.customModel.hidden = true;
-      els.modelHint.textContent = desired ? '' : '跟随该智能体默认模型。';
+      setHidden(els.customModel, true);
+      setText(els.modelHint, desired ? '' : '跟随该智能体默认模型。');
     }
-    els.model.disabled = ui.submitting;
-    els.customModel.disabled = ui.submitting;
+    setDisabled(els.model, ui.submitting);
+    setDisabled(els.customModel, ui.submitting);
+  }
 
-    const effortOptions = [`<option value="auto">${EFFORT_LABELS.auto}</option>`]
-      .concat(ui.effortLevels.map((lv) => `<option value="${esc(lv)}">${esc(effortLabel(lv))}</option>`))
-      .join('');
-    if (ui.effortAppliedKey !== effortOptions) {
-      ui.effortAppliedKey = effortOptions;
-      els.effort.innerHTML = effortOptions;
+  function renderEffort() {
+    const agent = findDialogAgent(ui.targetAgentId);
+    if (!agent) {
+      setHtml(els.effort, `<option value="auto">${EFFORT_LABELS.auto}</option>`);
+      setDisabled(els.effort, true);
+      setText(els.effortHint, '');
+      renderCache.effortLevels = null;
+      return;
     }
+    let effortOptions = renderCache.effortHtml;
+    if (renderCache.effortLevels !== ui.effortLevels || typeof effortOptions !== 'string') {
+      effortOptions = [`<option value="auto">${EFFORT_LABELS.auto}</option>`]
+        .concat(ui.effortLevels.map((lv) => `<option value="${esc(lv)}">${esc(effortLabel(lv))}</option>`))
+        .join('');
+      renderCache.effortLevels = ui.effortLevels;
+      renderCache.effortHtml = effortOptions;
+    }
+    setHtml(els.effort, effortOptions);
     if (els.effort.value !== ui.effort) els.effort.value = ui.effort;
-    els.effort.disabled = ui.submitting || ui.effortLevels.length === 0;
+    setDisabled(els.effort, ui.submitting || ui.effortLevels.length === 0);
     let hint = '';
     if (!ui.effortLevels.length) {
       hint = '该智能体/模型不支持调整思考强度，将使用模型默认。';
@@ -1105,15 +1280,20 @@ export function createAgentSwitch(deps = {}) {
     } else {
       hint = `已指定思考强度：${effortLabel(ui.effort)}。`;
     }
-    els.effortHint.textContent = hint;
+    setText(els.effortHint, hint);
+  }
+
+  function renderModelAndEffort() {
+    renderModel();
+    renderEffort();
   }
 
   function renderBackup() {
     const exclude = [ui.expectedAgentId, ui.targetAgentId].filter(Boolean);
     const backups = getRecommendedBackups({ excludeIds: exclude, limit: 3, includeRisk: true });
     if (!backups.length) {
-      els.backup.hidden = true;
-      if (ui.backupKey !== '') { ui.backupKey = ''; els.backup.innerHTML = ''; }
+      setHidden(els.backup, true);
+      setHtml(els.backup, '');
       return;
     }
     const items = backups.map((a) => {
@@ -1127,11 +1307,8 @@ export function createAgentSwitch(deps = {}) {
       `</button>`;
     }).join('');
     const html = `<span class="as-backup-label">推荐备用</span>${items}`;
-    if (html !== ui.backupKey) {
-      ui.backupKey = html;
-      els.backup.innerHTML = html;
-    }
-    els.backup.hidden = false;
+    setHtml(els.backup, html);
+    setHidden(els.backup, false);
   }
 
   function renderAlerts() {
@@ -1139,7 +1316,7 @@ export function createAgentSwitch(deps = {}) {
     const reasonKind = normalizeFailureKind(ui.options.reason);
     if (ui.options.reason && SCARCITY_KINDS.has(reasonKind)) {
       const label = REASON_LABELS[reasonKind];
-      parts.push(`<p><strong>${esc(label)}</strong>：原智能体「${esc(ui.currentName)}」本次因${esc(label)}未能完成；切换后由新智能体使用自身的额度/余额继续处理。</p>`);
+      parts.push(`<p><strong>${esc(label)}</strong>：原智能体「${esc(currentName())}」本次因${esc(label)}未能完成；切换后由新智能体使用自身的额度/余额继续处理。</p>`);
       const fo = failoverInfo();
       if (fo.enabled && fo.triggers.includes(reasonKind)) {
         parts.push(fo.automatic
@@ -1163,11 +1340,8 @@ export function createAgentSwitch(deps = {}) {
       }
     }
     const quotaHtml = parts.length ? parts.join('') : '';
-    if (quotaHtml !== ui.alertsKey) {
-      ui.alertsKey = quotaHtml;
-      els.quotaWarn.innerHTML = quotaHtml;
-    }
-    els.quotaWarn.hidden = !quotaHtml;
+    setHtml(els.quotaWarn, quotaHtml);
+    setHidden(els.quotaWarn, !quotaHtml);
 
     const authParts = [];
     const targetItem = dialogItem(ui.targetAgentId);
@@ -1184,47 +1358,42 @@ export function createAgentSwitch(deps = {}) {
       }
     }
     const authHtml = authParts.join('');
-    if (els.authWarn.dataset.asHtml !== authHtml) {
-      els.authWarn.dataset.asHtml = authHtml;
-      els.authWarn.innerHTML = authHtml;
-    }
-    els.authWarn.hidden = !authHtml;
+    setHtml(els.authWarn, authHtml);
+    setHidden(els.authWarn, !authHtml);
   }
 
   function renderModes() {
     const hasMessage = ui.options.messageId != null;
-    els.continueDesc.textContent = hasMessage
+    setText(els.continueDesc, hasMessage
       ? '永久切换到新智能体，并立即接管这条消息继续处理'
-      : '永久切换到新智能体，并立即继续当前任务';
-    els.onceDesc.textContent = hasMessage
+      : '永久切换到新智能体，并立即继续当前任务');
+    setText(els.onceDesc, hasMessage
       ? '只由新智能体处理这条失败/取消消息一次，完成后自动恢复原智能体'
-      : '只由新智能体处理最近一轮一次，完成后自动恢复原智能体';
-    const radios = [...els.modal.querySelectorAll('input[name="agentSwitchMode"]')];
-    for (const radio of radios) {
-      radio.checked = radio.value === ui.mode;
-      radio.disabled = ui.submitting;
-      radio.closest('.as-choice')?.classList.toggle('is-checked', radio.checked);
+      : '只由新智能体处理最近一轮一次，完成后自动恢复原智能体');
+    syncRadioGroup('agentSwitchMode', ui.mode);
+  }
+
+  function syncRadioGroup(name, value) {
+    for (const [radio, label] of (els.radioGroups[name] || [])) {
+      const checked = radio.value === value;
+      if (radio.checked !== checked) radio.checked = checked;
+      setDisabled(radio, ui.submitting);
+      label?.classList.toggle('is-checked', checked);
     }
   }
 
   function renderBusy() {
     const busy = isBusyNow();
-    els.busySection.hidden = !busy;
-    const radios = [...els.modal.querySelectorAll('input[name="agentSwitchBusy"]')];
-    for (const radio of radios) {
-      radio.checked = radio.value === ui.busy;
-      radio.disabled = ui.submitting;
-      radio.closest('.as-choice')?.classList.toggle('is-checked', radio.checked);
-    }
+    const focusHidden = !busy && els.busySection.contains(document.activeElement);
+    setHidden(els.busySection, !busy);
+    syncRadioGroup('agentSwitchBusy', ui.busy);
     if (busy) {
       const label = ui.busy === 'stop'
         ? '已选择：停止当前执行后再切换。'
         : '已选择：等待本轮结束后再切换。';
-      if (els.busyBanner.dataset.text !== label) {
-        els.busyBanner.dataset.text = label;
-        els.busyBanner.textContent = `原智能体仍在输出或执行工具。${label}`;
-      }
+      setText(els.busyBanner, `原智能体仍在输出或执行工具。${label}`);
     }
+    if (focusHidden) focusModalFallback();
   }
 
   function countOf(v) {
@@ -1235,8 +1404,10 @@ export function createAgentSwitch(deps = {}) {
   function updateSummaryHint() {
     let hint = '';
     if (!ui.preview) {
-      hint = ui.previewLoading ? '正在生成交接摘要…' : (ui.previewError ? '交接预览加载失败，重试后可编辑摘要。' : '加载交接预览后即可编辑摘要。');
-    } else if (ui.summaryEdited) {
+      if (ui.previewLoading) hint = '正在生成交接摘要…';
+      else if (ui.previewError) hint = '交接预览加载失败，重试后可编辑摘要。';
+      else hint = ui.previewCancelled ? '预览加载已取消，点击「搜索」可重新加载。' : '加载交接预览后即可编辑摘要。';
+    } else if (ui.summary !== ui.originalSummary) {
       hint = '已编辑摘要，切换时将发送你的修改内容。';
     } else {
       hint = '可编辑摘要。交接时还会附上近期对话、当前任务的附件和项目规则。';
@@ -1246,72 +1417,79 @@ export function createAgentSwitch(deps = {}) {
 
   function renderPreview() {
     const hasPreview = !!ui.preview;
+    const searching = isPreviewBusy();
+    const activeQuery = ui.searchPending && els?.search
+      ? els.search.value.trim().slice(0, MAX_SEARCH_QUERY)
+      : ui.query;
     let stats = '';
-    if (ui.previewLoading) {
-      stats = ui.query ? `正在搜索「${ui.query}」…` : '正在加载交接预览…';
+    if (searching) {
+      stats = activeQuery ? `正在搜索「${activeQuery}」…` : '正在加载交接预览…';
     } else if (ui.previewError) {
       stats = '交接预览加载失败';
+    } else if (ui.previewCancelled) {
+      stats = '已取消加载';
     } else if (hasPreview) {
       const parts = [
         `${countOf(ui.preview.messageCount)} 条消息`,
         `${countOf(ui.preview.fileCount)} 个文件`,
         `${countOf(ui.preview.attachmentCount)} 个附件`
       ];
-      if (ui.throughId != null) parts.push(`截至 #${ui.throughId}`);
+      if (ui.preview?.throughId != null) parts.push(`截至 #${ui.preview?.throughId}`);
       stats = parts.join(' · ');
     } else {
       stats = '尚未加载交接预览';
     }
-    if (stats !== ui.statsKey) {
-      ui.statsKey = stats;
-      els.stats.textContent = stats;
-    }
+    setText(els.stats, stats);
 
-    els.summary.disabled = ui.submitting || !hasPreview;
+    setDisabled(els.summary, ui.submitting || !hasPreview);
     if (els.summary.value !== ui.summary) els.summary.value = ui.summary;
-    els.summary.placeholder = (!hasPreview && ui.previewLoading)
+    const placeholder = (!hasPreview && searching)
       ? '正在加载交接预览…'
       : '交接摘要将随切换一起交给新智能体，可在此编辑…';
+    if (els.summary.placeholder !== placeholder) els.summary.placeholder = placeholder;
     updateSummaryHint();
 
     const errText = ui.previewError ? `交接预览加载失败：${ui.previewError}` : '';
-    els.previewError.hidden = !errText;
-    if (els.previewErrorText.textContent !== errText) els.previewErrorText.textContent = errText;
-    els.previewRetry.disabled = ui.submitting || ui.previewLoading;
+    setHidden(els.previewError, !errText);
+    setText(els.previewErrorText, errText);
+    setDisabled(els.previewRetry, ui.submitting || searching);
 
-    els.search.disabled = ui.submitting;
-    els.searchBtn.disabled = ui.submitting || ui.previewLoading;
+    const cancellingLoad = ui.previewLoading && !ui.searchPending && !ui.resyncing;
+    setDisabled(els.search, ui.submitting);
+    setText(els.searchBtn, cancellingLoad ? '取消加载' : '搜索');
+    setDisabled(els.searchBtn, ui.submitting || ui.resyncing);
 
     let matchesHtml = '';
-    if (ui.query) {
-      if (ui.previewLoading) {
-        matchesHtml = `<div class="as-matches-head">正在搜索「${esc(ui.query)}」…</div>`;
+    if (activeQuery) {
+      if (searching) {
+        matchesHtml = `<div class="as-matches-head">正在搜索「${esc(activeQuery)}」…</div>`;
       } else if (ui.previewError) {
         matchesHtml = '<div class="as-matches-head">搜索失败，请重试加载。</div>';
-      } else if (!ui.matches.length) {
-        matchesHtml = `<div class="as-matches-head">未找到与「${esc(ui.query)}」匹配的历史消息</div>`;
+      } else if (!ui.preview?.matches.length) {
+        matchesHtml = `<div class="as-matches-head">未找到与「${esc(activeQuery)}」匹配的历史消息</div>`;
       } else {
-        const shown = ui.matches.slice(0, 10);
-        matchesHtml = `<div class="as-matches-head">匹配到 ${ui.matches.length} 条历史消息${ui.matches.length > shown.length ? '（展示前 10 条）' : ''}</div>` +
+        const matches = ui.preview.matches;
+        const shown = matches.slice(0, 10);
+        matchesHtml = `<div class="as-matches-head">匹配到 ${matches.length} 条历史消息${matches.length > shown.length ? '（展示前 10 条）' : ''}</div>` +
           '<ul class="as-match-list">' + shown.map((m) =>
             `<li class="as-match-item"><span class="as-match-sender">${esc(m.senderName || '历史消息')}</span><span class="as-match-content">${esc(clipText(m.content || '', 180))}</span></li>`
           ).join('') + '</ul>';
       }
     }
-    const matchesKey = matchesHtml;
-    if (matchesKey !== ui.matchesKey) {
-      ui.matchesKey = matchesKey;
-      els.matches.innerHTML = matchesHtml;
-    }
-    els.matches.hidden = !matchesHtml;
+    setHtml(els.matches, matchesHtml);
+    setHidden(els.matches, !matchesHtml);
   }
 
   function renderHistory() {
+    const history = ui.preview?.history || null;
+    const loadingEmpty = !!ui.previewLoading && !ui.preview;
+    const prev = renderCache.history;
+    if (prev && prev.history === history && prev.loadingEmpty === loadingEmpty) return;
     let html = '';
-    if (!ui.history.length) {
-      html = `<div class="as-empty">暂无切换历史${ui.previewLoading && !ui.preview ? '（加载中）' : ''}</div>`;
+    if (!history?.length) {
+      html = `<div class="as-empty">暂无切换历史${loadingEmpty ? '（加载中）' : ''}</div>`;
     } else {
-      html = '<ul class="as-history-list">' + ui.history.map((h) => {
+      html = '<ul class="as-history-list">' + history.map((h) => {
         const modeKey = String(h.mode || '').toLowerCase();
         const modeLabel = MODE_LABELS[modeKey] || (h.mode ? String(h.mode) : '切换');
         const reason = h.reason ? reasonLabel(h.reason) : '';
@@ -1324,10 +1502,8 @@ export function createAgentSwitch(deps = {}) {
         `</li>`;
       }).join('') + '</ul>';
     }
-    if (html !== ui.historyKey) {
-      ui.historyKey = html;
-      els.history.innerHTML = html;
-    }
+    renderCache.history = { history, loadingEmpty };
+    setHtml(els.history, html);
   }
 
   function renderFooter() {
@@ -1335,34 +1511,38 @@ export function createAgentSwitch(deps = {}) {
     const item = dialogItem(ui.targetAgentId);
     const targetName = item?.agent?.name || item?.agent?.id || '';
     const ready = !ui.submitting
+      && !isPreviewBusy()
       && !!ui.preview
-      && !ui.previewLoading
       && !ui.previewError
       && !!item
       && item.usable
-      && ui.throughId != null
-      && Number.isFinite(Number(ui.throughId));
+      && hasPreviewRange();
     let hint = '';
     if (waitingRequest) hint = '正在等待本轮结束。取消等待后，原任务会继续执行。';
     else if (ui.submitting) hint = '正在应用切换，请稍候…';
-    else if (busy) hint = ui.busy === 'stop' ? '将先停止当前执行，再应用切换。' : '将等待本轮结束后再应用切换。';
+    else if (ui.resyncing) hint = '正在同步最新成员与交接预览，搜索草稿会在同步后一次加载…';
+    else if (ui.searchPending) hint = '搜索条件已更改，即将自动搜索（按 Enter 立即搜索）…';
     else if (ui.previewLoading) hint = ui.query ? '正在搜索相关历史消息…' : '正在生成交接预览…';
+    else if (busy) hint = ui.busy === 'stop' ? '将先停止当前执行，再应用切换。' : '将等待本轮结束后再应用切换。';
     else if (ui.previewError) hint = '交接预览加载失败，重试后才能切换。';
+    else if (!ui.preview && ui.previewCancelled) hint = '已取消加载，点击「搜索」重新加载交接预览。';
+    else if (!ui.preview) hint = '交接预览尚未加载，请点击「搜索」加载。';
     else if (!item) hint = '请选择目标智能体。';
     else if (!item.usable) hint = `「${targetName}」当前不可用，请改选其他智能体或推荐备用。`;
-    else if (ui.throughId == null || !Number.isFinite(Number(ui.throughId))) hint = '交接预览缺少有效范围，请重试加载交接预览。';
+    else if (!hasPreviewRange()) hint = '交接预览缺少有效范围，请重试加载交接预览。';
+    else if (ui.previewCancelled) hint = '已取消本次加载，保留上一次交接预览。';
     else hint = `将从原智能体切换至「${targetName}」${ui.mode === 'once' ? '（仅本次，完成后自动恢复原智能体）' : '（永久生效）'}`;
-    if (els.footerHint.textContent !== hint) els.footerHint.textContent = hint;
+    setText(els.footerHint, hint);
     const confirmText = ui.submitting ? '正在切换…' : (MODE_CONFIRM_LABELS[ui.mode] || '切换并继续');
-    if (els.confirmBtn.textContent !== confirmText) els.confirmBtn.textContent = confirmText;
-    if (els.confirmBtn.disabled === ready) els.confirmBtn.disabled = !ready;
-    els.confirmBtn.setAttribute('aria-busy', ui.submitting ? 'true' : 'false');
+    setText(els.confirmBtn, confirmText);
+    setDisabled(els.confirmBtn, !ready);
+    setAriaBusy(els.confirmBtn, ui.submitting ? 'true' : 'false');
     const lock = ui.submitting && !waitingRequest;
-    els.cancelBtn.textContent = waitingRequest ? '取消等待' : '取消';
+    setText(els.cancelBtn, waitingRequest ? '取消等待' : '取消');
     for (const btn of [els.closeBtn, els.cancelBtn]) {
-      if (btn.disabled !== lock) btn.disabled = lock;
+      setDisabled(btn, lock);
     }
-    els.dialog.setAttribute('aria-busy', ui.submitting ? 'true' : 'false');
+    setAriaBusy(els.dialog, ui.submitting ? 'true' : 'false');
     els.modal.classList.toggle('is-submitting', ui.submitting);
   }
 
@@ -1387,22 +1567,29 @@ export function createAgentSwitch(deps = {}) {
   function setSubmitError(text) {
     ui.submitError = String(text || '');
     renderError();
-    renderFooter();
+  }
+
+  function clearSubmitError() {
+    if (!ui.submitError) return;
+    ui.submitError = '';
+    renderError();
   }
 
   function buildPayload(target) {
     const payload = {
       agentId: target.id,
       expectedAgentId: ui.expectedAgentId || '',
+      expectedModel: ui.member.modelOverride || '',
+      expectedReasoningEffort: ui.member.reasoningEffortOverride || '',
       model: String(ui.model || '').trim(),
       reasoningEffort: ui.effort === 'auto' ? '' : ui.effort,
       mode: VALID_MODES.has(ui.mode) ? ui.mode : 'continue',
       busy: ui.busy === 'stop' ? 'stop' : 'wait',
-      throughId: Number(ui.throughId)
+      throughId: Number(ui.preview.throughId)
     };
     if (ui.options.messageId != null) payload.messageId = Number(ui.options.messageId);
     const summary = String(ui.summary ?? '');
-    if (ui.query || (ui.summaryEdited && summary.trim() !== String(ui.originalSummary ?? '').trim())) {
+    if (ui.query || (ui.summary !== ui.originalSummary && summary.trim() !== String(ui.originalSummary ?? '').trim())) {
       payload.summary = summary.trim();
     }
     return payload;
@@ -1427,7 +1614,7 @@ export function createAgentSwitch(deps = {}) {
 
   async function refreshAfterSwitch(convId) {
     const jobs = [];
-    if (typeof D.refreshActiveConversation === 'function' && D.state?.activeId === convId) {
+    if (typeof D.refreshActiveConversation === 'function' && isSessionActive(convId)) {
       jobs.push(Promise.resolve()
         .then(() => D.refreshActiveConversation())
         .catch(() => { toast('切换已生效，但刷新当前会话失败，请稍后重新打开会话。', 'error'); }));
@@ -1440,44 +1627,52 @@ export function createAgentSwitch(deps = {}) {
 
   async function resyncAfterFailure(convId, memberId, requestOpenSeq) {
     try {
-      if (D.state?.activeId === convId && typeof D.refreshActiveConversation === 'function') {
+      if (isSessionActive(convId) && typeof D.refreshActiveConversation === 'function') {
         await D.refreshActiveConversation();
       }
     } catch { /* keep the previous member snapshot */ }
-    if (!ui.open || requestOpenSeq !== ui.openSeq) return;
+    if (!ui.open || requestOpenSeq !== ui.openSeq || closeStaleSession()) return;
     const members = Array.isArray(state().detail?.members) ? state().detail.members : [];
     const fresh = members.find((m) => m && String(m.id) === String(memberId));
     if (fresh) {
-      ui.member = fresh;
+      ui.member = { ...fresh };
       ui.expectedAgentId = String(fresh.agentId || '');
-      ui.currentName = fresh.effectiveName || fresh.displayName || fresh.agentName || fresh.agentId || ui.currentName;
-      ui.currentHandle = fresh.effectiveHandle || fresh.memberHandle || fresh.agentHandle || ui.currentHandle;
-      ui.currentAgent = (Array.isArray(state().agents) ? state().agents : []).find((a) => a && a.id === fresh.agentId) || ui.currentAgent;
     }
-    const priorTarget = ui.targetAgentId;
-    ui.dialogAgents = collectDialogAgents();
-    renderAgentSelect();
-    if (priorTarget && ui.dialogAgents.some((x) => x.agent.id === priorTarget)) {
-      ui.targetAgentId = priorTarget;
-    } else if (!ui.dialogAgents.some((x) => x.agent.id === ui.targetAgentId)) {
-      const usable = ui.dialogAgents.find((x) => x.usable);
-      ui.targetAgentId = usable?.agent.id || ui.dialogAgents[0]?.agent.id || '';
+    const previousTarget = ui.targetAgentId;
+    rebuildDialogAgents();
+    if (agentIdKey(ui.targetAgentId) !== agentIdKey(previousTarget)) selectAgentInternal(ui.targetAgentId);
+    else {
+      syncModelOptions();
+      syncEffortOptions();
     }
-    if (ui.submitting) return;
-    await loadPreview({ initial: false });
+    clearTimeout(searchTimer);
+    searchTimer = 0;
+    ui.searchPending = false;
+    if (els?.search) ui.query = els.search.value.trim().slice(0, MAX_SEARCH_QUERY);
+    ui.resyncing = false;
+    await loadPreview();
+  }
+
+  function clearSubmitRequest(controller) {
+    if (submitRequest === controller) submitRequest = null;
+    if (waitingRequest === controller) waitingRequest = null;
   }
 
   async function submit() {
-    if (!ui.open || ui.submitting || !els?.modal) return;
-    if (ui.previewLoading) {
-      setSubmitError('正在加载交接预览，请稍候…');
+    if (!ui.open || ui.submitting || ui.resyncing || !els?.modal) return;
+    if (closeStaleSession()) {
+      toast('会话已切换，已关闭原会话的切换窗口', 'info');
+      return;
+    }
+    if (isPreviewBusy()) {
+      setSubmitError(ui.searchPending ? '正在准备搜索交接历史，请稍候…' : '正在加载交接预览，请稍候…');
       return;
     }
     if (ui.previewError) {
       setSubmitError('交接预览加载失败，请先点击「重试加载」后再切换。');
       return;
     }
-    if (ui.throughId == null || !Number.isFinite(Number(ui.throughId))) {
+    if (!hasPreviewRange()) {
       setSubmitError('交接预览尚未就绪，请重试加载交接预览。');
       return;
     }
@@ -1497,7 +1692,9 @@ export function createAgentSwitch(deps = {}) {
     const convId = ui.conversationId;
     const memberId = ui.memberId;
     const requestOpenSeq = ui.openSeq;
-    waitingRequest = payload.busy === 'wait' && isBusyNow() ? new AbortController() : null;
+    const controller = new AbortController();
+    submitRequest = controller;
+    waitingRequest = payload.busy === 'wait' && isBusyNow() ? controller : null;
     ui.submitting = true;
     ui.submitError = '';
     render();
@@ -1505,23 +1702,28 @@ export function createAgentSwitch(deps = {}) {
     try {
       res = await api(`/api/conversations/${encodeURIComponent(convId)}/members/${encodeURIComponent(memberId)}/switch`, {
         method: 'POST',
-        signal: waitingRequest?.signal,
+        signal: controller.signal,
         body: JSON.stringify(payload)
       });
     } catch (err) {
+      clearSubmitRequest(controller);
       if (requestOpenSeq !== ui.openSeq) return;
-      waitingRequest = null;
+      if (closeStaleSession()) return;
       ui.submitting = false;
       const rawMsg = String(err?.message || '请求失败');
       if (looksBusyError(rawMsg)) ui.forceBusy = true;
       ui.submitError = describeSwitchError(rawMsg);
+      ui.resyncing = true;
       render();
       if (!err?.reported) toast(ui.submitError, 'error');
       await resyncAfterFailure(convId, memberId, requestOpenSeq);
       return;
     }
-    if (requestOpenSeq !== ui.openSeq) return;
-    waitingRequest = null;
+    clearSubmitRequest(controller);
+    if (requestOpenSeq !== ui.openSeq) {
+      await refreshAfterSwitch(convId);
+      return;
+    }
     ui.submitting = false;
     const agentName = String(res?.agentName || target.name || target.id);
     const started = !!res?.started;
@@ -1542,6 +1744,7 @@ export function createAgentSwitch(deps = {}) {
   // ---- Modal event handlers -------------------------------------------
 
   function onModalClick(event) {
+    if (!ui.open || closeStaleSession()) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (target === els.modal) {
@@ -1556,12 +1759,14 @@ export function createAgentSwitch(deps = {}) {
     }
     if (target.closest('#agentSwitchPreviewRetry')) {
       event.preventDefault();
-      if (!ui.submitting && !ui.previewLoading) loadPreview({ initial: !ui.preview && !ui.summaryEdited });
+      if (!ui.submitting && !isPreviewBusy()) loadPreview();
       return;
     }
     if (target.closest('#agentSwitchSearchBtn')) {
       event.preventDefault();
-      if (!ui.submitting) runSearch(els.search.value);
+      if (ui.submitting || ui.resyncing) return;
+      if (ui.previewLoading && !ui.searchPending) cancelPreviewLoad();
+      else runSearch(els.search.value);
       return;
     }
     const pick = target.closest('[data-as-pick-agent]');
@@ -1584,100 +1789,69 @@ export function createAgentSwitch(deps = {}) {
 
   function onModalChange(event) {
     const t = event.target;
-    if (!(t instanceof HTMLElement)) return;
+    if (!ui.open || closeStaleSession() || !(t instanceof HTMLElement) || ui.submitting) return;
     if (t.id === 'agentSwitchAgent') {
-      if (ui.submitting) return;
       ui.submitError = '';
       selectAgentInternal(t.value);
       render();
       return;
     }
     if (t.id === 'agentSwitchModel') {
-      if (ui.submitting) return;
-      ui.submitError = '';
-      const value = t.value;
-      if (value === '__custom__') {
+      if (t.value === '__custom__') {
         ui.customModel = true;
       } else {
         ui.customModel = false;
-        ui.model = value || '';
-        const agent = findDialogAgent(ui.targetAgentId);
-        if (ui.effort === 'auto' && agent) {
-          const rem = rememberedEffort(agent, effectiveModel(agent));
-          if (rem) ui.effort = rem;
-        }
+        ui.model = t.value || '';
       }
+      clearSubmitError();
       syncEffortOptions();
-      render();
+      renderModelAndEffort();
       if (ui.customModel) {
         try { els.customModel.focus({ preventScroll: true }); } catch { /* ignore */ }
       }
       return;
     }
-    if (t.id === 'agentSwitchCustomModel') {
-      return;
-    }
     if (t.id === 'agentSwitchEffort') {
-      if (ui.submitting) return;
-      ui.submitError = '';
       ui.effort = t.value === 'auto' || ui.effortLevels.includes(t.value) ? t.value : 'auto';
-      render();
+      clearSubmitError();
+      renderEffort();
       return;
     }
     if (t.name === 'agentSwitchMode') {
-      if (ui.submitting) return;
-      ui.submitError = '';
       ui.mode = VALID_MODES.has(t.value) ? t.value : 'continue';
-      render();
+      clearSubmitError();
+      syncRadioGroup('agentSwitchMode', ui.mode);
+      renderFooter();
       return;
     }
     if (t.name === 'agentSwitchBusy') {
-      if (ui.submitting) return;
-      ui.submitError = '';
       ui.busy = t.value === 'stop' ? 'stop' : 'wait';
-      render();
+      clearSubmitError();
+      renderBusy();
+      renderFooter();
+      return;
     }
   }
 
   function onModalInput(event) {
     const t = event.target;
-    if (!(t instanceof HTMLElement)) return;
+    if (!ui.open || closeStaleSession() || !(t instanceof HTMLElement) || ui.submitting) return;
     if (t.id === 'agentSwitchSummary') {
       ui.summary = t.value;
-      ui.summaryEdited = t.value !== ui.originalSummary;
       updateSummaryHint();
-      if (ui.submitError) { ui.submitError = ''; renderError(); }
+      clearSubmitError();
       return;
     }
     if (t.id === 'agentSwitchCustomModel') {
       ui.customModel = true;
-      ui.model = String(t.value || '').trim();
-      if (ui.submitError) { ui.submitError = ''; renderError(); }
+      ui.model = String(t.value || '');
+      clearSubmitError();
       syncEffortOptions();
       renderModelAndEffort();
-      renderAlerts();
-      renderFooter();
       return;
     }
     if (t.id === 'agentSwitchSearch') {
-      clearTimeout(searchTimer);
-      const q = t.value.trim();
-      if (q === ui.query) return;
-      searchTimer = setTimeout(() => {
-        if (!ui.open || !els?.search || ui.submitting) return;
-        if (els.search.value.trim() !== q) return;
-        ui.query = q;
-        loadPreview({ initial: false });
-      }, 300);
-    }
-  }
-
-  function onModalKeydown(event) {
-    if (!ui.open || event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Enter' && event.target === els.search) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!ui.submitting) runSearch(els.search.value);
+      queueSearch(t.value);
     }
   }
 
@@ -1692,22 +1866,17 @@ export function createAgentSwitch(deps = {}) {
     const attrValue = trigger.getAttribute('data-agent-switch-open');
     const memberId = trigger.getAttribute('data-switch-member')
       || (attrValue && attrValue !== '1' && attrValue !== 'true' ? attrValue : '');
-    const opts = {};
-    const agentId = trigger.getAttribute('data-switch-agent');
-    if (agentId) opts.agentId = agentId;
-    const msgRaw = trigger.getAttribute('data-switch-message');
-    if (msgRaw != null && msgRaw !== '' && Number.isFinite(Number(msgRaw))) opts.messageId = Number(msgRaw);
-    const reason = trigger.getAttribute('data-switch-reason');
-    if (reason) opts.reason = reason;
-    const mode = trigger.getAttribute('data-switch-mode');
-    if (mode) opts.mode = mode;
-    const model = trigger.getAttribute('data-switch-model');
-    if (model) opts.model = model;
-    open(memberId, opts);
+    open(memberId, {
+      agentId: trigger.getAttribute('data-switch-agent'),
+      messageId: trigger.getAttribute('data-switch-message'),
+      reason: trigger.getAttribute('data-switch-reason'),
+      mode: trigger.getAttribute('data-switch-mode'),
+      model: trigger.getAttribute('data-switch-model')
+    });
   }
 
   function onDocumentKeydown(event) {
-    if (!ui.open || !els?.modal || els.modal.hidden) return;
+    if (!ui.open || !els?.modal || els.modal.hidden || closeStaleSession()) return;
     if (event.isComposing || event.keyCode === 229) return;
     const commandModifier = (event.ctrlKey || event.metaKey) && !event.altKey;
     if (commandModifier) {
@@ -1720,9 +1889,11 @@ export function createAgentSwitch(deps = {}) {
         return;
       }
     }
-    if (event.target === els.search) {
-      onModalKeydown(event);
-      if (event.defaultPrevented) return;
+    if (event.target === els.search && event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      runSearch(els.search.value);
+      return;
     }
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -1748,19 +1919,22 @@ export function createAgentSwitch(deps = {}) {
     }
   }
 
+  function focusModalFallback() {
+    if (!els?.dialog) return;
+    const items = modalFocusable();
+    const target = (ui.lastFocus && items.includes(ui.lastFocus)) ? ui.lastFocus : (items[0] || els.dialog);
+    try { target.focus({ preventScroll: true }); } catch { /* ignore */ }
+  }
+
   function onDocumentFocusIn(event) {
-    if (!ui.open || !els?.dialog) return;
+    if (!ui.open || !els?.dialog || closeStaleSession()) return;
     const target = event.target;
     if (target instanceof Node && els.dialog.contains(target)) {
       ui.lastFocus = target;
       return;
     }
     if (target instanceof Element && target.closest('#toastHost')) return;
-    const items = modalFocusable();
-    const fallback = (ui.lastFocus && els.dialog.contains(ui.lastFocus) && !ui.lastFocus.disabled)
-      ? ui.lastFocus
-      : (items[0] || els.dialog);
-    try { fallback.focus({ preventScroll: true }); } catch { /* ignore */ }
+    focusModalFallback();
   }
 
   // ---- Error-card action HTML -----------------------------------------
@@ -1774,7 +1948,8 @@ export function createAgentSwitch(deps = {}) {
     if (!rawKind && status !== 'error' && status !== 'cancelled') return '';
     const kind = normalizeFailureKind(rawKind || (status === 'cancelled' ? 'cancelled' : 'unknown'));
     const meta = FAILURE_META[kind] || FAILURE_META.unknown;
-    const member = resolveMemberForMessage(message);
+    rememberMessageSender(message);
+    const member = matchMessageToMember(message, state().detail?.members);
     if (QUOTA_KINDS.has(kind)) {
       rememberQuotaRisk(
         message.senderAgentId || member?.agentId || '',
@@ -1820,5 +1995,5 @@ export function createAgentSwitch(deps = {}) {
   // Create the modal root early so styling/DOM is ready even before first open.
   ensureModal();
 
-  return { open, errorActions, bind };
+  return { open, errorActions, bind, matchMessageToMember };
 }

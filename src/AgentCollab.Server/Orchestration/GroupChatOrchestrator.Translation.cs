@@ -59,7 +59,7 @@ public sealed partial class GroupChatOrchestrator
         if (request.Segments is not { Length: > 0 and <= 12 })
             throw new InvalidOperationException("翻译片段数量无效。");
         // The final DB write precedes removal from the live stream. Read in the opposite order.
-        var live = _bus.GetStreamingThinking(messageId);
+        var live = _bus.GetStreamingThinking(conversationId, messageId);
         var message = _db.GetMessage(messageId);
         if (message is not { SenderType: "agent" } || message.ConversationId != conversationId)
             throw new InvalidOperationException("找不到对应的智能体消息。");
@@ -85,7 +85,10 @@ public sealed partial class GroupChatOrchestrator
                 : ThinkingTranslationProviders.Normalize(settings.ThinkingTranslationProvider, settings.ThinkingTranslationAgentId);
 
         if (provider is ThinkingTranslationProviders.Bing or ThinkingTranslationProviders.Google)
-            return await TranslateWithHttpProviderAsync(provider, parts, ct);
+        {
+            var route = provider == ThinkingTranslationProviders.Bing ? "bing-edge-v1" : "google-gtx-v1";
+            return await TranslateCachedAsync(provider, route, parts, ct);
+        }
 
         var agentId = !string.IsNullOrWhiteSpace(request.AgentId)
             ? request.AgentId
@@ -103,66 +106,45 @@ public sealed partial class GroupChatOrchestrator
         var resolved = ModelProviderRouting.ResolveEffectiveAgent(agent, model, _db.GetAgent, out var error, out _)?.Clone()
             ?? throw new InvalidOperationException(error ?? "翻译模型不可用。");
         resolved.PermissionMode = "default";
-        var routeKey = $"{resolved.Id}:{resolved.BorrowedProvider?.ModelId ?? resolved.DefaultModel}";
-
-        var results = new string[parts.Count];
-        var uncached = new List<(int Index, string Text, string CacheKey)>();
-        for (var i = 0; i < parts.Count; i++)
-        {
-            if (string.IsNullOrWhiteSpace(parts[i])) { results[i] = parts[i]; continue; }
-            var key = ComputeTranslationCacheKey(provider, routeKey, parts[i]);
-            var cached = _db.GetCachedTranslation(key);
-            if (!string.IsNullOrEmpty(cached)) results[i] = cached;
-            else uncached.Add((i, parts[i], key));
-        }
-        if (uncached.Count == 0) return results;
-
-        await _translationSlots.WaitAsync(ct);
-        try
-        {
-            var translated = uncached.Count == 1
-                ? [await RunSingleAgentTranslationAsync(driver, resolved, uncached[0].Text, ct)]
-                : await RunBatchAgentTranslationAsync(driver, resolved, uncached.Select(x => x.Text).ToList(), ct);
-            for (var i = 0; i < uncached.Count; i++)
-            {
-                results[uncached[i].Index] = translated[i];
-                _db.SaveCachedTranslation(uncached[i].CacheKey, translated[i]);
-            }
-            return results;
-        }
-        finally { _translationSlots.Release(); }
+        var routeKey = $"{resolved.Id}:{TranslationModelRoute(resolved, null)}";
+        return await TranslateCachedAsync(provider, routeKey, parts, ct, async texts => texts.Count == 1
+            ? [await RunSingleAgentTranslationAsync(driver, resolved, texts[0], ct)]
+            : await RunBatchAgentTranslationAsync(driver, resolved, texts, ct));
     }
 
-    private async Task<string[]> TranslateWithHttpProviderAsync(string provider, List<string> parts, CancellationToken ct)
+    private async Task<string[]> TranslateCachedAsync(string provider, string route, List<string> parts,
+        CancellationToken ct, Func<List<string>, Task<string[]>>? translateBatch = null)
     {
-        var routeKey = provider == ThinkingTranslationProviders.Bing ? "bing-edge-v1" : "google-gtx-v1";
-        var results = new string[parts.Count];
-        var uncached = new List<(int Index, string Text, string CacheKey)>();
-        for (var i = 0; i < parts.Count; i++)
+        var translations = new Dictionary<string, string>(StringComparer.Ordinal);
+        var pending = new List<string>();
+        foreach (var text in parts.Distinct(StringComparer.Ordinal))
         {
-            if (string.IsNullOrWhiteSpace(parts[i])) { results[i] = parts[i]; continue; }
-            var key = ComputeTranslationCacheKey(provider, routeKey, parts[i]);
-            var cached = _db.GetCachedTranslation(key);
-            if (!string.IsNullOrEmpty(cached)) results[i] = cached;
-            else uncached.Add((i, parts[i], key));
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var cached = _db.GetCachedTranslation(ComputeTranslationCacheKey(provider, route, text));
+            if (string.IsNullOrEmpty(cached)) pending.Add(text);
+            else translations[text] = cached;
         }
-        if (uncached.Count == 0) return results;
-
-        await _translationSlots.WaitAsync(ct);
-        try
+        if (pending.Count > 0)
         {
-            using var client = CreateTranslationHttpClient();
-            foreach (var item in uncached)
+            await _translationSlots.WaitAsync(ct);
+            try
             {
-                var translated = provider == ThinkingTranslationProviders.Bing
-                    ? await TranslateSingleWithBingAsync(client, item.Text, ct)
-                    : await TranslateSingleWithGoogleAsync(client, item.Text, ct);
-                results[item.Index] = translated;
-                _db.SaveCachedTranslation(item.CacheKey, translated);
+                var batch = translateBatch is null ? null : await translateBatch(pending);
+                using var client = batch is null ? CreateTranslationHttpClient() : null;
+                for (var i = 0; i < pending.Count; i++)
+                {
+                    var text = pending[i];
+                    var result = batch is not null ? batch[i]
+                        : provider == ThinkingTranslationProviders.Bing
+                            ? await TranslateSingleWithBingAsync(client!, text, ct)
+                            : await TranslateSingleWithGoogleAsync(client!, text, ct);
+                    translations[text] = result;
+                    _db.SaveCachedTranslation(ComputeTranslationCacheKey(provider, route, text), result);
+                }
             }
-            return results;
+            finally { _translationSlots.Release(); }
         }
-        finally { _translationSlots.Release(); }
+        return parts.Select(text => translations.GetValueOrDefault(text, text)).ToArray();
     }
 
     private static HttpClient CreateTranslationHttpClient()

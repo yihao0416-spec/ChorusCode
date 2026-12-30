@@ -72,39 +72,14 @@ public sealed class AgentConfig
     public string ApiKeyEnvVar { get; set; } = string.Empty;
     public string LoginHint { get; set; } = string.Empty;
 
-    public AgentConfig Clone() => new()
+    public AgentConfig Clone()
     {
-        Id = Id,
-        Name = Name,
-        Handle = Handle,
-        Driver = Driver,
-        CommandPath = CommandPath,
-        CommandArgs = [.. CommandArgs],
-        DefaultModel = DefaultModel,
-        PermissionMode = PermissionMode,
-        Color = Color,
-        Enabled = Enabled,
-        Installed = Installed,
-        Version = Version,
-        StatusMessage = StatusMessage,
-        IsCustom = IsCustom,
-        AuthStatus = AuthStatus,
-        AuthSummary = AuthSummary,
-        CustomBaseUrl = CustomBaseUrl,
-        Protocol = Protocol,
-        CustomApiKey = CustomApiKey,
-        EnvVars = new Dictionary<string, string>(EnvVars),
-        BorrowedProvider = BorrowedProvider,
-        CliDefaultModel = CliDefaultModel,
-        AvailableModels = [.. AvailableModels],
-        ModelDiscoveryStatus = ModelDiscoveryStatus,
-        InstallCommand = InstallCommand,
-        DocsUrl = DocsUrl,
-        SupportsNativeLogin = SupportsNativeLogin,
-        BaseUrlEnvVar = BaseUrlEnvVar,
-        ApiKeyEnvVar = ApiKeyEnvVar,
-        LoginHint = LoginHint
-    };
+        var copy = (AgentConfig)MemberwiseClone();
+        copy.CommandArgs = [.. CommandArgs];
+        copy.EnvVars = new(EnvVars, EnvVars.Comparer);
+        copy.AvailableModels = [.. AvailableModels];
+        return copy;
+    }
 
     public AgentConfig WithModelOverride(string? modelOverride)
     {

@@ -10,6 +10,242 @@ public sealed class StoragePersistenceRegressionTests : IDisposable
     private readonly string _root = Directory.CreateTempSubdirectory("chorus-storage-regression-").FullName;
 
     [Fact]
+    public void ReopeningLegacyOrphansFinishesInterruptedRowsWithoutCountingThem()
+    {
+        var db = new AppDatabase(_root);
+        ExecuteSql(db, """
+            PRAGMA foreign_keys=OFF;
+            DROP TRIGGER totals_insert;
+            INSERT INTO messages(conversation_id,sender_type,status,created_at)
+            VALUES('removed','agent','streaming','2026-01-01'),('removed','agent','completed','2026-01-01');
+            """);
+        var reopened = new AppDatabase(_root);
+        Assert.All(reopened.GetMessages("removed"), m => Assert.NotEqual(MessageStatuses.Streaming, m.Status));
+        Assert.Equal(0, reopened.GetUsageStats().TotalTurns);
+    }
+
+    [Fact]
+    public void DamagedQueuedItemsStayRemovableAndCannotReplaceAnotherRoomsDraft()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        db.InsertConversation(Conversation("two", _root));
+        db.AddPendingMessage(new("ok", "one", "ready", [], [], ""));
+        db.AddPendingMessage(new("elsewhere", "two", "other room", [], [], ""));
+        ExecuteSql(db, """
+            INSERT INTO pending_messages(id,room,payload) VALUES('corrupt','one','{');
+            INSERT INTO pending_messages(id,room,payload) SELECT 'copied','one',payload FROM pending_messages WHERE room='two';
+            INSERT INTO pending_messages(room,payload) VALUES('one','{}');
+            INSERT INTO pending_messages(id,room,payload) VALUES('legacy','one','{"Id":"legacy","ConversationId":"one","Content":"legacy text","CreatedAt":"2025-01-01"}');
+            """);
+        db = new AppDatabase(_root);
+        var queued = db.ReadRoom("one", [], false)!.QueuedMessages!;
+        Assert.Equal(["ok", "legacy"], queued.Where(q => !q.Unreadable).Select(q => q.Id));
+        Assert.Equal(3, queued.Count(q => q.Unreadable));
+        Assert.DoesNotContain(queued, q => q.Content == "other room");
+        foreach (var id in queued.Where(q => q.Unreadable).Select(q => q.Id))
+        {
+            Assert.Null(db.TakePendingMessage("one", id));
+            Assert.Equal(id, db.TakePendingMessage("one", id, discard: true)?.Id);
+        }
+        Assert.Equal("ready", db.TakePendingMessage("one", "ok")?.Content);
+        Assert.Equal("legacy text", db.TakePendingMessage("one", "legacy")?.Content);
+        Assert.Equal("other room", Assert.Single(db.GetPendingMessages("two")).Content);
+    }
+
+    [Fact]
+    public void UnreadableLegacyProgressDoesNotBlockStartupOrHideMessages()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        var item = db.InsertMessage(new ChatMessage { ConversationId = "one", Content = "keep" });
+        ExecuteSql(db, $"INSERT INTO run_progress(room,trigger_id,payload) VALUES('one',{item.Id},'{{broken')");
+        var reopened = new AppDatabase(_root);
+        Assert.Null(reopened.GetRunProgress("one"));
+        Assert.Equal("keep", Assert.Single(reopened.ReadRoom("one", [], false)!.Messages).Content);
+        Assert.Single(reopened.InboxActivity());
+    }
+
+    [Fact]
+    public void MetadataRefreshDoesNotEvictUnchangedUsageOrHistory()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        var agent = new AgentConfig { Id = "writer", Name = "Writer", Handle = "writer" };
+        db.UpsertAgent(agent);
+        var turn = db.InsertMessage(new ChatMessage { ConversationId = "one", SenderType = "agent",
+            SenderAgentId = agent.Id, SenderName = agent.Name, Content = "before", InputTokens = 12 });
+        var first = Assert.Single(db.UsageBreakdown("agent", null));
+        agent.Installed = true;
+        db.UpsertAgent(agent);
+        ExecuteSql(db, "UPDATE conversations SET title=title; UPDATE messages SET content='edited'");
+        Assert.Same(first, Assert.Single(db.UsageBreakdown("agent", null)));
+        var version = Scalar(db, "SELECT CAST(version AS TEXT) FROM history_revisions WHERE bucket=0");
+        db.RecordUsage(turn, agent, 21, false, false, null);
+        ExecuteSql(db, "UPDATE messages SET input_tokens=44");
+        Assert.Equal(version, Scalar(db, "SELECT CAST(version AS TEXT) FROM history_revisions WHERE bucket=0"));
+        var row = System.Text.Json.JsonSerializer.SerializeToElement(Assert.Single(db.UsageBreakdown("agent", null)));
+        Assert.Equal(44, row.GetProperty("input").GetInt32());
+        Assert.Equal(21, row.GetProperty("firstMs").GetInt32());
+    }
+
+    [Fact]
+    public void UsageReportsFollowExternalWritesAndKeepCachedResultsPrivate()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        var other = new AppDatabase(_root);
+        var turn = db.InsertMessage(new ChatMessage { ConversationId = "one", SenderType = "agent",
+            SenderAgentId = "agent", SenderName = "before", OutputTokens = 80 });
+        System.Text.Json.JsonElement Row(string group) =>
+            System.Text.Json.JsonSerializer.SerializeToElement(Assert.Single(db.UsageBreakdown(group, null)));
+
+        Assert.Equal("before", Row("agent").GetProperty("name").GetString());
+        db.UsageBreakdown("agent", null).Clear();
+        Assert.Equal(80, Row("agent").GetProperty("output").GetInt32());
+        var agent = new AgentConfig { Id = "agent", Name = "renamed", Handle = "writer" };
+        other.UpsertAgent(agent);
+        Assert.Equal("renamed", Row("agent").GetProperty("name").GetString());
+        other.RecordUsage(turn, agent, 55, false, true, null);
+        Assert.Equal(55, Row("agent").GetProperty("firstMs").GetDouble());
+        other.RecordUsage(turn, agent, 12, false, true, null);
+        Assert.Equal(12, Row("agent").GetProperty("firstMs").GetDouble());
+        Assert.Equal(_root, Row("project").GetProperty("name").GetString());
+        ExecuteSql(other, "UPDATE conversations SET workspace_path='changed' WHERE id='one'");
+        Assert.Equal("changed", Row("project").GetProperty("name").GetString());
+        Assert.Equal("默认模型", Row("model").GetProperty("name").GetString());
+        ExecuteSql(other, "UPDATE messages SET model_used='new model' WHERE conversation_id='one'");
+        Assert.Equal("new model", Row("model").GetProperty("name").GetString());
+        other.DeleteMessage(turn.Id);
+        Assert.Empty(db.UsageBreakdown("agent", null));
+    }
+
+    [Fact]
+    public void ReportsMergeRecentAndOlderTurnsWithoutAveragingAverages()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        var other = new AppDatabase(_root);
+        var agent = new AgentConfig { Id = "agent", Name = "Agent" };
+        ExecuteSql(db, """
+            INSERT INTO messages(id,conversation_id,sender_type,sender_name,created_at,status,output_tokens)
+            VALUES(1,'one','agent','Agent','','completed',1),(5,'one','agent','Agent','','error',2),
+                  (128,'one','agent','Agent','','completed',3),(129,'one','agent','Agent','','completed',4);
+            """);
+        void Check(int turns, int output, int average, int missing)
+        {
+            foreach (var group in new[] { "project", "team", "model" })
+            {
+                var row = System.Text.Json.JsonSerializer.SerializeToElement(Assert.Single(db.UsageBreakdown(group, null)));
+                Assert.Equal(turns, row.GetProperty("turns").GetInt32());
+                Assert.Equal(output, row.GetProperty("output").GetInt32());
+                Assert.Equal(average, row.GetProperty("firstMs").GetDouble(), 6);
+                Assert.Equal(missing, row.GetProperty("estimated").GetInt32());
+                Assert.Equal(1, row.GetProperty("failures").GetInt32());
+            }
+        }
+        void Record(int id, int delay) => other.RecordUsage(other.GetMessage(id)!, agent, delay, false, false, null);
+        Record(1, 10);
+        Record(5, 20);
+        Check(4, 10, 15, 2);
+        Record(128, 60);
+        Check(4, 10, 30, 1);
+        Record(1, 40);
+        Check(4, 10, 40, 1);
+        other.DeleteMessage(129);
+        Check(3, 6, 40, 0);
+        other.DeleteMessage(128);
+        Check(2, 3, 30, 0);
+    }
+
+    [Fact]
+    public void AgentTotalsFollowFinalizationCorrectionsAndHistoryChangesAcrossReopens()
+    {
+        var db = new AppDatabase(_root);
+        foreach (var room in new[] { "one", "two" }) db.InsertConversation(Conversation(room, _root));
+        ChatMessage Add(string room, string status) => db.InsertMessage(new ChatMessage
+        {
+            ConversationId = room, SenderType = "agent", SenderAgentId = "a", SenderName = "Agent",
+            Status = status, DurationMs = 10, InputTokens = 50, OutputTokens = 20, CostUsd = 0.125
+        });
+        var first = Add("one", MessageStatuses.Completed);
+        var second = Add("one", MessageStatuses.Streaming);
+        Add("two", MessageStatuses.Error);
+        Assert.Equal(2, db.GetUsageStats().TotalTurns);
+        db.UpdateMessage(second.Id, "answer", "", "[]", MessageStatuses.Completed, 25, 30, 40, 0.5);
+        db.UpdateMessage(second.Id, "corrected", "", "[]", MessageStatuses.Completed, 30, 32, 45, 0.25);
+        var stats = db.GetUsageStats("one");
+        Assert.Equal((2, 40L, 82L, 65L, 0.375),
+            (stats.TotalTurns, stats.TotalDurationMs, stats.TotalInputTokens, stats.TotalOutputTokens, stats.TotalCostUsd));
+        Assert.Equal(3, Assert.Single(db.GetUsageStats().ByAgent).Turns);
+
+        // Simulate the last release, which only stored individual messages.
+        ExecuteSql(db, """
+            DROP TRIGGER totals_insert;
+            DROP TRIGGER totals_update;
+            DROP TRIGGER totals_delete;
+            DROP TABLE agent_totals;
+            """);
+        db = new AppDatabase(_root);
+        Assert.Equal(3, db.GetUsageStats().TotalTurns);
+        ExecuteSql(db, "DROP TRIGGER totals_update");
+        db.UpdateMessage(second.Id, "reopened", "", "[]", MessageStatuses.Completed, costUsd: 1);
+        db = new AppDatabase(_root);
+        Assert.Equal(1.125, db.GetUsageStats("one").TotalCostUsd);
+        db.UpdateMessage(second.Id, "final", "", "[]", MessageStatuses.Streaming);
+        Assert.Equal(2, db.GetUsageStats().TotalTurns);
+        // Startup closes an interrupted turn, which must count exactly once.
+        Assert.Equal(3, new AppDatabase(_root).GetUsageStats().TotalTurns);
+        ExecuteSql(db, "DROP TABLE agent_totals");
+        Assert.Equal(3, new AppDatabase(_root).GetUsageStats().TotalTurns);
+        ExecuteSql(db, """
+            DROP TRIGGER totals_delete;
+            CREATE TRIGGER totals_delete AFTER DELETE ON messages BEGIN SELECT 1; END;
+            """);
+        db = new AppDatabase(_root);
+        db.DeleteMessagesAfter("one", first.Id);
+        Assert.Equal(1, db.GetUsageStats("one").TotalTurns);
+        Assert.Equal(0.125, db.GetUsageStats("one").TotalCostUsd);
+        db.DeleteConversation("two");
+        Assert.Equal(1, db.GetUsageStats().TotalTurns);
+        db.DeleteMessage(first.Id);
+        Assert.Empty(db.GetUsageStats().ByAgent);
+    }
+
+    [Fact]
+    public void MessagePagesRoundTripTextWithEmbeddedNullsAndSupplementaryCharacters()
+    {
+        var db = new AppDatabase(_root);
+        db.InsertConversation(Conversation("one", _root));
+        const string text = "首段\0🌙 second";
+        db.InsertMessage(new ChatMessage { ConversationId = "one", Content = text, Thinking = text });
+        var read = Assert.Single(db.GetMessagePage("one").Messages);
+        Assert.Equal(text, read.Content);
+        Assert.Equal(text, read.Thinking);
+        Assert.Equal(read.Id, Assert.Single(db.SearchMessagesGlobal("SECOND")).MessageId);
+        Assert.Equal(read.Id, Assert.Single(db.SearchMessagesGlobal("🌙")).MessageId);
+    }
+
+    [Fact]
+    public void TranslationEvictionAndInsertCommitTogether()
+    {
+        var db = new AppDatabase(_root);
+        ExecuteSql(db, """
+            WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<4000)
+            INSERT INTO thinking_translations SELECT 'old-'||i, 'value', '2000-01-01' FROM seq;
+            CREATE TRIGGER reject_eviction BEFORE DELETE ON thinking_translations
+            BEGIN SELECT RAISE(ABORT, 'eviction failed'); END;
+            """);
+        Assert.Throws<SqliteException>(() => db.SaveCachedTranslation("new", "translation"));
+        Assert.Null(db.GetCachedTranslation("new"));
+        ExecuteSql(db, "DROP TRIGGER reject_eviction");
+        db.SaveCachedTranslation("new", "translation");
+        Assert.Equal("translation", db.GetCachedTranslation("new"));
+        Assert.Null(db.GetCachedTranslation("old-1"));
+        Assert.Equal("value", db.GetCachedTranslation("old-2"));
+    }
+
+    [Fact]
     public void ConversationWithMembersAndRecentWorkspaceCommitOrRollBackTogether()
     {
         var db = new AppDatabase(_root);
@@ -177,6 +413,18 @@ public sealed class StoragePersistenceRegressionTests : IDisposable
         var afterRestart = Assert.Single(new AppDatabase(_root).GetCustomPresets(), p => p.Id == fullStack);
         Assert.Equal(original.GroupMode, afterRestart.GroupMode);
         Assert.Equal(original.Roles, afterRestart.Roles);
+    }
+
+    [Fact]
+    public void DefaultRecipesPreserveImportedEditsAndRespectLaterDeletion()
+    {
+        var db = new AppDatabase(_root);
+        db.UpsertPromptRecipe(new PromptRecipe { Id = "rec_tests", Title = "团队测试", Content = "原有内容" });
+        var recipes = db.GetPromptRecipes();
+        Assert.Equal("原有内容", Assert.Single(recipes, p => p.Id == "rec_tests").Content);
+        Assert.Contains(recipes, p => p.Id == "rec_perf");
+        Assert.True(db.DeletePromptRecipe("rec_tests"));
+        Assert.DoesNotContain(new AppDatabase(_root).GetPromptRecipes(), p => p.Id == "rec_tests");
     }
 
     [Fact]

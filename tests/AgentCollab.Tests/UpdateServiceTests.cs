@@ -10,7 +10,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using AgentCollab.Server.Storage;
 
@@ -173,6 +172,14 @@ public sealed class UpdateServiceTests
             Assert.Empty(checkedSnap.Highlights.Improvements);
             Assert.Equal("Faster updates", svc.GetStatus().Highlights?.Purpose);
 
+            // A failed directory create must surface as a retryable error.
+            var updates = Path.Combine(dataDir, "updates");
+            File.WriteAllText(updates, "not a directory");
+            svc.StartDownload();
+            await svc.WaitForDownloadAsync();
+            Assert.Equal("error", svc.GetStatus().Status);
+            File.Delete(updates);
+
             var dlStart = svc.StartDownload();
             Assert.Equal("downloading", dlStart.Status);
             await svc.WaitForDownloadAsync();
@@ -192,7 +199,7 @@ public sealed class UpdateServiceTests
                 Assert.True(File.Exists(Path.Combine(payloadDir, "ChorusCode.exe")));
                 Assert.Equal("new-exe-bytes", await File.ReadAllTextAsync(Path.Combine(payloadDir, "ChorusCode.exe")));
                 var ps1 = await File.ReadAllTextAsync(scriptPath);
-                Assert.Contains("if ($_.Name -ieq 'data') { return }", ps1);
+                Assert.Contains("$_.Name -ine 'data'", ps1);
                 Assert.Contains("ChorusCode.exe", ps1);
             }
             finally
@@ -200,6 +207,27 @@ public sealed class UpdateServiceTests
                 if (File.Exists(scriptPath)) File.Delete(scriptPath);
                 if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true);
             }
+
+            var failure = svc.ApplyUpdate(_ => throw new IOException("launcher unavailable"));
+            Assert.Equal("error", failure.Status);
+            Assert.Empty(Directory.GetDirectories(updates, "stage-*"));
+            Assert.Equal("ready", (await svc.CheckForUpdatesAsync()).Status);
+            File.WriteAllBytes(zipPath, CreateZipBytes(("ChorusCode.exe", "unexpected version")));
+            var changedPackage = svc.ApplyUpdate(_ => throw new InvalidOperationException("unexpected launch"));
+            Assert.Contains("已发生变化", changedPackage.Error);
+            File.WriteAllBytes(zipPath, zipBytes);
+            Assert.Equal("ready", (await svc.CheckForUpdatesAsync()).Status);
+            int launches = 0;
+            void Launch(string path)
+            {
+                Interlocked.Increment(ref launches);
+                File.Delete(path);
+            }
+            var requests = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Task.Run(() => svc.ApplyUpdate(Launch))));
+            Assert.All(requests, snapshot => Assert.Equal("applying", snapshot.Status));
+            Assert.Equal("applying", svc.StartDownload().Status);
+            Assert.Equal("applying", (await svc.CheckForUpdatesAsync()).Status);
+            Assert.Equal(1, launches);
         }
         finally
         {
@@ -273,10 +301,16 @@ public sealed class UpdateServiceTests
             Assert.Equal(new[] { "修复轮询" }, apiSnap.Highlights.Fixes);
             Assert.Equal(new[] { "整理公告" }, apiSnap.Highlights.Improvements);
 
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                svc.CheckForUpdatesAsync(new CancellationToken(canceled: true)));
+            Assert.Equal("available", svc.GetStatus().Status);
             serveApi = false;
             var noneSnap = await svc.CheckForUpdatesAsync();
             Assert.Equal("up_to_date", noneSnap.Status);
             Assert.Equal(string.Empty, noneSnap.Error);
+            Assert.Empty(noneSnap.DownloadUrl);
+            Assert.Empty(noneSnap.LatestVersion);
+            Assert.Throws<InvalidOperationException>(() => svc.StartDownload());
         }
         finally
         {
@@ -383,22 +417,51 @@ public sealed class UpdateServiceTests
             File.WriteAllText(Path.Combine(web, "app.js"), "old");
             File.WriteAllText(Path.Combine(assets, "logo.png"), "old");
             File.WriteAllText(Path.Combine(data, "sample.txt"), "keep");
-            foreach (var version in new[] { "first", "second" })
+            foreach (var version in new[] { "wait", "conflict", "broken", "restart", "first", "second" })
             {
+                var stillRunning = version == "wait";
+                var failCopy = version == "broken";
+                var failRestart = version == "restart";
+                var conflict = version == "conflict";
+                var target = Path.Combine(web, "agent-switch.js");
+                if (conflict) Directory.CreateDirectory(target);
                 var zip = Path.Combine(root, "update.zip");
                 File.WriteAllBytes(zip, CreateZipBytes(("ChorusCode.exe", version), ("wwwroot/app.js", version),
                     ("wwwroot/assets/logo.png", version), ("wwwroot/agent-switch.js", version),
                     ("wwwroot/file[1].js", version), ("data/sample.txt", "overwrite")));
-                var prep = UpdateService.PrepareStagingAndScript(zip, install, updates, -1);
+                var prep = UpdateService.PrepareStagingAndScript(zip, install, updates, stillRunning ? Environment.ProcessId : -1);
                 try
                 {
-                    // Use the actual generated installer, with only the desktop relaunch stubbed out.
+                    // Run the real copy logic against an isolated install, without relaunching or sleeping.
                     var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+                    var fail = failCopy ? """
+                        function Copy-Item($LiteralPath,$Destination,[switch]$Recurse,[switch]$Force) {
+                          Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Recurse -Force
+                          [IO.File]::WriteAllText([IO.Path]::Combine($TargetDir, 'wwwroot', 'file[1].js'), 'external')
+                          throw 'write failed'
+                        }
+                        """ : failRestart ? "function Start-Process { throw 'restart failed' }" : "";
                     string[] args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                        "function Start-Process {}" + Environment.NewLine + "& '" + prep.ScriptPath.Replace("'", "''") + "'"];
+                        "function Start-Process {}\nfunction Start-Sleep {}\n" + fail + "\n& '" + prep.ScriptPath.Replace("'", "''") +
+                        "'\nexit $LASTEXITCODE"];
                     foreach (var arg in args) info.ArgumentList.Add(arg);
                     using var process = Process.Start(info)!;
                     await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                    if (stillRunning || conflict || failCopy || failRestart)
+                    {
+                        Assert.Equal("old", File.ReadAllText(Path.Combine(web, "app.js")));
+                        Assert.Equal("old", File.ReadAllText(Path.Combine(assets, "logo.png")));
+                        Assert.Equal("keep", File.ReadAllText(Path.Combine(data, "sample.txt")));
+                        Assert.False(File.Exists(Path.Combine(install, "ChorusCode.exe")));
+                        Assert.False(File.Exists(Path.Combine(web, "agent-switch.js")));
+                        Assert.NotEqual(0, process.ExitCode);
+                        Assert.True(File.Exists(zip));
+                        Assert.False(Directory.Exists(prep.StageDir));
+                        Assert.False(Directory.Exists(prep.StageDir + ".previous"));
+                        if (conflict) Directory.Delete(target);
+                        if (failCopy) Assert.Equal("external", File.ReadAllText(Path.Combine(web, "file[1].js")));
+                        continue;
+                    }
                     Assert.Equal(0, process.ExitCode);
                     Assert.Equal(version, File.ReadAllText(Path.Combine(install, "ChorusCode.exe")));
                     Assert.Equal(version, File.ReadAllText(Path.Combine(web, "app.js")));
@@ -448,10 +511,6 @@ public sealed class UpdateServiceTests
         }
         finally
         {
-            SqliteConnection.ClearPool(new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = Path.Combine(root, "test-data", "agent-collab.db"), Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
-            }.ToString()));
             Directory.Delete(root, recursive: true);
         }
     }
@@ -484,10 +543,6 @@ public sealed class UpdateServiceTests
         finally
         {
             await app.StopAsync();
-            SqliteConnection.ClearPool(new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = db.DbPath, Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
-            }.ToString()));
             Directory.Delete(dir, recursive: true);
         }
     }

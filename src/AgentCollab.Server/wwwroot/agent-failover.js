@@ -6,6 +6,8 @@
 //   - saveSettingsFromModal() 中把 failoverSettings.read() 作为 payload.agentFailover 提交（字段与后端 AgentFailoverSettings 一致）。
 // 本模块不直接请求接口，也不修改 state.settings。
 
+import { agentIdKey, isExecutableAgent, isModelProviderAgent } from './model-efforts.js';
+
 export const FAILOVER_TRIGGERS = Object.freeze([
   { key: 'quota', label: '额度用尽', desc: '用量 / 套餐额度耗尽（usage limit、quota exceeded）' },
   { key: 'balance', label: '余额不足', desc: '账户余额 / 点数不足、欠费或 402' },
@@ -21,7 +23,7 @@ export const FAILOVER_TRIGGERS = Object.freeze([
 const TRIGGER_KEYS = FAILOVER_TRIGGERS.map((item) => item.key);
 const TRIGGER_SET = new Set(TRIGGER_KEYS);
 const DEFAULT_TRIGGERS = ['quota', 'balance'];
-const TOGGLE_KEYS = ['enabled', 'automatic', 'notify', 'preserveSession'];
+const keyOf = agentIdKey;
 const TOGGLES = {
   automatic: {
     title: '自动切换，不询问',
@@ -36,24 +38,28 @@ const TOGGLES = {
     desc: '切回相同智能体和模型时尝试恢复其 CLI 会话。关闭后使用新会话，仍会交接任务、固定要求和近期对话。',
   },
 };
+const TOGGLE_KEYS = ['enabled', ...Object.keys(TOGGLES)];
+const TOGGLE_SET = new Set(TOGGLE_KEYS);
 
 export function normalizeFailoverSettings(raw) {
-  const source = raw && typeof raw === 'object' ? raw : {};
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const agentIds = [];
   const seenIds = new Set();
   for (const entry of Array.isArray(source.agentIds) ? source.agentIds : []) {
     const id = String(entry ?? '').trim();
-    if (!id || seenIds.has(id.toLowerCase())) continue;
-    seenIds.add(id.toLowerCase());
+    const key = keyOf(id);
+    if (!key || seenIds.has(key)) continue;
+    seenIds.add(key);
     agentIds.push(id);
   }
   const picked = new Set();
   for (const entry of Array.isArray(source.triggers) ? source.triggers : []) {
-    const key = String(entry ?? '').trim().toLowerCase();
+    const key = keyOf(entry);
     if (TRIGGER_SET.has(key)) picked.add(key);
   }
   const triggers = TRIGGER_KEYS.filter((key) => picked.has(key));
   return {
+    ...source,
     enabled: source.enabled === true,
     automatic: source.automatic === true,
     agentIds,
@@ -61,11 +67,6 @@ export function normalizeFailoverSettings(raw) {
     notify: source.notify !== false,
     preserveSession: source.preserveSession !== false,
   };
-}
-
-function cloneSettings(value) {
-  const settings = normalizeFailoverSettings(value);
-  return { ...settings, agentIds: [...settings.agentIds], triggers: [...settings.triggers] };
 }
 
 function defaultEscapeHtml(value) {
@@ -80,11 +81,10 @@ function safeColor(color) {
 
 export function createFailoverSettings({ state, escapeHtml, getExecutableAgents } = {}) {
   const esc = typeof escapeHtml === 'function' ? escapeHtml : defaultEscapeHtml;
-  let draft = normalizeFailoverSettings(null);
+  let draft = normalizeFailoverSettings(state?.settings?.agentFailover);
   let statusMessage = '';
-  let dragId = null;
+  const drag = { id: '', source: null, target: null, after: false };
   let boundRoot = null;
-  let initialized = false;
 
   function getRoot() {
     try {
@@ -96,15 +96,20 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
 
   function executableAgents() {
     try {
-      const list = typeof getExecutableAgents === 'function' ? getExecutableAgents() : [];
+      const fromCatalog = typeof getExecutableAgents !== 'function';
+      const list = fromCatalog
+        ? (Array.isArray(state?.agents) ? state.agents : [])
+        : getExecutableAgents();
       if (!Array.isArray(list)) return [];
       const seen = new Set();
       const result = [];
       for (const agent of list) {
+        if (fromCatalog && !isExecutableAgent(agent)) continue;
         const id = String(agent?.id ?? '').trim();
-        if (!id || seen.has(id.toLowerCase())) continue;
-        seen.add(id.toLowerCase());
-        result.push(agent);
+        const key = keyOf(id);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        result.push(agent.id === id ? agent : { ...agent, id });
       }
       return result;
     } catch {
@@ -114,8 +119,7 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
 
   function allAgents() {
     try {
-      if (!Array.isArray(state?.agents)) return [];
-      return state.agents.filter((agent) => agent && String(agent.id ?? '').trim());
+      return Array.isArray(state?.agents) ? state.agents.filter((agent) => keyOf(agent?.id)) : [];
     } catch {
       return [];
     }
@@ -127,7 +131,7 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
 
   function unavailableReason(agent) {
     if (!agent) return '已从本机智能体列表移除';
-    if (agent.driver === 'OpenAiCompatible') return '模型提供方不能作为执行智能体';
+    if (isModelProviderAgent(agent)) return '模型提供方不能作为执行智能体';
     if (!agent.installed) return '未安装或未探测到';
     if (!agent.enabled) return '已停用';
     return '当前不可用';
@@ -135,11 +139,11 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
 
   function viewModel() {
     const exec = executableAgents();
-    const execById = new Map(exec.map((agent) => [String(agent.id).toLowerCase(), agent]));
-    const allById = new Map(allAgents().map((agent) => [String(agent.id).toLowerCase(), agent]));
+    const execById = new Map(exec.map((agent) => [keyOf(agent.id), agent]));
+    const allById = new Map(allAgents().map((agent) => [keyOf(agent.id), agent]));
     const rows = draft.agentIds.map((id, index) => {
-      const available = execById.get(id.toLowerCase());
-      const known = available || allById.get(id.toLowerCase());
+      const available = execById.get(keyOf(id));
+      const known = available || allById.get(keyOf(id));
       return {
         id,
         index,
@@ -150,8 +154,8 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
         reason: available ? '' : unavailableReason(known),
       };
     });
-    const chosen = new Set(draft.agentIds.map((id) => id.toLowerCase()));
-    const addable = exec.filter((agent) => !chosen.has(String(agent.id).toLowerCase()));
+    const chosen = new Set(draft.agentIds.map((id) => keyOf(id)));
+    const addable = exec.filter((agent) => !chosen.has(keyOf(agent.id)));
     return { rows, addable, hasExecutable: exec.length > 0, hasUnavailable: rows.some((row) => !row.available) };
   }
 
@@ -164,7 +168,7 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
       const meta = row.available
         ? `${row.handle ? '@' + esc(row.handle) + ' · ' : ''}已安装并启用`
         : `${esc(row.reason)} · 运行时会被跳过，可删除`;
-      return `<div class="af-row${row.available ? '' : ' is-unavailable'}" draggable="true" data-af-row data-failover-id="${esc(row.id)}" data-af-index="${row.index}">` +
+      return `<div class="af-row${row.available ? '' : ' is-unavailable'}" role="listitem" draggable="true" data-af-row data-failover-id="${esc(row.id)}" data-af-index="${row.index}">` +
         '<span class="af-grip" aria-hidden="true" title="按住拖动调整顺序">⋮⋮</span>' +
         `<span class="af-order">${row.index + 1}</span>` +
         `<span class="af-dot" style="background:${esc(row.color)}"></span>` +
@@ -234,7 +238,7 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
       '</div>' +
       '<div class="af-block">' +
       '<div class="af-block-title">切换方式</div>' +
-      toggleHtml('automatic') + toggleHtml('notify') + toggleHtml('preserveSession') +
+      Object.keys(TOGGLES).map((key) => toggleHtml(key)).join('') +
       '</div>' +
       `<div class="af-status" data-af-status role="status" aria-live="polite">${esc(statusMessage)}</div>` +
       '</div>';
@@ -249,21 +253,15 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
   }
 
   function rowName(id) {
-    const exec = executableAgents();
-    const match = exec.find((agent) => String(agent.id).toLowerCase() === id.toLowerCase()) ||
-      allAgents().find((agent) => String(agent.id).toLowerCase() === id.toLowerCase());
+    const key = keyOf(id);
+    const match = executableAgents().find((agent) => keyOf(agent.id) === key) ||
+      allAgents().find((agent) => keyOf(agent.id) === key);
     return labelOf(match, id);
-  }
-
-  function applyEnabledState(root) {
-    const section = root?.querySelector?.('[data-af-section]');
-    if (section) section.classList.toggle('is-off', !draft.enabled);
   }
 
   function setStatus(text) {
     statusMessage = text || '';
-    const root = getRoot();
-    const el = root?.querySelector?.('[data-af-status]');
+    const el = boundRoot?.querySelector('[data-af-status]');
     if (el) el.textContent = statusMessage;
   }
 
@@ -271,40 +269,33 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
     if (!focus?.selector) return;
     const host = focus.id ? findRow(root, focus.id) : root;
     if (!host) return;
-    const el = host.querySelector(focus.selector);
-    if (!el || typeof el.focus !== 'function') return;
-    if (el.disabled) {
-      const alternative = focus.fallback ? host.querySelector(focus.fallback) : null;
-      if (!alternative || alternative.disabled) return;
-      alternative.focus({ preventScroll: true });
-      return;
-    }
-    el.focus({ preventScroll: true });
+    let el = host.querySelector(focus.selector);
+    if (el?.disabled && focus.fallback) el = host.querySelector(focus.fallback);
+    if (el && !el.disabled && typeof el.focus === 'function') el.focus({ preventScroll: true });
   }
 
   function paint(focus) {
-    const root = getRoot();
+    const root = boundRoot;
     if (!root) return;
     root.innerHTML = sectionHtml(viewModel());
-    applyEnabledState(root);
     restoreFocus(root, focus);
   }
 
-  function clearDragMarkers(root) {
-    if (!root) return;
-    for (const el of root.querySelectorAll('.drag-over-before, .drag-over-after')) {
-      el.classList.remove('drag-over-before', 'drag-over-after');
-    }
-    for (const el of root.querySelectorAll('.is-dragging')) el.classList.remove('is-dragging');
-  }
-
-  function dragSourceId(event) {
-    if (dragId) return dragId;
-    try {
-      return event.dataTransfer?.getData('text/plain') || null;
-    } catch {
-      return null;
-    }
+  function moveItem(id, toIndex, moveKey) {
+    const key = keyOf(id);
+    const from = draft.agentIds.findIndex((item) => keyOf(item) === key);
+    if (from < 0 || toIndex < 0 || toIndex >= draft.agentIds.length || toIndex === from) return false;
+    const next = draft.agentIds.slice();
+    const [moved] = next.splice(from, 1);
+    next.splice(toIndex, 0, moved);
+    draft.agentIds = next;
+    statusMessage = `已将 ${rowName(moved)} 移到第 ${toIndex + 1} 位`;
+    paint({
+      id: moved,
+      selector: `[data-af-move="${moveKey}"]`,
+      fallback: `[data-af-move="${moveKey === 'up' ? 'down' : 'up'}"]`,
+    });
+    return true;
   }
 
   function onClick(event) {
@@ -312,106 +303,121 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
     const button = event.target?.closest?.('button');
     if (!root || !button || button.disabled || !root.contains(button)) return;
     const row = button.closest('[data-af-row]');
+    const move = button.dataset.afMove;
 
-    if (button.dataset.afMove) {
-      if (!row) return;
-      const id = row.dataset.failoverId;
-      const index = draft.agentIds.indexOf(id);
-      const delta = button.dataset.afMove === 'up' ? -1 : 1;
-      const next = index + delta;
-      if (index < 0 || next < 0 || next >= draft.agentIds.length) return;
-      [draft.agentIds[index], draft.agentIds[next]] = [draft.agentIds[next], draft.agentIds[index]];
-      setStatus(`已将 ${rowName(id)} 移到第 ${next + 1} 位`);
-      const other = button.dataset.afMove === 'up' ? 'down' : 'up';
-      paint({ id, selector: `[data-af-move="${button.dataset.afMove}"]`, fallback: `[data-af-move="${other}"]` });
+    if (move === 'up' || move === 'down') {
+      const id = row?.dataset.failoverId;
+      if (!id) return;
+      const index = draft.agentIds.findIndex((item) => keyOf(item) === keyOf(id));
+      if (index < 0) return;
+      moveItem(id, index + (move === 'up' ? -1 : 1), move);
       return;
     }
 
     if (button.hasAttribute('data-af-remove')) {
-      if (!row) return;
-      const id = row.dataset.failoverId;
+      const id = row?.dataset.failoverId || '';
+      const key = keyOf(id);
+      if (!key || !draft.agentIds.some((item) => keyOf(item) === key)) return;
       const name = rowName(id);
-      draft.agentIds = draft.agentIds.filter((item) => item !== id);
-      setStatus(`已删除 ${name}`);
+      draft.agentIds = draft.agentIds.filter((item) => keyOf(item) !== key);
+      statusMessage = `已删除 ${name}`;
       paint({ selector: '[data-af-section]' });
       return;
     }
 
     if (button.hasAttribute('data-af-clean')) {
-      const exec = new Set(executableAgents().map((agent) => String(agent.id).toLowerCase()));
-      const before = draft.agentIds.length;
-      draft.agentIds = draft.agentIds.filter((id) => exec.has(id.toLowerCase()));
-      setStatus(`已清理 ${before - draft.agentIds.length} 个不可用项`);
+      const exec = new Set(executableAgents().map((agent) => keyOf(agent.id)));
+      const next = draft.agentIds.filter((id) => exec.has(keyOf(id)));
+      const removed = draft.agentIds.length - next.length;
+      if (!removed) return;
+      draft.agentIds = next;
+      statusMessage = `已清理 ${removed} 个不可用项`;
       paint({ selector: '[data-af-section]' });
       return;
     }
 
     if (button.hasAttribute('data-af-add')) {
-      const select = root.querySelector('[data-af-add-select]');
-      const id = String(select?.value || '').trim();
-      if (!id) return;
-      const match = executableAgents().find((agent) => String(agent.id) === id) ||
-        executableAgents().find((agent) => String(agent.id).toLowerCase() === id.toLowerCase());
+      const key = keyOf(root.querySelector('[data-af-add-select]')?.value);
+      if (!key || draft.agentIds.some((item) => keyOf(item) === key)) return;
+      const match = executableAgents().find((agent) => keyOf(agent.id) === key);
       if (!match) return;
-      if (draft.agentIds.some((item) => item.toLowerCase() === String(match.id).toLowerCase())) return;
-      draft.agentIds.push(String(match.id));
-      setStatus(`已添加 ${labelOf(match, match.id)}`);
+      draft.agentIds = [...draft.agentIds, String(match.id)];
+      statusMessage = `已添加 ${labelOf(match, match.id)}`;
       paint({ selector: '[data-af-add-select]' });
     }
-  }
-
-  function readTriggerBoxes(root) {
-    const selected = [];
-    for (const key of TRIGGER_KEYS) {
-      const box = root.querySelector(`[data-af-trigger="${key}"]`);
-      if (box ? box.checked : draft.triggers.includes(key)) selected.push(key);
-    }
-    return selected;
   }
 
   function onChange(event) {
     const root = boundRoot;
     const input = event.target;
-    if (!root || !input || input.type !== 'checkbox') return;
+    if (!root || !input || input.type !== 'checkbox' || !root.contains(input)) return;
+    const { afToggle: toggleKey, afTrigger: triggerKey } = input.dataset;
 
-    if (input.dataset.afToggle) {
-      const key = input.dataset.afToggle;
-      if (!TOGGLE_KEYS.includes(key)) return;
-      draft[key] = !!input.checked;
-      if (key === 'enabled') applyEnabledState(root);
+    if (toggleKey) {
+      if (!TOGGLE_SET.has(toggleKey)) return;
+      draft[toggleKey] = input.checked;
+      if (toggleKey === 'enabled') {
+        input.closest('[data-af-section]')?.classList.toggle('is-off', !draft.enabled);
+      }
       return;
     }
 
-    if (input.dataset.afTrigger) {
-      const key = input.dataset.afTrigger;
-      if (!TRIGGER_SET.has(key)) return;
-      let selected = readTriggerBoxes(root);
-      if (!selected.length) {
+    if (triggerKey && TRIGGER_SET.has(triggerKey)) {
+      const selected = new Set(draft.triggers);
+      if (input.checked) selected.add(triggerKey);
+      else selected.delete(triggerKey);
+      if (!selected.size) {
         input.checked = true;
-        selected = [key];
+        selected.add(triggerKey);
         setStatus('至少保留一个触发条件');
       } else if (statusMessage === '至少保留一个触发条件') {
         setStatus('');
       }
-      draft.triggers = TRIGGER_KEYS.filter((item) => selected.includes(item));
-      for (const label of root.querySelectorAll('.af-trigger')) {
-        const box = label.querySelector('input[data-af-trigger]');
-        label.classList.toggle('is-checked', !!box?.checked);
-      }
+      draft.triggers = TRIGGER_KEYS.filter((key) => selected.has(key));
+      input.closest('.af-trigger')?.classList.toggle('is-checked', input.checked);
     }
+  }
+
+  function isAfterPointer(event, row) {
+    const rect = row.getBoundingClientRect();
+    return Number(event.clientY) >= rect.top + rect.height / 2;
+  }
+
+  function markDropTarget(row, after) {
+    const next = row || null;
+    if (drag.target === next && (!next || drag.after === after)) return;
+    drag.target?.classList.remove('drag-over-before', 'drag-over-after');
+    drag.target = next;
+    drag.after = !!after;
+    if (drag.target) {
+      drag.target.classList.toggle('drag-over-after', drag.after);
+      drag.target.classList.toggle('drag-over-before', !drag.after);
+    }
+  }
+
+  function resetDrag() {
+    drag.source?.classList.remove('is-dragging');
+    drag.target?.classList.remove('drag-over-before', 'drag-over-after');
+    drag.id = '';
+    drag.source = null;
+    drag.target = null;
+    drag.after = false;
   }
 
   function onDragStart(event) {
     const root = boundRoot;
     const row = event.target?.closest?.('[data-af-row]');
-    if (!root || !row) return;
+    if (!root || !row || !root.contains(row)) return;
     if (event.target.closest?.('button, input, select, textarea, a')) {
       event.preventDefault();
       return;
     }
-    const id = row.dataset.failoverId || null;
+    const key = keyOf(row.dataset.failoverId);
+    const id = draft.agentIds.find((item) => keyOf(item) === key);
     if (!id) return;
-    dragId = id;
+    resetDrag();
+    drag.id = id;
+    drag.source = row;
     row.classList.add('is-dragging');
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
@@ -421,126 +427,89 @@ export function createFailoverSettings({ state, escapeHtml, getExecutableAgents 
 
   function onDragOver(event) {
     const root = boundRoot;
-    if (!root) return;
-    const id = dragSourceId(event);
-    if (!id) return;
+    if (!root || !drag.id) return;
     const row = event.target?.closest?.('[data-af-row]');
-    if (!row || !root.contains(row)) return;
-    event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    for (const el of root.querySelectorAll('.drag-over-before, .drag-over-after')) {
-      if (el !== row) el.classList.remove('drag-over-before', 'drag-over-after');
-    }
-    if (row.dataset.failoverId === id) {
-      row.classList.remove('drag-over-before', 'drag-over-after');
+    if (!row || !root.contains(row)) {
+      markDropTarget(null, false);
       return;
     }
-    const rect = row.getBoundingClientRect();
-    const after = Number(event.clientY) >= rect.top + rect.height / 2;
-    row.classList.toggle('drag-over-after', after);
-    row.classList.toggle('drag-over-before', !after);
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    if (keyOf(row.dataset.failoverId) === keyOf(drag.id)) {
+      markDropTarget(null, false);
+      return;
+    }
+    markDropTarget(row, isAfterPointer(event, row));
   }
 
   function onDragLeave(event) {
     const root = boundRoot;
-    if (!root) return;
-    if (event.relatedTarget && root.contains(event.relatedTarget)) return;
-    for (const el of root.querySelectorAll('.drag-over-before, .drag-over-after')) {
-      el.classList.remove('drag-over-before', 'drag-over-after');
-    }
+    if (!root || (event.relatedTarget && root.contains(event.relatedTarget))) return;
+    markDropTarget(null, false);
   }
 
   function onDrop(event) {
     const root = boundRoot;
-    if (!root) return;
-    const id = dragSourceId(event);
-    if (!id) return;
-    const row = event.target?.closest?.('[data-af-row]');
-    if (!row || !root.contains(row)) return;
+    if (!root || !drag.id) return;
     event.preventDefault();
-    const targetId = row.dataset.failoverId;
-    const rect = row.getBoundingClientRect();
-    const after = row.classList.contains('drag-over-after') || Number(event.clientY) >= rect.top + rect.height / 2;
-    clearDragMarkers(root);
-    dragId = null;
-    if (!targetId || targetId === id) return;
-    if (!draft.agentIds.includes(id) || !draft.agentIds.includes(targetId)) return;
-    const remaining = draft.agentIds.filter((item) => item !== id);
-    const insertAt = remaining.indexOf(targetId) + (after ? 1 : 0);
-    remaining.splice(insertAt, 0, id);
-    draft.agentIds = remaining;
-    setStatus(`已将 ${rowName(id)} 移到第 ${insertAt + 1} 位`);
-    paint({ id, selector: '.af-grip' });
+    const id = drag.id;
+    const row = event.target?.closest?.('[data-af-row]');
+    const targetRow = row && root.contains(row) ? row : drag.target;
+    const targetId = targetRow?.dataset.failoverId || '';
+    const after = targetRow
+      ? (targetRow === drag.target ? drag.after : isAfterPointer(event, targetRow))
+      : false;
+    resetDrag();
+
+    const key = keyOf(id);
+    const tKey = keyOf(targetId);
+    if (!tKey || key === tKey) return;
+    const ids = draft.agentIds;
+    const fromIndex = ids.findIndex((item) => keyOf(item) === key);
+    const targetIndex = ids.findIndex((item) => keyOf(item) === tKey);
+    if (fromIndex < 0 || targetIndex < 0) return;
+    const toIndex = after
+      ? targetIndex + (fromIndex < targetIndex ? 0 : 1)
+      : targetIndex - (fromIndex < targetIndex ? 1 : 0);
+    moveItem(id, toIndex, 'up');
   }
 
   function onDragEnd() {
-    dragId = null;
-    if (boundRoot) clearDragMarkers(boundRoot);
+    resetDrag();
   }
+
+  const handlers = {
+    click: onClick,
+    change: onChange,
+    dragstart: onDragStart,
+    dragover: onDragOver,
+    dragleave: onDragLeave,
+    drop: onDrop,
+    dragend: onDragEnd,
+  };
 
   function bind(root) {
     if (!root || boundRoot === root) return;
+    for (const [type, handler] of Object.entries(handlers)) {
+      boundRoot?.removeEventListener(type, handler);
+      root.addEventListener(type, handler);
+    }
     boundRoot = root;
-    root.addEventListener('click', onClick);
-    root.addEventListener('change', onChange);
-    root.addEventListener('dragstart', onDragStart);
-    root.addEventListener('dragover', onDragOver);
-    root.addEventListener('dragleave', onDragLeave);
-    root.addEventListener('drop', onDrop);
-    root.addEventListener('dragend', onDragEnd);
   }
 
   function render() {
-    const raw = state && state.settings && typeof state.settings === 'object'
-      ? state.settings.agentFailover
-      : null;
-    draft = normalizeFailoverSettings(raw);
-    initialized = true;
+    draft = normalizeFailoverSettings(state?.settings?.agentFailover);
     statusMessage = '';
-    dragId = null;
+    resetDrag();
     const root = getRoot();
     if (!root) return;
     bind(root);
     paint();
   }
 
-  function readFromDom(root) {
-    const toggle = (key) => {
-      const el = root.querySelector(`[data-af-toggle="${key}"]`);
-      return el ? !!el.checked : !!draft[key];
-    };
-    const list = root.querySelector('[data-af-list]');
-    let agentIds = [...draft.agentIds];
-    if (list) {
-      agentIds = [];
-      for (const row of list.querySelectorAll('[data-af-row]')) {
-        const id = String(row.dataset.failoverId || '').trim();
-        if (id) agentIds.push(id);
-      }
-    }
-    return {
-      enabled: toggle('enabled'),
-      automatic: toggle('automatic'),
-      agentIds,
-      triggers: readTriggerBoxes(root),
-      notify: toggle('notify'),
-      preserveSession: toggle('preserveSession'),
-    };
-  }
-
   function read() {
-    const root = getRoot();
-    if (root && root.querySelector('[data-af-section]')) {
-      draft = normalizeFailoverSettings(readFromDom(root));
-      initialized = true;
-    } else if (!initialized) {
-      // 未渲染过面板（例如未打开设置弹窗就保存）时，沿用已保存的配置，避免用默认值覆盖。
-      const raw = state && state.settings && typeof state.settings === 'object'
-        ? state.settings.agentFailover
-        : null;
-      draft = normalizeFailoverSettings(raw);
-    }
-    return cloneSettings(draft);
+    const value = boundRoot ? draft : normalizeFailoverSettings(state?.settings?.agentFailover);
+    return { ...value, agentIds: [...value.agentIds], triggers: [...value.triggers] };
   }
 
   return { render, read };

@@ -7,7 +7,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AgentCollab.Tests;
@@ -67,10 +66,6 @@ public sealed class RelaySettingsHttpTests
         finally
         {
             await chorus.StopAsync();
-            SqliteConnection.ClearPool(new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = db.DbPath, Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
-            }.ToString()));
             Directory.Delete(directory, recursive: true);
         }
 

@@ -140,14 +140,21 @@ public partial class App : System.Windows.Application
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "ChorusCode", "data")
                 : _dataDir;
-            var logPath = Path.Combine(logDir, "desktop.log");
-            Directory.CreateDirectory(logDir);
-            try { File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] ERROR: {ex}\n"); } catch { }
-            System.Windows.MessageBox.Show(
-                $"ChorusCode 启动失败：\n{ex.Message}",
-                "ChorusCode 启动错误",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            try
+            {
+                Directory.CreateDirectory(logDir);
+                File.AppendAllText(Path.Combine(logDir, "desktop.log"), $"[{DateTimeOffset.Now:O}] ERROR: {ex}\n");
+            }
+            catch { }
+            try
+            {
+                System.Windows.MessageBox.Show(
+                    $"ChorusCode 启动失败：\n{ex.Message}",
+                    "ChorusCode 启动错误",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+            }
+            catch { }
             Shutdown(1);
         }
     }
@@ -169,8 +176,8 @@ public partial class App : System.Windows.Application
         }
 
         var menu = new WinForms.ContextMenuStrip();
-        var itemShow = new WinForms.ToolStripMenuItem("显示 ChorusCode", null, (_, _) =>
-            Dispatcher.Invoke(() => _mainWindow?.RestoreFromTray()));
+        void RestoreMainWindow() => Dispatcher.Invoke(() => _mainWindow?.RestoreFromTray());
+        var itemShow = new WinForms.ToolStripMenuItem("显示 ChorusCode", null, (_, _) => RestoreMainWindow());
         itemShow.Font = new System.Drawing.Font(itemShow.Font, System.Drawing.FontStyle.Bold);
 
         var itemSettings = new WinForms.ToolStripMenuItem("打开设置...", null, (_, _) =>
@@ -196,11 +203,10 @@ public partial class App : System.Windows.Application
         {
             if (args.Button == WinForms.MouseButtons.Left)
             {
-                Dispatcher.Invoke(() => _mainWindow?.RestoreFromTray());
+                RestoreMainWindow();
             }
         };
-        _notifyIcon.DoubleClick += (_, _) =>
-            Dispatcher.Invoke(() => _mainWindow?.RestoreFromTray());
+        _notifyIcon.DoubleClick += (_, _) => RestoreMainWindow();
         _notifyIcon.BalloonTipClicked += (_, _) =>
             Dispatcher.Invoke(() => _mainWindow?.JumpToConversationInUi(_lastNotifiedConversationId));
     }
@@ -282,61 +288,47 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        try
-        {
-            _shutdownEvent?.Set();
-        }
-        catch
-        {
-            // Ignore shutdown signal errors
-        }
+        TryCleanup(() => _shutdownEvent?.Set());
+        TryCleanup(() => _notifyIcon?.Dispose());
+        _notifyIcon = null;
 
-        if (_notifyIcon is not null)
+        var app = _webApp;
+        _webApp = null;
+        if (app is not null)
         {
-            try
+            TryCleanup(() => app.Services.GetService<GroupChatOrchestrator>()?.StopAll());
+            TryCleanup(() => app.Services.GetService<AcpAgentDriver>()?.Dispose());
+            TryCleanup(() => Task.Run(async () =>
             {
-                _notifyIcon.Visible = false;
-                _notifyIcon.Dispose();
-            }
-            catch
-            {
-                // Best-effort tray cleanup
-            }
-            _notifyIcon = null;
-        }
-
-        if (_webApp is not null)
-        {
-            try
-            {
-                _webApp.Services.GetService<GroupChatOrchestrator>()?.StopAll();
-                _webApp.Services.GetService<AcpAgentDriver>()?.Dispose();
-                var app = _webApp;
-                _webApp = null;
-                Task.Run(async () =>
+                try
                 {
                     using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(800));
-                    await app.StopAsync(cts.Token);
-                    await app.DisposeAsync();
-                }).Wait(1200);
-            }
-            catch
-            {
-                // Best-effort cleanup on app shutdown
-            }
+                    await app.StopAsync(cts.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // Long-lived SSE requests can outlast graceful stop.
+                    await app.DisposeAsync().ConfigureAwait(false);
+                }
+            }).Wait(1200));
         }
 
-        try { _activateEvent?.Dispose(); } catch { }
+        TryCleanup(() => _activateEvent?.Dispose());
         _activateEvent = null;
-        try { _shutdownEvent?.Dispose(); } catch { }
+        TryCleanup(() => _shutdownEvent?.Dispose());
         _shutdownEvent = null;
         if (_singleInstanceMutex is not null)
         {
-            try { _singleInstanceMutex.ReleaseMutex(); } catch { }
-            try { _singleInstanceMutex.Dispose(); } catch { }
+            TryCleanup(_singleInstanceMutex.ReleaseMutex);
+            TryCleanup(_singleInstanceMutex.Dispose);
             _singleInstanceMutex = null;
         }
         base.OnExit(e);
+    }
+
+    private static void TryCleanup(Action action)
+    {
+        try { action(); } catch { }
     }
 
     private sealed class DesktopHostBridge(App app) : IDesktopHostBridge
@@ -363,7 +355,7 @@ public partial class App : System.Windows.Application
             app.Dispatcher.Invoke(() => app._mainWindow?.HideToTray());
 
         public void QuitApplication() =>
-            app.Dispatcher.Invoke(() => app._mainWindow?.ForceExit());
+            app.Dispatcher.BeginInvoke(() => app._mainWindow?.ForceExit());
 
         public void StartWindowDrag() =>
             app.Dispatcher.Invoke(() => app._mainWindow?.StartNativeDrag());

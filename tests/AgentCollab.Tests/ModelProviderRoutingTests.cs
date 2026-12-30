@@ -6,7 +6,6 @@ using AgentCollab.Server.Drivers;
 using AgentCollab.Server.Models;
 using AgentCollab.Server.Orchestration;
 using AgentCollab.Server.Storage;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AgentCollab.Tests;
@@ -258,10 +257,6 @@ public sealed class ModelProviderRoutingTests
         finally
         {
             await app.StopAsync();
-            SqliteConnection.ClearPool(new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = db.DbPath, Mode = SqliteOpenMode.ReadWriteCreate, Cache = SqliteCacheMode.Shared
-            }.ToString()));
             Directory.Delete(dir, recursive: true);
         }
     }

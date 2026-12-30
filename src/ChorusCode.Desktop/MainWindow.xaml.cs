@@ -26,6 +26,9 @@ public partial class MainWindow : Window
     private bool _webViewInitializing;
     private bool _webViewEventsConfigured;
     private bool _forceExit;
+    private bool _isClosing;
+    private bool _isClosed;
+    private bool Exiting => _forceExit || _isClosing || _isClosed;
     private bool _trayTipShown;
     private HwndSource? _hwndSource;
 
@@ -172,8 +175,11 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosed = true;
+        _webViewReady = false;
         _hwndSource?.RemoveHook(WndProc);
         _hwndSource = null;
+        try { WebView?.Dispose(); } catch { }
         base.OnClosed(e);
     }
 
@@ -293,7 +299,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task InitializeWebViewEnvironmentAsync(string logPath)
+    private async Task<bool> EnsureWebViewAsync(string folder)
+    {
+        var env = await _createWebViewEnvironment(folder);
+        if (Exiting) return false;
+        await WebView.EnsureCoreWebView2Async(env);
+        return true;
+    }
+
+    private async Task<bool> InitializeWebViewEnvironmentAsync(string logPath)
     {
         CleanupStaleFallbackWebViewFolders();
         var primaryFolder = Path.Combine(_dataDir, "webview2");
@@ -301,9 +315,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var env = await _createWebViewEnvironment(primaryFolder);
-            await WebView.EnsureCoreWebView2Async(env);
-            return;
+            return await EnsureWebViewAsync(primaryFolder);
         }
         catch (COMException ex) when (ex.HResult == HrErrorBusy)
         {
@@ -311,19 +323,17 @@ public partial class MainWindow : Window
         }
 
         await Task.Delay(450);
+        if (Exiting) return false;
         try
         {
-            var envRetry = await _createWebViewEnvironment(primaryFolder);
-            await WebView.EnsureCoreWebView2Async(envRetry);
-            return;
+            return await EnsureWebViewAsync(primaryFolder);
         }
         catch (COMException ex) when (ex.HResult == HrErrorBusy)
         {
             var fallbackFolder = Path.Combine(_dataDir, $"webview2-p{Environment.ProcessId}");
             Directory.CreateDirectory(fallbackFolder);
             TryAppendLog(logPath, $"[{DateTimeOffset.Now:O}] WebView2 primary folder still busy (0x800700AA), falling back to {fallbackFolder}\n");
-            var fallbackEnv = await _createWebViewEnvironment(fallbackFolder);
-            await WebView.EnsureCoreWebView2Async(fallbackEnv);
+            return await EnsureWebViewAsync(fallbackFolder);
         }
     }
 
@@ -354,14 +364,14 @@ public partial class MainWindow : Window
 
     private async Task TryInitializeWebViewAsync()
     {
-        if (_webViewInitializing) return;
+        if (_webViewInitializing || _webViewReady || Exiting) return;
         _webViewInitializing = true;
         RetryWebViewButton.IsEnabled = false;
         WebViewFailurePanel.Visibility = Visibility.Collapsed;
         var logPath = Path.Combine(_dataDir, "desktop.log");
         try
         {
-            await InitializeWebViewEnvironmentAsync(logPath);
+            if (!await InitializeWebViewEnvironmentAsync(logPath) || Exiting) return;
             WebView.CoreWebView2.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
             TryAppendLog(logPath, $"[{DateTimeOffset.Now:O}] WebView2 initialized\n");
             var core = WebView.CoreWebView2;
@@ -403,6 +413,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             _webViewReady = false;
+            if (Exiting) return;
             TryAppendLog(logPath, $"[{DateTimeOffset.Now:O}] WebView2 ERROR: {ex}\n");
             RecreateFailedWebView();
             WebViewFailureText.Text =
@@ -412,9 +423,12 @@ public partial class MainWindow : Window
         finally
         {
             _webViewInitializing = false;
-            RetryWebViewButton.IsEnabled = true;
-            if (WebViewFailurePanel.Visibility == Visibility.Visible)
-                RetryWebViewButton.Focus();
+            if (!Exiting)
+            {
+                RetryWebViewButton.IsEnabled = true;
+                if (WebViewFailurePanel.Visibility == Visibility.Visible)
+                    RetryWebViewButton.Focus();
+            }
         }
     }
 
@@ -459,9 +473,8 @@ public partial class MainWindow : Window
 
     private void NotifyWindowState()
     {
-        if (!_webViewReady || WebView.CoreWebView2 is null) return;
         var isMax = WindowState == WindowState.Maximized ? "true" : "false";
-        _ = WebView.CoreWebView2.ExecuteScriptAsync($"window.__chorusWindowState && window.__chorusWindowState({isMax})");
+        ExecuteWebScript($"window.__chorusWindowState && window.__chorusWindowState({isMax})");
     }
 
     public void StartNativeDrag()
@@ -482,14 +495,30 @@ public partial class MainWindow : Window
 
     public string HandleUserCloseRequest()
     {
+        return HandleCloseRequest(fromWindowClosing: false) ?? "exiting";
+    }
+
+    private string? HandleCloseRequest(bool fromWindowClosing)
+    {
+        if (fromWindowClosing)
+        {
+            if (_forceExit || !_webViewReady) return null;
+        }
+        else if (Exiting)
+        {
+            return "exiting";
+        }
+
         var action = CloseActions.Normalize(_getSettings().CloseAction);
         switch (action)
         {
             case CloseActions.Minimize:
                 HideToTray();
                 return "minimized";
+            case CloseActions.Exit when fromWindowClosing:
+                return null;
             case CloseActions.Exit:
-                ForceExit();
+                _ = Dispatcher.BeginInvoke(ForceExit);
                 return "exiting";
             default:
                 RestoreFromTray();
@@ -500,6 +529,7 @@ public partial class MainWindow : Window
 
     public void HideToTray()
     {
+        if (Exiting) return;
         Hide();
         var showTip = !_trayTipShown && _getSettings().ShowTrayNotifications;
         if (showTip)
@@ -511,6 +541,7 @@ public partial class MainWindow : Window
 
     public void RestoreFromTray()
     {
+        if (Exiting) return;
         if (!IsVisible)
         {
             Show();
@@ -528,72 +559,61 @@ public partial class MainWindow : Window
     public void OpenSettingsInUi()
     {
         RestoreFromTray();
-        if (_webViewReady && WebView.CoreWebView2 is not null)
-        {
-            _ = WebView.CoreWebView2.ExecuteScriptAsync("window.__chorusOpenSettings && window.__chorusOpenSettings()");
-        }
+        ExecuteWebScript("window.__chorusOpenSettings && window.__chorusOpenSettings()");
     }
 
     public void JumpToConversationInUi(string? conversationId)
     {
         RestoreFromTray();
-        if (_webViewReady && WebView.CoreWebView2 is not null && !string.IsNullOrWhiteSpace(conversationId))
+        if (!string.IsNullOrWhiteSpace(conversationId))
         {
             var encoded = JsonSerializer.Serialize(conversationId);
-            _ = WebView.CoreWebView2.ExecuteScriptAsync($"window.__chorusJumpConversation && window.__chorusJumpConversation({encoded})");
+            ExecuteWebScript($"window.__chorusJumpConversation && window.__chorusJumpConversation({encoded})");
         }
     }
 
     public void PromptCloseInUi()
     {
-        if (_webViewReady && WebView.CoreWebView2 is not null)
-        {
-            _ = WebView.CoreWebView2.ExecuteScriptAsync("window.__chorusRequestClosePrompt && window.__chorusRequestClosePrompt()");
-        }
+        ExecuteWebScript("window.__chorusRequestClosePrompt && window.__chorusRequestClosePrompt()");
+    }
+
+    private void ExecuteWebScript(string script)
+    {
+        if (_webViewReady && !Exiting && WebView.CoreWebView2 is { } core)
+            _ = core.ExecuteScriptAsync(script);
     }
 
     public void ForceExit()
     {
+        if (Exiting) return;
         _forceExit = true;
-        Close();
+        try { Close(); }
+        catch (Exception ex)
+        {
+            _isClosing = _forceExit = false;
+            TryAppendLog(Path.Combine(_dataDir, "desktop.log"), $"[{DateTimeOffset.Now:O}] Close failed: {ex.Message}\n");
+        }
     }
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        var logPath = Path.Combine(_dataDir, "desktop.log");
-
-        if (!_forceExit && _webViewReady)
+        if (HandleCloseRequest(fromWindowClosing: true) is { } result)
         {
-            var action = CloseActions.Normalize(_getSettings().CloseAction);
-            if (action == CloseActions.Minimize)
-            {
-                e.Cancel = true;
-                try { File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] Minimized to tray\n"); } catch { }
-                HideToTray();
-                base.OnClosing(e);
-                return;
-            }
-
-            if (action == CloseActions.Ask)
-            {
-                e.Cancel = true;
-                RestoreFromTray();
-                PromptCloseInUi();
-                base.OnClosing(e);
-                return;
-            }
+            e.Cancel = true;
+            if (result == "minimized")
+                TryAppendLog(Path.Combine(_dataDir, "desktop.log"), $"[{DateTimeOffset.Now:O}] Minimized to tray\n");
+            base.OnClosing(e);
+            return;
         }
 
-        try { File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] MainWindow OnClosing (exiting)\n"); } catch { }
-        try
-        {
-            _webViewReady = false;
-            WebView?.Dispose();
-        }
-        catch
-        {
-            // Ignore disposal races on shutdown
-        }
+        if (_isClosing) return;
+        _isClosing = true;
+        TryAppendLog(Path.Combine(_dataDir, "desktop.log"), $"[{DateTimeOffset.Now:O}] MainWindow OnClosing (exiting)\n");
         base.OnClosing(e);
+        if (e.Cancel)
+        {
+            _isClosing = false;
+            _forceExit = false;
+        }
     }
 }

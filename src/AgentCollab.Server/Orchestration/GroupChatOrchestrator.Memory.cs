@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -33,9 +33,6 @@ public sealed record TransferMemory(
 
 public sealed partial class GroupChatOrchestrator
 {
-    private const string MemoryClearBoundary = "新会话上下文";
-    private const string MemoryCompactBoundary = "上下文压缩 (/compact)";
-
     private sealed record MemoryBudget(
         bool Compact,
         int SummaryChars,
@@ -86,24 +83,36 @@ public sealed partial class GroupChatOrchestrator
         MaxToolNotes: 1, MaxQueryHits: 2, SummaryLineChars: 72,
         MaxChangedFiles: 4, MaxNewFiles: 2);
 
-    private static readonly string[] RequirementKeywords =
-    [
+    private sealed class Keywords(params string[] words)
+    {
+        private readonly SearchValues<string> _all = SearchValues.Create(words, StringComparison.OrdinalIgnoreCase);
+        private readonly SearchValues<string> _ascii = SearchValues.Create(
+            words.Where(w => Ascii.IsValid(w)).ToArray(), StringComparison.OrdinalIgnoreCase);
+
+        public int Find(string text) => text.AsSpan().IndexOfAny(Ascii.IsValid(text) ? _ascii : _all);
+
+        public int Count(string text)
+        {
+            if (Find(text) < 0) return 0;
+            var hits = 0;
+            foreach (var word in words)
+                if (text.Contains(word, StringComparison.OrdinalIgnoreCase)) hits++;
+            return hits;
+        }
+    }
+
+    private static readonly Keywords RequirementKeywords = new(
         "必须", "不要", "不能", "禁止", "务必", "要求", "需要", "采用", "使用", "改用", "保留", "删除", "只能", "确保",
         "修复", "实现", "支持", "should", "must", "never", "don't", "do not", "require", "need", "keep", "only", "fix",
-        "implement", "ensure"
-    ];
+        "implement", "ensure");
 
-    private static readonly string[] DecisionKeywords =
-    [
+    private static readonly Keywords DecisionKeywords = new(
         "决定", "确认", "确定", "采用", "选定", "结论", "最终", "方案", "拍板", "按这个", "就这么", "同意",
-        "decided", "confirmed", "agreed", "final", "chosen", "conclusion"
-    ];
+        "decided", "confirmed", "agreed", "final", "chosen", "conclusion");
 
-    private static readonly string[] UncertaintyKeywords =
-    [
+    private static readonly Keywords Uncertainties = new(
         "不确定", "待确认", "未确认", "待定", "待验证", "未验证", "尚未", "待办", "暂未", "未完成", "待补", "待处理",
-        "tbd", "todo", "fixme", "unclear", "uncertain", "need to confirm", "not sure", "pending"
-    ];
+        "tbd", "todo", "fixme", "unclear", "uncertain", "need to confirm", "not sure", "pending");
 
     private static readonly Regex TestCommandRegex = new(
         @"(?:^|[\s;&|\(（])(?:(?:dotnet|npm|pnpm|yarn|bun|cargo|go|mvn|mvnw|gradle|gradlew|pytest|jest|vitest|node|python|python3|deno)\b[^\r\n]{0,100}?(?:\btest\b|\btests\b|\bspec\b|\bbuild\b|测试|验证))|\b(?:pytest|jest|vitest|xunit|nunit|unittest)\b|测试",
@@ -115,7 +124,7 @@ public sealed partial class GroupChatOrchestrator
 
     /// <summary>
     /// 从已有持久化库（及工作目录只读 Git 状态）重建会话长期记忆与交接上下文。
-    /// 不调用任何模型/驱动；每次调用都重新读取，query 变化时自动得到新的检索结果；
+    /// 不调用任何模型/驱动。无检索词时仅复用版本一致的历史扫描结果。
     /// 不修改数据库中的任何消息或状态。git 失败仅降级为文字说明，不抛出。
     /// </summary>
     internal async Task<TransferMemory> BuildTransferMemoryAsync(
@@ -130,87 +139,15 @@ public sealed partial class GroupChatOrchestrator
         var budget = compact ? CompactMemoryBudget : NormalMemoryBudget;
         var upper = throughId > 0 ? throughId : long.MaxValue;
 
-        // 只读取 <= throughId 的历史（messages.id 为全局自增，beforeId 为开区间）。
-        var beforeId = throughId > 0 && throughId < long.MaxValue ? throughId + 1 : long.MaxValue;
-        var messages = _db.GetMessages(conv.Id, beforeId: beforeId);
-        if (throughId > 0)
-            messages = messages.Where(m => m.Id <= throughId).ToList();
-
-        var clearId = messages
-            .Where(m => m.SenderType == "system" && m.SenderName == MemoryClearBoundary)
-            .Select(m => m.Id)
-            .DefaultIfEmpty(0L)
-            .Max();
-        var compactId = messages
-            .Where(m => m.SenderType == "system" && m.SenderName == MemoryCompactBoundary)
-            .Select(m => m.Id)
-            .DefaultIfEmpty(0L)
-            .Max();
-        var lastBoundary = messages.LastOrDefault(IsMemoryBoundary);
-        var softFloorId = Math.Max(clearId, compactId);
-
-        // /clear 之前的历史完全隔离；/compact 之前的消息不逐条重放，但固定记忆与 query 检索仍可引用。
-        var scope = messages.Where(m => m.Id > clearId && m.Id <= upper && !IsMemoryBoundary(m)).ToList();
-        var conversational = scope.Where(m => m.SenderType != "system").ToList();
-        // Keep failure counts and tool history, but never treat a provider error as a decision or a search result.
-        var work = conversational.Where(m => m.Status != MessageStatuses.Error).ToList();
-        var preBoundaryCount = lastBoundary is null ? 0 : messages.Count(m => m.Id < lastBoundary.Id);
-
-        HashSet<long> pinIds;
-        try { pinIds = _db.GetPins(conv.Id); }
-        catch { pinIds = []; }
-        if (lastBoundary != null && NeedsDigestRefresh(lastBoundary))
-            lastBoundary.Content = BuildCompactDigest(messages.Where(m => m.Id < lastBoundary.Id).ToList(), pinIds);
-        HashSet<long> requirementIds;
-        try { requirementIds = _db.GetProjectRequirementIds(conv.Id); }
-        catch { requirementIds = []; }
-        var pinnedMessages = work.Where(m => pinIds.Contains(m.Id))
-            .OrderBy(m => requirementIds.Contains(m.Id)).ToList();
-
-        // 附件、工具调用与文件引用（覆盖整个有效历史，用于统计与摘要）。
-        var attachmentRefs = new List<(ChatMessage Message, AttachmentRef Ref)>();
-        var fileKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var toolCalls = new List<(ChatMessage Message, ToolCallEntry Entry)>();
-        foreach (var message in scope)
-        {
-            foreach (var attachment in ParseMemoryAttachments(message.AttachmentsJson))
-            {
-                attachmentRefs.Add((message, attachment));
-                var key = FirstNonEmptyText(attachment.FileName, attachment.LocalPath, attachment.Url);
-                if (key.Length > 0) fileKeys.Add(NormalizeMemoryFileKey(key));
-            }
-            foreach (var entry in ParseMemoryToolCalls(message.ToolCallsJson))
-            {
-                toolCalls.Add((message, entry));
-                foreach (var path in ExtractTouchedFiles(entry))
-                    fileKeys.Add(NormalizeMemoryFileKey(path));
-            }
-        }
-        var attachmentCount = attachmentRefs.Count;
-
-        // 相关工作目录与只读 Git 状态。
-        var gitInfo = await BuildGitMemorySectionAsync(conv, member, budget);
-        foreach (var path in gitInfo.Files)
-            fileKeys.Add(NormalizeMemoryFileKey(path));
-        var fileCount = fileKeys.Count;
-
-        // 上下文窗口：/clear 与 /compact 之后最近的原文。
-        var recentAttempts = conversational.Where(m => m.Id > softFloorId).ToList();
-        var recentWindow = recentAttempts.Where(m => m.Status != MessageStatuses.Error).ToList();
-        var recentWindowIds = recentWindow.TakeLast(budget.MaxVerbatimMessages).Select(m => m.Id).ToHashSet();
-        var recentTools = toolCalls.Where(t => t.Message.Id > softFloorId).ToList();
-
-        // 旧消息按 query 检索（不依赖旧模型，纯关键词匹配；不跨 /clear 边界）。
+        var beforeId = upper == long.MaxValue ? upper : upper + 1;
+        var gitStatus = BuildGitMemorySectionAsync(conv, member, budget);
         var normalizedQuery = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
-        var queryHits = normalizedQuery is null
-            ? new List<(ChatMessage Message, int Score)>()
-            : SearchMemoryByQuery(work, normalizedQuery);
-        var prioritizedHits = queryHits
-            .Where(hit => !recentWindowIds.Contains(hit.Message.Id) && !pinIds.Contains(hit.Message.Id))
-            .ToList();
-        if (prioritizedHits.Count == 0) prioritizedHits = queryHits.ToList();
+        var (scan, selectedRecent, matches, hits) = ReadMemory(conv.Id, beforeId, budget, normalizedQuery);
+        var clearId = scan.Reset?.Id ?? 0;
 
-        var selectedRecent = SelectRecentMemoryMessages(budget, recentWindow, pinnedMessages, prioritizedHits);
+        var gitInfo = await gitStatus;
+        var fileCount = scan.Files.Count + gitInfo.Files.Select(NormalizeMemoryFileKey)
+            .Except(scan.Files, StringComparer.OrdinalIgnoreCase).Count();
 
         List<DelegationTask> tasks;
         try { tasks = _db.GetTasks(conv.Id); }
@@ -218,90 +155,345 @@ public sealed partial class GroupChatOrchestrator
         RunProgress? runProgress;
         try { runProgress = _db.GetRunProgress(conv.Id); }
         catch { runProgress = null; }
-        if (clearId > 0)
-        {
-            var reset = messages.First(m => m.Id == clearId);
-            tasks = DateTimeOffset.TryParse(reset.CreatedAt, out var clearedAt)
-                ? tasks.Where(t => DateTimeOffset.TryParse(t.CreatedAt, out var created) && created > clearedAt).ToList()
-                : [];
-        }
+        if (scan.Reset != null) tasks.RemoveAll(t => !AppDatabase.TaskAfterClear(scan.Reset.CreatedAt, t.CreatedAt));
         if (runProgress != null && (runProgress.TriggerId <= clearId || runProgress.TriggerId > upper))
             runProgress = null;
 
-        var activeUser = recentWindow.LastOrDefault(m => m.SenderType == "user");
-        if (activeUser == null && runProgress is { Stages.Count: > 0 })
-            activeUser = work.FirstOrDefault(m => m.Id == runProgress.TriggerId && m.SenderType == "user");
+        var activeUser = scan.LastRecentUser;
+        if (activeUser == null && runProgress is { Stages.Count: > 0 } &&
+            _db.GetMessage(runProgress.TriggerId) is { SenderType: "user", Status: not MessageStatuses.Error } trigger &&
+            trigger.ConversationId == conv.Id)
+        {
+            trigger.Thinking = "";
+            trigger.BlocksJson = "[]";
+            activeUser = trigger;
+        }
         var sections = new List<string?>
         {
-            BuildMemoryHeaderSection(conv, member, budget, scope.Count, conversational, attachmentCount, fileCount,
-                throughId, lastBoundary, preBoundaryCount),
-            BuildMemoryPinnedSection(budget, pinnedMessages, requirementIds),
-            BuildMemoryRequirementSection(budget, recentWindow, pinIds),
-            BuildMemoryProgressSection(budget, scope, conversational, recentAttempts, tasks, runProgress),
-            BuildMemoryUncertaintySection(budget, recentWindow),
-            BuildMemoryToolsSection(budget, recentTools),
+            BuildMemoryHeaderSection(conv, member, budget, scan, fileCount, throughId),
+            BuildMemoryPinnedSection(budget, scan.Pinned, scan.RequirementIds),
+            BuildMemoryRequirementSection(budget, scan),
+            BuildMemoryProgressSection(budget, scan, tasks, runProgress),
+            BuildMemoryUncertaintySection(budget, scan),
+            BuildMemoryToolsSection(budget, scan),
             gitInfo.Section,
-            BuildMemoryQuerySection(budget, normalizedQuery, prioritizedHits)
+            BuildMemoryQuerySection(budget, normalizedQuery, hits)
         };
 
-        var summary = new StringBuilder();
-        foreach (var section in sections)
-        {
-            if (string.IsNullOrWhiteSpace(section)) continue;
-            if (summary.Length > 0) summary.Append("\n\n");
-            summary.Append(section);
-        }
-        var summaryText = ClampMemoryText(summary.ToString(), budget.SummaryChars);
+        var summaryText = ClampMemoryText(string.Join("\n\n", sections.Where(s => !string.IsNullOrWhiteSpace(s))), budget.SummaryChars);
 
-        return new TransferMemory(summaryText, scope.Count, fileCount, attachmentCount, selectedRecent)
+        return new TransferMemory(summaryText, scan.ScopeCount, fileCount, scan.AttachmentCount, selectedRecent)
         {
             LatestUser = activeUser,
-            Matches = queryHits.Take(10).Select(h => CloneForTransfer(h.Message, budget)).ToList()
+            Matches = matches
         };
+    }
+
+    // Keep counters and a bounded tail of tools instead of retaining every decoded output.
+    private sealed class MemoryScan
+    {
+        public ChatMessage? Reset;
+        public ChatMessage? Boundary;
+        public int PreBoundaryCount;
+        public required HashSet<long> RequirementIds;
+        public HashSet<string> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public List<(ChatMessage Message, int Score)> Requirements { get; } = [];
+        public List<(ChatMessage Message, int Score)> Decisions { get; } = [];
+        public List<string> Unresolved { get; } = [];
+        public int ScopeCount;
+        public int UserCount;
+        public int AgentCount;
+        public int AttachmentCount;
+        public ChatMessage? LastScope;
+        public ChatMessage? LastRecentUser;
+        public int CancelledCount;
+        public int ErrorCount;
+        public int StreamingCount;
+        public ChatMessage? LastCancelled;
+        public ChatMessage? LastError;
+        public ChatMessage? LastStreaming;
+        public List<ChatMessage> RecentWindow { get; } = [];
+        public List<ChatMessage> Pinned { get; } = [];
+        public int ToolCount;
+        public Dictionary<string, int> ToolNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public int TestToolCount;
+        public long LastTestMessageId;
+        public ToolCallEntry? LastTestTool;
+        public List<(long MessageId, ToolCallEntry Entry)> LastTools { get; } = [];
+
+        public long RetainedChars =>
+            Files.Sum(path => (long)path.Length) + ToolNames.Keys.Sum(name => (long)name.Length) +
+            LastTools.Sum(t => ToolSize(t.Entry)) + ToolSize(LastTestTool) +
+            RecentWindow.Concat(Pinned).Concat(Requirements.Select(t => t.Message)).Concat(Decisions.Select(t => t.Message))
+                .Concat([Reset, Boundary, LastScope, LastRecentUser, LastCancelled, LastError, LastStreaming])
+                .Sum(m => m == null ? 0L : (long)m.Content.Length + m.AttachmentsJson.Length + m.ToolCallsJson.Length);
+
+        private static long ToolSize(ToolCallEntry? entry) =>
+            (long)(entry?.Input?.Length ?? 0) + (entry?.Output?.Length ?? 0);
+
+        public void IncludeOlder(MemoryScan older, MemoryBudget budget)
+        {
+            ScopeCount += older.ScopeCount;
+            UserCount += older.UserCount;
+            AgentCount += older.AgentCount;
+            AttachmentCount += older.AttachmentCount;
+            LastScope ??= older.LastScope;
+            Reset ??= older.Reset;
+            Files.UnionWith(older.Files);
+            Pinned.AddRange(older.Pinned);
+            // A newer compact boundary still allows pins and file counts, but stops ordinary replay.
+            if (Boundary != null) return;
+            Boundary = older.Boundary;
+            LastRecentUser ??= older.LastRecentUser;
+            CancelledCount += older.CancelledCount;
+            LastCancelled ??= older.LastCancelled;
+            ErrorCount += older.ErrorCount;
+            LastError ??= older.LastError;
+            StreamingCount += older.StreamingCount;
+            LastStreaming ??= older.LastStreaming;
+            if (RecentWindow.Count < budget.MaxVerbatimMessages)
+                RecentWindow.AddRange(older.RecentWindow.Take(budget.MaxVerbatimMessages - RecentWindow.Count));
+            if (Unresolved.Count < budget.MaxUncertainties)
+                Unresolved.AddRange(older.Unresolved.Take(budget.MaxUncertainties - Unresolved.Count));
+            foreach (var (message, score) in older.Requirements)
+                KeepTop(Requirements, message, score, budget.MaxRequirements);
+            foreach (var (message, score) in older.Decisions)
+                KeepTop(Decisions, message, score, budget.MaxDecisions);
+            ToolCount += older.ToolCount;
+            TestToolCount += older.TestToolCount;
+            if (LastTestTool == null) (LastTestMessageId, LastTestTool) = (older.LastTestMessageId, older.LastTestTool);
+            if (LastTools.Count < budget.MaxToolNotes)
+                LastTools.InsertRange(0, older.LastTools.TakeLast(budget.MaxToolNotes - LastTools.Count));
+            foreach (var (name, count) in older.ToolNames)
+                ToolNames[name] = ToolNames.GetValueOrDefault(name) + count;
+        }
+
+        public void AddFiles(string? input)
+        {
+            foreach (var path in ExtractInputPaths(input)) Files.Add(NormalizeMemoryFileKey(path));
+        }
+
+        public void AddRecentTool(int maxNotes, long messageId, ToolCallEntry entry)
+        {
+            ToolCount++;
+            var name = MemoryToolName(entry);
+            ToolNames.TryGetValue(name, out var count);
+            ToolNames[name] = count + 1;
+            if (IsMemoryTestCall(entry))
+            {
+                TestToolCount++;
+                if (LastTestTool == null) (LastTestMessageId, LastTestTool) = (messageId, entry);
+            }
+            if (LastTools.Count < maxNotes) LastTools.Insert(0, (messageId, entry));
+        }
+    }
+
+    // Used when tool Output strings are not needed (pre-boundary file extraction and condensed clones).
+    private sealed class ToolDigestEntry
+    {
+        public string? Id { get; set; }
+        public string? Name { get; set; }
+        public string? Input { get; set; }
+        public string? Status { get; set; }
+        public bool IsError { get; set; }
+    }
+
+    private sealed record HistoryBlock(long Version, long Before, bool HasNewerUser, MemoryScan Result, long Chars);
+    private sealed record HistoryScan(string Room, bool Compact, HashSet<long> Pins,
+        Dictionary<long, HistoryBlock> Blocks);
+    private readonly HistoryScan?[] _historyScans = new HistoryScan?[4];
+
+    // Never mutate a published block. Readers may merge the same immutable parts concurrently.
+    private MemoryScan ReadBlocks(AppDatabase.HistorySnapshot history, string room, long before, MemoryBudget budget,
+        HashSet<long> pins, HashSet<long> requirements, long first, long[] versions, SearchBuffer? search)
+    {
+        ref var slot = ref _historyScans[(uint)room.GetHashCode() % _historyScans.Length];
+        var previous = Volatile.Read(ref slot);
+        if (previous?.Room != room || previous.Compact != budget.Compact || !previous.Pins.SetEquals(pins))
+            previous = null;
+        if (versions.Length <= 1 || pins.Count > 32)
+        {
+            if (previous != null) Volatile.Write(ref slot, null);
+            return ScanTransferHistory(budget, history.Range(0, before), pins, requirements, search);
+        }
+
+        // A cold preview already reads every row. If any blocks can be reused, read the
+        // lightweight search projection separately to avoid publishing a partial corpus.
+        if (previous != null && search != null)
+        {
+            search.NeedsText = true;
+            search = null;
+        }
+        var scan = new MemoryScan { RequirementIds = requirements };
+        var blocks = new Dictionary<long, HistoryBlock>(versions.Length);
+        long remaining = 2_000_000;
+        for (int i = versions.Length - 1; i >= 0 && scan.Reset == null; i--)
+        {
+            var bucket = first + i;
+            var lower = bucket << 7;
+            var upper = BlockEnd(lower, before);
+            var hasUser = scan.LastRecentUser != null;
+            var block = previous?.Blocks.GetValueOrDefault(bucket);
+            if (block == null || block.Version != versions[i] || block.Before != upper || block.HasNewerUser != hasUser)
+            {
+                var messages = history.Range(Math.Max(0, lower - 1), upper);
+                var part = ScanTransferHistory(budget, messages, pins, requirements, search, hasUser);
+                block = new(versions[i], upper, hasUser, part, part.RetainedChars);
+            }
+            if (block.Chars <= remaining && block.Result.Files.Count <= 256 && block.Result.ToolNames.Count <= 128)
+            {
+                blocks[bucket] = block;
+                remaining -= block.Chars;
+            }
+            scan.IncludeOlder(block.Result, budget);
+        }
+        Volatile.Write(ref slot, new HistoryScan(room, budget.Compact, pins, blocks));
+        return scan;
+    }
+
+    private sealed record SelectedMemory(MemoryScan Scan, List<ChatMessage> Recent,
+        List<ChatMessage> Matches, List<ChatMessage> Hits);
+
+    private SelectedMemory ReadMemory(string room, long before, MemoryBudget budget, string? query) =>
+        _db.ReadHistorySnapshot(room, history =>
+        {
+            var (pins, requirements) = history.Pins();
+            var (first, versions) = history.Blocks(before);
+            var search = query == null ? null : new SearchBuffer(query, first, versions);
+            var scan = ReadBlocks(history, room, before, budget, pins, requirements, first, versions, search);
+            var ids = search == null ? null : RankHistory(history, room, scan.Reset?.Id ?? 0, before, first, versions, query!, search);
+            if (scan.Boundary is { } boundary)
+            {
+                scan.PreBoundaryCount = history.CountBefore(boundary.Id);
+                if (NeedsDigestRefresh(boundary))
+                {
+                    scan.Boundary = boundary.Copy();
+                    scan.Boundary.Content = BuildCompactDigest(history, boundary.Id);
+                }
+            }
+            scan.RecentWindow.Reverse();
+            scan.Pinned.Sort((a, b) => requirements.Contains(a.Id) == requirements.Contains(b.Id)
+                ? a.Id.CompareTo(b.Id) : requirements.Contains(a.Id) ? 1 : -1);
+            scan.Requirements.Sort(static (a, b) => a.Message.Id.CompareTo(b.Message.Id));
+            scan.Decisions.Sort(static (a, b) => a.Message.Id.CompareTo(b.Message.Id));
+            var selected = SelectRecentMemoryMessages(budget, scan, history, ids);
+            scan.LastRecentUser = scan.LastRecentUser?.Copy();
+            history.LoadDetails(selected.Recent, scan.LastRecentUser);
+            return selected;
+        });
+
+    private static MemoryScan ScanTransferHistory(MemoryBudget budget, IEnumerable<ChatMessage> messages,
+        HashSet<long> pins, HashSet<long> requirements, SearchBuffer? search, bool hasNewerUser = false)
+    {
+        var scan = new MemoryScan { RequirementIds = requirements };
+        foreach (var message in messages)
+        {
+            if (IsMemoryBoundary(message))
+            {
+                scan.Boundary ??= message;
+                if (message.SenderName == MemoryBoundary.Clear) scan.Reset = message;
+                continue;
+            }
+
+            scan.ScopeCount++;
+            scan.LastScope ??= message;
+            foreach (var attachment in ReadHistoryItems<AttachmentRef>(message.AttachmentsJson))
+            {
+                scan.AttachmentCount++;
+                var key = FirstNonEmptyText(attachment.FileName, attachment.LocalPath, attachment.Url);
+                if (key.Length > 0) scan.Files.Add(NormalizeMemoryFileKey(key));
+            }
+
+            if (message.ToolCallsJson != "[]")
+            {
+                if (scan.Boundary == null)
+                {
+                    var tools = ReadHistoryItems<ToolCallEntry>(message.ToolCallsJson);
+                    for (int i = tools.Count - 1; i >= 0; i--)
+                    {
+                        scan.AddFiles(tools[i].Input);
+                        scan.AddRecentTool(budget.MaxToolNotes, message.Id, tools[i]);
+                    }
+                }
+                else
+                    foreach (var tool in ReadHistoryItems<ToolDigestEntry>(message.ToolCallsJson)) scan.AddFiles(tool.Input);
+            }
+
+            if (message.SenderType == "user") scan.UserCount++;
+            else if (message.SenderType == "agent") scan.AgentCount++;
+            else if (message.SenderType == "system") continue;
+
+            if (message.Status == MessageStatuses.Error)
+            {
+                if (scan.Boundary == null) { scan.ErrorCount++; scan.LastError ??= message; }
+                continue;
+            }
+            search?.Capture(message.Id, message.Content);
+            var pinned = pins.Contains(message.Id);
+            if (pinned) scan.Pinned.Add(message);
+            if (scan.Boundary != null) continue;
+            if (message.Status == MessageStatuses.Cancelled) { scan.CancelledCount++; scan.LastCancelled ??= message; }
+            if (message.Status == MessageStatuses.Streaming) { scan.StreamingCount++; scan.LastStreaming ??= message; }
+            if (scan.RecentWindow.Count < budget.MaxVerbatimMessages) scan.RecentWindow.Add(message);
+            if (message.SenderType == "user") scan.LastRecentUser ??= message;
+            if (scan.Unresolved.Count < budget.MaxUncertainties &&
+                ExtractUncertaintyMemoryExcerpt(message.Content, budget.Compact ? 44 : 96) is { } excerpt)
+                scan.Unresolved.Add($"- #{message.Id} {ClampMemoryText(MemorySenderLabel(message), 16)}：{excerpt}");
+            if (pinned) continue;
+            if (message.SenderType == "user")
+                KeepTop(scan.Requirements, message, ScoreMemoryRequirement(message, hasNewerUser ? 0 : scan.LastRecentUser!.Id), budget.MaxRequirements);
+            else if (message.SenderType == "agent" && DecisionKeywords.Count(message.Content) is > 0 and var score)
+                KeepTop(scan.Decisions, message, score, budget.MaxDecisions);
+        }
+        return scan;
     }
 
     private static bool IsMemoryBoundary(ChatMessage message) =>
         message.SenderType == "system" &&
-        message.SenderName is MemoryClearBoundary or MemoryCompactBoundary;
+        message.SenderName is MemoryBoundary.Clear or MemoryBoundary.Compact;
 
-    private static string BuildCompactDigest(List<ChatMessage> messages, HashSet<long> pins)
+    private string BuildCompactDigest(string room, long beforeId) =>
+        _db.ReadHistorySnapshot(room, history => BuildCompactDigest(history, beforeId));
+
+    private static IEnumerable<(string SenderName, string Text)> SummaryExcerpts(
+        AppDatabase.HistorySnapshot history, long beforeId, bool? pinned, int count) =>
+        history.DigestCandidates(beforeId, pinned)
+            .Select(m => (m.SenderName, Text: ContentForContext(m)))
+            .Where(m => !string.IsNullOrWhiteSpace(m.Text))
+            .Take(count).Reverse();
+
+    private static string BuildCompactDigest(AppDatabase.HistorySnapshot history, long beforeId)
     {
-        var lastReset = messages.FindLastIndex(m => m.SenderType == "system" && m.SenderName == MemoryClearBoundary);
-        var relevant = messages.Skip(lastReset + 1).Where(m => m.SenderType != "system")
-            .Select(m => (m.Id, m.SenderName, Text: ContentForContext(m)))
-            .Where(m => !string.IsNullOrWhiteSpace(m.Text)).ToList();
-        var lines = relevant.Where(m => pins.Contains(m.Id)).TakeLast(NormalMemoryBudget.MaxPins)
-            .Select(m => $"- 固定 · **{m.SenderName}**: {ClampMemoryText(m.Text, 600)}")
-            .Concat(relevant.Where(m => !pins.Contains(m.Id)).TakeLast(6)
-                .Select(m => $"- **{m.SenderName}**: {ClampMemoryText(m.Text, 160)}"));
+        IEnumerable<string> Excerpts(bool pinned, int count, int chars) =>
+            SummaryExcerpts(history, beforeId, pinned, count)
+                .Select(m => $"- {(pinned ? "固定 · " : "")}**{m.SenderName}**: {ClampMemoryText(m.Text, chars)}");
+        var lines = Excerpts(true, NormalMemoryBudget.MaxPins, 600).Concat(Excerpts(false, 6, 160));
         var digest = JoinMemoryLines(lines, NormalMemoryBudget.SummaryChars);
         return digest.Length == 0 ? "上下文已压缩。" : "**上下文已压缩**（下一轮将用以下摘要启动新会话）\n" + digest;
     }
 
     private static bool NeedsDigestRefresh(ChatMessage boundary) =>
-        boundary is { SenderName: MemoryCompactBoundary } &&
+        boundary is { SenderName: MemoryBoundary.Compact } &&
         boundary.Content.StartsWith("**上下文已压缩摘要**", StringComparison.Ordinal) &&
         (boundary.Content.Contains("API Error:", StringComparison.OrdinalIgnoreCase) ||
          boundary.Content.Contains("[错误]") || boundary.Content.Contains("内容太长"));
 
     private void RestoreCompactContext(List<ChatMessage> messages, RunProgress? progress, long parentId)
     {
-        if (messages.FirstOrDefault(IsMemoryBoundary) is not { SenderName: MemoryCompactBoundary } boundary) return;
+        if (messages.FirstOrDefault(IsMemoryBoundary) is not { SenderName: MemoryBoundary.Compact } boundary) return;
         var triggerId = progress is { Stages.Count: > 0 } ? progress.TriggerId : 0;
         var resuming = triggerId > 0 && triggerId < boundary.Id;
         var refresh = NeedsDigestRefresh(boundary);
         if (!refresh && !resuming) return;
 
         // Rebuild legacy summaries on detached rows only. Explicitly resumed work can predate /compact but never /clear.
-        var prior = _db.GetMessages(boundary.ConversationId, beforeId: boundary.Id);
-        if (refresh) boundary.Content = BuildCompactDigest(prior, _db.GetPins(boundary.ConversationId));
-        if (!resuming) return;
-        var reset = prior.FindLastIndex(m => m.SenderType == "system" && m.SenderName == MemoryClearBoundary);
-        var task = prior.Skip(reset + 1).FirstOrDefault(m => m.Id == triggerId && m.SenderType == "user");
-        if (task == null) return;
+        var room = boundary.ConversationId;
+        if (refresh) boundary.Content = BuildCompactDigest(room, boundary.Id);
+        if (!resuming || _db.GetRunTrigger(room, triggerId, parentId) is not { } task) return;
         messages.Add(task);
-        var parent = prior.FirstOrDefault(m => m.Id == parentId && m.Id > task.Id && m.SenderType == "agent");
-        if (parent != null) messages.Add(parent);
+        if (parentId > task.Id && parentId < boundary.Id &&
+            _db.GetMessage(parentId) is { SenderType: "agent" } parent && parent.ConversationId == room)
+            messages.Add(parent);
         messages.Sort((a, b) => a.Id.CompareTo(b.Id));
     }
 
@@ -329,37 +521,34 @@ public sealed partial class GroupChatOrchestrator
 
     // ---- 消息选择（近期原文 + 固定记忆 + query 相关历史） ----
 
-    private static List<ChatMessage> SelectRecentMemoryMessages(
-        MemoryBudget budget,
-        List<ChatMessage> recentWindow,
-        List<ChatMessage> pinnedMessages,
-        List<(ChatMessage Message, int Score)> prioritizedHits)
+    private static SelectedMemory SelectRecentMemoryMessages(MemoryBudget budget, MemoryScan scan,
+        AppDatabase.HistorySnapshot history, IEnumerable<long>? ids)
     {
-        var chosen = new SortedDictionary<long, ChatMessage>();
+        var result = new SelectedMemory(scan, [], [], []);
+        var chosen = result.Recent;
+        var verbatim = scan.RecentWindow;
+        var pinnedMessages = scan.Pinned;
         var usedChars = 0;
-
-        int Footprint(ChatMessage m) =>
-            m.Content.Length + m.AttachmentsJson.Length + m.ToolCallsJson.Length + m.SenderName.Length + 24;
 
         bool TryAdmit(ChatMessage source)
         {
-            if (chosen.ContainsKey(source.Id)) return true;
-            if (chosen.Count >= budget.MaxRecentMessages) return false;
+            if (ContainsMessageId(chosen, source.Id)) return true;
+            // Condensed attachments + tool JSON alone take at least 4 chars plus the 24-char envelope.
+            if (chosen.Count >= budget.MaxRecentMessages || budget.RecentChars - usedChars < 52) return false;
             var clone = CloneForTransfer(source, budget);
             var fixedCost = clone.AttachmentsJson.Length + clone.ToolCallsJson.Length + clone.SenderName.Length + 24;
             var remainingForContent = budget.RecentChars - usedChars - fixedCost;
             if (remainingForContent < 24) return false;
             if (clone.Content.Length > remainingForContent)
                 clone.Content = ClampMemoryText(clone.Content, remainingForContent);
-            var cost = Footprint(clone);
+            var cost = clone.Content.Length + fixedCost;
             if (usedChars + cost > budget.RecentChars) return false;
-            chosen[source.Id] = clone;
+            chosen.Add(clone);
             usedChars += cost;
             return true;
         }
 
         // 1) 最近原文（newest -> oldest），保持连续的最新上下文。
-        var verbatim = recentWindow.TakeLast(budget.MaxVerbatimMessages).ToList();
         for (var i = verbatim.Count - 1; i >= 0; i--)
         {
             if (!TryAdmit(verbatim[i])) break;
@@ -372,72 +561,73 @@ public sealed partial class GroupChatOrchestrator
             TryAdmit(pinnedMessages[i]);
         }
 
-        // 3) 按 query 检索到的相关历史。
-        var admittedHits = 0;
-        foreach (var (message, _) in prioritizedHits)
+        // Search results include pins and recent messages. The handoff prioritizes evidence outside both.
+        if (ids != null)
         {
-            if (admittedHits >= budget.MaxQueryHits || chosen.Count >= budget.MaxRecentMessages) break;
-            if (chosen.ContainsKey(message.Id)) continue;
-            if (TryAdmit(message)) admittedHits++;
+            var known = verbatim.Concat(pinnedMessages).Select(m => m.Id).ToHashSet();
+            var hasAdditional = ids.Any(id => !known.Contains(id));
+            var admitted = 0;
+            foreach (var message in history.RankedMessages(ids))
+            {
+                if (result.Matches.Count < 10) result.Matches.Add(CloneForTransfer(message, budget));
+                if (!hasAdditional || !known.Contains(message.Id))
+                {
+                    if (result.Hits.Count < budget.MaxQueryHits) result.Hits.Add(message);
+                    if (admitted < budget.MaxQueryHits && !ContainsMessageId(chosen, message.Id) && TryAdmit(message))
+                        admitted++;
+                }
+                if (result.Matches.Count == 10 && result.Hits.Count == budget.MaxQueryHits &&
+                    (admitted == budget.MaxQueryHits || chosen.Count == budget.MaxRecentMessages ||
+                     budget.RecentChars - usedChars < 52)) break;
+            }
         }
 
-        return chosen.Values.OrderBy(m => m.Id).ToList();
+        chosen.Sort((a, b) => a.Id.CompareTo(b.Id));
+        return result;
     }
 
-    private static ChatMessage CloneForTransfer(ChatMessage source, MemoryBudget budget) => new()
+    private static bool ContainsMessageId(List<ChatMessage> messages, long id)
     {
-        Id = source.Id,
-        ConversationId = source.ConversationId,
-        SenderType = source.SenderType,
-        SenderAgentId = source.SenderAgentId,
-        SenderMemberId = source.SenderMemberId,
-        SenderName = ClampMemoryText(source.SenderName, 48),
-        SenderColor = source.SenderColor,
-        Content = ClampMemoryText(source.Content, budget.PerMessageChars),
-        Thinking = string.Empty,
-        ToolCallsJson = CondenseMemoryToolCalls(source.ToolCallsJson, budget.MaxToolEntries, budget.ToolInputChars),
-        AttachmentsJson = CondenseMemoryAttachments(source.AttachmentsJson, budget.MaxAttachmentRefs),
-        Status = source.Status,
-        FailureKind = source.FailureKind,
-        HopDepth = source.HopDepth,
-        ParentMessageId = source.ParentMessageId,
-        DurationMs = source.DurationMs,
-        InputTokens = source.InputTokens,
-        OutputTokens = source.OutputTokens,
-        CostUsd = source.CostUsd,
-        CreatedAt = source.CreatedAt,
-        ModelUsed = source.ModelUsed
-    };
+        for (var i = 0; i < messages.Count; i++)
+            if (messages[i].Id == id) return true;
+        return false;
+    }
+
+    private static ChatMessage CloneForTransfer(ChatMessage source, MemoryBudget budget)
+    {
+        var clone = source.Copy();
+        clone.SenderName = ClampMemoryText(source.SenderName, 48);
+        clone.Content = ClampMemoryText(source.Content, budget.PerMessageChars);
+        clone.Thinking = clone.ModelRoute = string.Empty;
+        clone.BlocksJson = "[]";
+        clone.ToolCallsJson = CondenseMemoryToolCalls(source.ToolCallsJson, budget.MaxToolEntries, budget.ToolInputChars);
+        clone.AttachmentsJson = CondenseMemoryAttachments(source.AttachmentsJson, budget.MaxAttachmentRefs);
+        return clone;
+    }
 
     private static string CondenseMemoryToolCalls(string? json, int maxEntries, int inputChars)
     {
-        if (maxEntries <= 0) return "[]";
-        var entries = ParseMemoryToolCalls(json);
-        if (entries.Count == 0) return "[]";
-        var kept = entries.TakeLast(maxEntries).Select(entry => new ToolCallEntry
+        var entries = ReadHistoryItems<ToolDigestEntry>(json);
+        if (entries.Count == 0 || maxEntries <= 0) return "[]";
+        return JsonSerializer.Serialize(entries.TakeLast(maxEntries).Select(entry => new ToolCallEntry
         {
-            Id = ClampMemoryText(entry.Id ?? string.Empty, 32),
-            Name = ClampMemoryText(entry.Name ?? string.Empty, 48),
+            Id = ClampMemoryText(entry.Id, 32),
+            Name = ClampMemoryText(entry.Name, 48),
             Input = OneLineMemoryText(entry.Input, inputChars),
             Output = string.Empty,
-            Status = ClampMemoryText(entry.Status ?? string.Empty, 16),
+            Status = ClampMemoryText(entry.Status, 16),
             IsError = entry.IsError
-        }).ToList();
-        return JsonSerializer.Serialize(kept, JsonOpts);
+        }), JsonOpts);
     }
 
     private static string CondenseMemoryAttachments(string? json, int maxRefs)
     {
-        var refs = ParseMemoryAttachments(json);
+        var refs = ReadHistoryItems<AttachmentRef>(json);
         if (refs.Count == 0 || maxRefs <= 0) return "[]";
-        var kept = refs.Take(maxRefs).Select(item => new AttachmentRef(
-            ClampMemoryText(item.Id ?? string.Empty, 32),
-            ClampMemoryText(item.FileName ?? string.Empty, 80),
-            ClampMemoryText(item.LocalPath ?? string.Empty, 140),
-            ClampMemoryText(item.Url ?? string.Empty, 100),
-            ClampMemoryText(item.Kind ?? "file", 12)
-        )).ToList();
-        return JsonSerializer.Serialize(kept, JsonOpts);
+        return JsonSerializer.Serialize(refs.Take(maxRefs).Select(item => new AttachmentRef(
+            ClampMemoryText(item.Id, 32), ClampMemoryText(item.FileName, 80),
+            ClampMemoryText(item.LocalPath, 140), ClampMemoryText(item.Url, 100),
+            ClampMemoryText(item.Kind ?? "file", 12))), JsonOpts);
     }
 
     // ---- 摘要各节 ----
@@ -446,20 +636,16 @@ public sealed partial class GroupChatOrchestrator
         Conversation conv,
         ConversationMember member,
         MemoryBudget budget,
-        int scopeCount,
-        List<ChatMessage> conversational,
-        int attachmentCount,
+        MemoryScan scan,
         int fileCount,
-        long throughId,
-        ChatMessage? lastBoundary,
-        int preBoundaryCount)
+        long throughId)
     {
-        var userCount = conversational.Count(m => m.SenderType == "user");
-        var agentCount = conversational.Count(m => m.SenderType == "agent");
+        var lastBoundary = scan.Boundary;
+        var preBoundaryCount = scan.PreBoundaryCount;
         var lines = new List<string>
         {
             $"## 交接记忆 · {OneLineMemoryText(conv.Title, budget.Compact ? 22 : 48)}",
-            $"- 覆盖 {scopeCount} 条历史消息（用户 {userCount} / 智能体 {agentCount}），附件 {attachmentCount} 个，涉及文件 {fileCount} 个" +
+            $"- 覆盖 {scan.ScopeCount} 条历史消息（用户 {scan.UserCount} / 智能体 {scan.AgentCount}），附件 {scan.AttachmentCount} 个，涉及文件 {fileCount} 个" +
                 (throughId > 0 ? $"；交接至 #{throughId}" : string.Empty)
         };
 
@@ -474,7 +660,7 @@ public sealed partial class GroupChatOrchestrator
         {
             lines.Add("- 上下文边界：完整历史（无 /clear 或 /compact 重置）");
         }
-        else if (lastBoundary.SenderName == MemoryClearBoundary)
+        else if (lastBoundary.SenderName == MemoryBoundary.Clear)
         {
             lines.Add($"- 上下文边界：最近一次 /clear（#{lastBoundary.Id}），之前 {preBoundaryCount} 条历史已隔离，不重放也不参与检索");
         }
@@ -508,39 +694,15 @@ public sealed partial class GroupChatOrchestrator
         return JoinMemoryLines(lines, budget.PinnedChars);
     }
 
-    private static string BuildMemoryRequirementSection(
-        MemoryBudget budget,
-        List<ChatMessage> recentWindow,
-        HashSet<long> pinIds)
+    private static string BuildMemoryRequirementSection(MemoryBudget budget, MemoryScan scan)
     {
         var lines = new List<string> { "### 关键用户要求与决策" };
-        var latestUser = recentWindow.LastOrDefault(m => m.SenderType == "user");
-        var userMessages = recentWindow
-            .Where(m => m.SenderType == "user" && !pinIds.Contains(m.Id))
-            .ToList();
-        var requirements = userMessages
-            .Select(m => (Message: m, Score: ScoreMemoryRequirement(m, latestUser?.Id ?? -1)))
-            .OrderByDescending(x => x.Score)
-            .ThenByDescending(x => x.Message.Id)
-            .Take(budget.MaxRequirements)
-            .OrderBy(x => x.Message.Id)
-            .Select(x => x.Message)
-            .ToList();
-        var requirementIdSet = requirements.Select(m => m.Id).ToHashSet();
-        var decisions = recentWindow
-            .Where(m => m.SenderType == "agent" && !pinIds.Contains(m.Id) && !requirementIdSet.Contains(m.Id))
-            .Select(m => (Message: m, Hits: CountKeywordHits(m.Content, DecisionKeywords)))
-            .Where(x => x.Hits > 0)
-            .OrderByDescending(x => x.Hits)
-            .ThenByDescending(x => x.Message.Id)
-            .Take(budget.MaxDecisions)
-            .OrderBy(x => x.Message.Id)
-            .Select(x => x.Message)
-            .ToList();
+        var requirements = scan.Requirements;
+        var decisions = scan.Decisions;
 
-        foreach (var message in requirements)
+        foreach (var (message, _) in requirements)
             lines.Add($"- 用户要求 #{message.Id}：{OneLineMemoryText(message.Content, budget.SummaryLineChars)}{MemoryAttachmentSuffix(message, budget, 1)}");
-        foreach (var message in decisions)
+        foreach (var (message, _) in decisions)
             lines.Add($"- 决策 #{message.Id}（{ClampMemoryText(MemorySenderLabel(message), 20)}）：{OneLineMemoryText(message.Content, budget.SummaryLineChars)}");
         if (requirements.Count == 0 && decisions.Count == 0)
             lines.Add("- 暂无额外要求或决策（固定项见上节）。");
@@ -549,18 +711,14 @@ public sealed partial class GroupChatOrchestrator
 
     private static string BuildMemoryProgressSection(
         MemoryBudget budget,
-        List<ChatMessage> scope,
-        List<ChatMessage> conversational,
-        List<ChatMessage> recentWindow,
+        MemoryScan scan,
         List<DelegationTask> tasks,
         RunProgress? progress)
     {
         var lines = new List<string> { "### 任务进度与中断" };
-        var userCount = conversational.Count(m => m.SenderType == "user");
-        var agentCount = conversational.Count(m => m.SenderType == "agent");
-        var last = scope.LastOrDefault();
+        var last = scan.LastScope;
         if (last is not null)
-            lines.Add($"- 进度：已覆盖 {scope.Count} 条消息（用户 {userCount}、智能体 {agentCount}）；最后一条 #{last.Id} 来自{MemorySenderLabel(last)}（{FormatMemoryTime(last.CreatedAt)}）。");
+            lines.Add($"- 进度：已覆盖 {scan.ScopeCount} 条消息（用户 {scan.UserCount}、智能体 {scan.AgentCount}）；最后一条 #{last.Id} 来自{MemorySenderLabel(last)}（{FormatMemoryTime(last.CreatedAt)}）。");
         else
             lines.Add("- 进度：当前范围内没有可用的历史消息。");
 
@@ -590,74 +748,56 @@ public sealed partial class GroupChatOrchestrator
                 lines.Add($"- 运行状态：等待用户确认后继续（{reason}，第 {progress.Hop} 轮）{(string.IsNullOrWhiteSpace(progress.Detail) ? string.Empty : "：" + OneLineMemoryText(progress.Detail, budget.Compact ? 28 : 56))}。");
         }
 
-        var cancelled = recentWindow.Where(m => m.Status == MessageStatuses.Cancelled).ToList();
-        var errors = recentWindow.Where(m => m.Status == MessageStatuses.Error).ToList();
-        var streaming = recentWindow.Where(m => m.Status == MessageStatuses.Streaming).ToList();
         var interruptionParts = new List<string>();
-        if (cancelled.Count > 0)
-            interruptionParts.Add($"用户中断 {cancelled.Count} 条（最新 #{cancelled[^1].Id}：{OneLineMemoryText(cancelled[^1].Content, budget.Compact ? 24 : 52)}）");
-        if (errors.Count > 0)
+        if (scan.CancelledCount > 0 && scan.LastCancelled is { } cancelled)
+            interruptionParts.Add($"用户中断 {scan.CancelledCount} 条（最新 #{cancelled.Id}：{OneLineMemoryText(cancelled.Content, budget.Compact ? 24 : 52)}）");
+        if (scan.ErrorCount > 0 && scan.LastError is { } error)
         {
-            var partial = OneLineMemoryText(ContentForContext(errors[^1]), budget.Compact ? 24 : 52);
-            interruptionParts.Add($"失败 {errors.Count} 条（最新 #{errors[^1].Id}）{partial}");
+            var partial = OneLineMemoryText(ContentForContext(error), budget.Compact ? 24 : 52);
+            interruptionParts.Add($"失败 {scan.ErrorCount} 条（最新 #{error.Id}）{partial}");
         }
-        if (streaming.Count > 0)
-            interruptionParts.Add($"未完成输出 {streaming.Count} 条（最新 #{streaming[^1].Id}）");
+        if (scan.StreamingCount > 0 && scan.LastStreaming is { } streaming)
+            interruptionParts.Add($"未完成输出 {scan.StreamingCount} 条（最新 #{streaming.Id}）");
         if (interruptionParts.Count > 0)
             lines.Add($"- 中断与失败：{string.Join("；", interruptionParts)}");
         return JoinMemoryLines(lines, budget.ProgressChars);
     }
 
-    private static string BuildMemoryUncertaintySection(MemoryBudget budget, List<ChatMessage> recentWindow)
-    {
-        var found = new List<(ChatMessage Message, string Excerpt)>();
-        foreach (var message in recentWindow)
-        {
-            if (string.IsNullOrWhiteSpace(message.Content)) continue;
-            var excerpt = ExtractUncertaintyMemoryExcerpt(message.Content, budget.Compact ? 44 : 96);
-            if (excerpt is not null) found.Add((message, excerpt));
-        }
-        if (found.Count == 0) return string.Empty;
-        var lines = new List<string> { "### 未确定与待确认" };
-        foreach (var (message, excerpt) in found.TakeLast(budget.MaxUncertainties))
-            lines.Add($"- #{message.Id} {ClampMemoryText(MemorySenderLabel(message), 16)}：{excerpt}");
-        return JoinMemoryLines(lines, budget.UncertaintyChars);
-    }
+    private static string BuildMemoryUncertaintySection(MemoryBudget budget, MemoryScan scan) =>
+        scan.Unresolved.Count == 0 ? string.Empty : JoinMemoryLines(
+            scan.Unresolved.AsEnumerable().Reverse().Prepend("### 未确定与待确认"), budget.UncertaintyChars);
 
-    private static string BuildMemoryToolsSection(MemoryBudget budget, List<(ChatMessage Message, ToolCallEntry Entry)> toolCalls)
+    private static string BuildMemoryToolsSection(MemoryBudget budget, MemoryScan scan)
     {
-        if (toolCalls.Count == 0)
+        if (scan.ToolCount == 0)
             return JoinMemoryLines(["### 最近工具调用与测试", "- 历史中没有工具调用记录。"], budget.ToolsChars);
 
         var lines = new List<string> { "### 最近工具调用与测试" };
-        var counts = toolCalls
-            .GroupBy(t => MemoryToolName(t.Entry), StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(g => g.Count())
-            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+        var counts = scan.ToolNames
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
             .Take(5)
-            .Select(g => $"{ClampMemoryText(g.Key, 24)}×{g.Count()}");
-        lines.Add($"- 工具调用共 {toolCalls.Count} 次：{string.Join("，", counts)}");
+            .Select(kv => $"{ClampMemoryText(kv.Key, 24)}×{kv.Value}");
+        lines.Add($"- 工具调用共 {scan.ToolCount} 次：{string.Join("，", counts)}");
 
-        var testCalls = toolCalls.Where(t => IsMemoryTestCall(t.Entry)).ToList();
-        if (testCalls.Count > 0)
+        if (scan.TestToolCount > 0 && scan.LastTestTool is { } latestTest)
         {
-            var latest = testCalls[^1];
-            lines.Add($"- 最近测试：{ClampMemoryText(MemoryToolName(latest.Entry), 24)}（#{latest.Message.Id}）`{OneLineMemoryText(latest.Entry.Input, budget.Compact ? 42 : 72)}` → {MemoryToolOutcome(latest.Entry, test: true)}（共 {testCalls.Count} 次）");
+            lines.Add($"- 最近测试：{ClampMemoryText(MemoryToolName(latestTest), 24)}（#{scan.LastTestMessageId}）`{OneLineMemoryText(latestTest.Input, budget.Compact ? 42 : 72)}` → {MemoryToolOutcome(latestTest, test: true)}（共 {scan.TestToolCount} 次）");
         }
         else
         {
             lines.Add("- 最近测试：历史中未检测到测试命令。");
         }
 
-        foreach (var (message, entry) in toolCalls.TakeLast(budget.MaxToolNotes))
-            lines.Add($"- 最近调用：{ClampMemoryText(MemoryToolName(entry), 24)}（#{message.Id}）`{OneLineMemoryText(entry.Input, budget.ToolInputChars)}` → {MemoryToolOutcome(entry, test: false)}");
+        foreach (var (messageId, entry) in scan.LastTools)
+            lines.Add($"- 最近调用：{ClampMemoryText(MemoryToolName(entry), 24)}（#{messageId}）`{OneLineMemoryText(entry.Input, budget.ToolInputChars)}` → {MemoryToolOutcome(entry, test: false)}");
         return JoinMemoryLines(lines, budget.ToolsChars);
     }
 
     private static string BuildMemoryQuerySection(
         MemoryBudget budget,
         string? query,
-        List<(ChatMessage Message, int Score)> hits)
+        List<ChatMessage> hits)
     {
         if (string.IsNullOrWhiteSpace(query)) return string.Empty;
         var lines = new List<string>
@@ -670,8 +810,11 @@ public sealed partial class GroupChatOrchestrator
         }
         else
         {
-            foreach (var (message, _) in hits.Take(budget.MaxQueryHits))
+            for (var i = 0; i < hits.Count && i < budget.MaxQueryHits; i++)
+            {
+                var message = hits[i];
                 lines.Add($"- #{message.Id} {ClampMemoryText(MemorySenderLabel(message), 16)}（{FormatMemoryTime(message.CreatedAt)}）：{OneLineMemoryText(message.Content, budget.SummaryLineChars)}");
+            }
         }
         return JoinMemoryLines(lines, budget.QueryChars);
     }
@@ -708,7 +851,7 @@ public sealed partial class GroupChatOrchestrator
             return new GitMemoryInfo(JoinMemoryLines(lines, budget.GitChars), []);
         }
 
-        var head = await RunGitReadOnlyAsync(workDir, ["rev-parse", "--short", "HEAD"]);
+        var head = diff.ShortHead;
         var branch = string.IsNullOrWhiteSpace(diff.Branch)
             ? (string.IsNullOrWhiteSpace(head) ? "未知" : "游离 HEAD")
             : diff.Branch.Trim();
@@ -750,122 +893,179 @@ public sealed partial class GroupChatOrchestrator
         file.Status is "??" or "A" or "AM" or "AD" ||
         string.Equals(file.Staging, "new", StringComparison.OrdinalIgnoreCase);
 
-
-    private static async Task<string?> RunGitReadOnlyAsync(string cwd, IReadOnlyList<string> args)
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "git",
-                WorkingDirectory = cwd,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            psi.ArgumentList.Add("--no-optional-locks");
-            foreach (var arg in args) psi.ArgumentList.Add(arg);
-            using var process = Process.Start(psi);
-            if (process is null) return null;
-            using var cts = new CancellationTokenSource(5_000);
-            var stdout = process.StandardOutput.ReadToEndAsync(cts.Token);
-            var stderr = process.StandardError.ReadToEndAsync(cts.Token);
-            try { await process.WaitForExitAsync(cts.Token); }
-            catch (OperationCanceledException)
-            {
-                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
-                return null;
-            }
-            if (process.ExitCode != 0) return null;
-            var text = (await stdout).Trim();
-            return text.Length == 0 ? null : text;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     // ---- 检索与解析辅助 ----
 
-    private static List<AttachmentRef> ParseMemoryAttachments(string? json)
+    private static IReadOnlyList<T> ReadHistoryItems<T>(string? json) where T : class
     {
-        if (string.IsNullOrWhiteSpace(json)) return [];
-        var trimmed = json.Trim();
-        if (trimmed == "[]") return [];
-        try { return JsonSerializer.Deserialize<List<AttachmentRef>>(trimmed, JsonOpts) ?? []; }
-        catch { return []; }
+        if (string.IsNullOrWhiteSpace(json) || json == "[]" || json.AsSpan().Trim().SequenceEqual("[]")) return [];
+        try
+        {
+            var items = JsonSerializer.Deserialize<List<T>>(json, JsonOpts);
+            if (items == null) return [];
+            items.RemoveAll(static item => item is null);
+            return items;
+        }
+        catch (JsonException) { return []; }
     }
 
-    private static List<ToolCallEntry> ParseMemoryToolCalls(string? json)
+    private static IReadOnlyList<string> ExtractInputPaths(string? input)
     {
-        if (string.IsNullOrWhiteSpace(json)) return [];
-        var trimmed = json.Trim();
-        if (trimmed == "[]") return [];
-        try { return JsonSerializer.Deserialize<List<ToolCallEntry>>(trimmed, JsonOpts) ?? []; }
-        catch { return []; }
-    }
-
-    private static List<string> ExtractTouchedFiles(ToolCallEntry entry)
-    {
-        var result = new List<string>();
-        if (string.IsNullOrWhiteSpace(entry.Input)) return result;
-        var input = entry.Input.Trim();
-        if (input.Length == 0 || (input[0] != '{' && input[0] != '[')) return result;
+        if (string.IsNullOrEmpty(input)) return [];
+        var start = input.AsSpan().TrimStart();
+        if (start.Length == 0 || start[0] is not ('{' or '[')) return [];
+        var paths = new List<string>();
         try
         {
             using var doc = JsonDocument.Parse(input);
-            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
             {
-                foreach (var element in doc.RootElement.EnumerateArray())
-                    AddPathProperty(element, result);
-            }
-            else
-            {
-                AddPathProperty(doc.RootElement, result);
-            }
-        }
-        catch { }
-        return result.Take(8).ToList();
-
-        static void AddPathProperty(JsonElement element, List<string> output)
-        {
-            if (element.ValueKind != JsonValueKind.Object) return;
-            foreach (var key in new[] { "path", "file_path", "filePath", "target_file", "TargetFile", "file", "filename" })
-            {
-                if (element.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String)
+                foreach (var item in root.EnumerateArray())
                 {
-                    var path = value.GetString();
-                    if (!string.IsNullOrWhiteSpace(path)) output.Add(path);
+                    AddPaths(item, paths);
+                    if (paths.Count == 8) break;
                 }
+            }
+            else AddPaths(root, paths);
+        }
+        catch (JsonException) { }
+        return paths;
+
+        static void AddPaths(JsonElement item, List<string> output)
+        {
+            if (item.ValueKind != JsonValueKind.Object) return;
+            foreach (var key in ToolPathKeys)
+            {
+                if (item.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String &&
+                    value.GetString() is { } path && !string.IsNullOrWhiteSpace(path)) output.Add(path);
+                if (output.Count == 8) break;
             }
         }
     }
 
-    private static List<(ChatMessage Message, int Score)> SearchMemoryByQuery(List<ChatMessage> messages, string query)
+    private static readonly string[] ToolPathKeys = ["path", "file_path", "filePath", "target_file", "TargetFile", "file", "filename"];
+
+    // Each search page follows the same 128-ID revision as the memory summary. Only the
+    // last query is retained. A new search never mutates pages in use by another reader.
+    private static long BlockEnd(long lower, long before) =>
+        lower > long.MaxValue - 128 ? before : Math.Min(lower + 128, before);
+
+    private sealed class SearchBuffer(string query, long first, long[] versions)
     {
-        var terms = ExtractQueryTerms(query);
-        var exact = query.Trim().ToLowerInvariant();
-        if (terms.Count == 0 && exact.Length == 0) return [];
-        var hits = new List<(ChatMessage Message, int Score)>();
-        foreach (var message in messages)
+        private sealed record Page(int Scores)
         {
-            if (string.IsNullOrWhiteSpace(message.Content)) continue;
-            var text = message.Content.ToLowerInvariant();
-            var score = 0;
-            foreach (var term in terms)
-                score += CountTextOccurrences(text, term, 3);
-            if (exact.Length > 0 && text.Contains(exact, StringComparison.Ordinal))
-                score += 5;
-            if (score > 0) hits.Add((message, score));
+            public readonly List<long>?[] Matches = new List<long>?[Scores];
+            public List<(long Id, string Text)>? Text;
+            public long Size;
         }
-        return hits
-            .OrderByDescending(hit => hit.Score)
-            .ThenByDescending(hit => hit.Message.Id)
-            .ToList();
+
+        private readonly List<string>? _terms = CompoundTerms(query);
+        private int MaxScore => (_terms?.Count ?? 1) * 3 + 5;
+        private readonly Page?[] _pages = new Page?[Math.Max(versions.Length, 1)];
+        private SearchValues<string>? _filter;
+        private long _remaining = versions.Length == 0 ? 0 : 5_000_000;
+        public bool NeedsText { get; set; }
+
+        private static List<string>? CompoundTerms(string query)
+        {
+            var terms = ExtractQueryTerms(query);
+            return terms.Count == 1 && string.Equals(terms[0], query, StringComparison.OrdinalIgnoreCase) ? null : terms;
+        }
+
+        private int Score(string text)
+        {
+            if (_terms == null)
+            {
+                var count = CountHits(text, query);
+                return count == 0 ? 0 : count + 5;
+            }
+            _filter ??= SearchValues.Create([.. _terms, query], StringComparison.OrdinalIgnoreCase);
+            if (!text.AsSpan().ContainsAny(_filter)) return 0;
+            var score = text.Contains(query, StringComparison.OrdinalIgnoreCase) ? 5 : 0;
+            foreach (var term in _terms) score += CountHits(text, term);
+            return score;
+        }
+
+        private void Rank(Page page, long id, string text)
+        {
+            var score = Score(text);
+            if (score > 0) (page.Matches[score] ??= new List<long>(16)).Add(id);
+        }
+
+        public void Capture(long id, string text)
+        {
+            var index = versions.Length == 0 ? 0 : (id >> 7) - first;
+            var page = _pages[index] ??= new Page(MaxScore + 1) { Text = _remaining > 0 ? new(128) : null };
+            Rank(page, id, text);
+            if (page.Text == null) return;
+            _remaining -= text.Length + 24;
+            if (_remaining < 0) page.Text = null;
+            else
+            {
+                page.Size += text.Length + 24;
+                page.Text.Add((id, text));
+            }
+        }
+
+        public IEnumerable<long> RankedIds()
+        {
+            for (int score = MaxScore; score > 0; score--)
+                for (int i = _pages.Length - 1; i >= 0; i--)
+                    if (_pages[i]?.Matches[score] is { } matches)
+                        foreach (var id in matches) yield return id;
+        }
+
+        public void Complete(AppDatabase.HistorySnapshot history, long after, long before, SearchCorpus? previous)
+        {
+            if (!NeedsText) return;
+            if (previous == null)
+            {
+                foreach (var (id, text) in history.SearchableText(after, before)) Capture(id, text);
+                return;
+            }
+
+            for (int i = _pages.Length - 1; i >= 0; i--)
+            {
+                // Appending or changing the preview cutoff only invalidates a partial tail block.
+                var lower = (first + i) << 7;
+                var upper = BlockEnd(lower, before);
+                var present = i < previous.Versions.Length;
+                var old = present ? previous.Index._pages[i] : null;
+                if (!present || versions[i] != previous.Versions[i] || upper != BlockEnd(lower, previous.Before) ||
+                    (previous.Query != query && old is { Text: null }))
+                {
+                    foreach (var (id, text) in history.SearchableText(Math.Max(after, lower - 1), upper))
+                        Capture(id, text);
+                    continue;
+                }
+                if (old == null) continue;
+                var page = old;
+                if (previous.Query != query)
+                {
+                    page = new Page(MaxScore + 1) { Text = old.Text, Size = old.Size };
+                    foreach (var (id, text) in old.Text!) Rank(page, id, text);
+                }
+                if (page.Text != null && (_remaining -= page.Size) < 0) page = page with { Text = null };
+                _pages[i] = page;
+            }
+        }
+    }
+
+    private sealed record SearchCorpus(string Room, long First, long After, long Before, long[] Versions,
+        string Query, SearchBuffer Index);
+    private volatile SearchCorpus? _lastSearch;
+
+    private IEnumerable<long> RankHistory(AppDatabase.HistorySnapshot history, string room, long after, long before,
+        long first, long[] versions, string exact, SearchBuffer search)
+    {
+        var cached = _lastSearch;
+        if (cached?.Room != room || cached.First != first || cached.After != after || versions.Length == 0)
+            cached = null;
+        if (cached?.Query == exact && cached.Before == before && versions.AsSpan().SequenceEqual(cached.Versions))
+            return cached.Index.RankedIds();
+        search.Complete(history, after, before, cached);
+        _lastSearch = versions.Length == 0 ? null : new(room, first, after, before, versions, exact, search);
+        return search.RankedIds();
     }
 
     private static List<string> ExtractQueryTerms(string query)
@@ -897,55 +1097,46 @@ public sealed partial class GroupChatOrchestrator
 
     private static bool IsCjkChar(char ch) => ch is >= '\u3400' and <= '\u9FFF';
 
-    private static int CountTextOccurrences(string text, string term, int cap)
+    private static int CountHits(ReadOnlySpan<char> text, string term)
     {
-        if (term.Length == 0) return 0;
-        var count = 0;
-        var index = 0;
-        while (count < cap)
+        for (var count = 0; count < 3; count++)
         {
-            var at = text.IndexOf(term, index, StringComparison.Ordinal);
-            if (at < 0) break;
-            count++;
-            index = at + term.Length;
+            var at = text.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+            if (at < 0) return count;
+            text = text[(at + term.Length)..];
         }
-        return count;
+        return 3;
     }
 
     private static int ScoreMemoryRequirement(ChatMessage message, long latestUserId)
     {
         var content = message.Content ?? string.Empty;
         if (content.Length == 0) return 0;
-        var score = 1;
-        var hits = CountKeywordHits(content, RequirementKeywords);
-        score += Math.Min(hits, 6) * 2;
+        var score = 1 + Math.Min(RequirementKeywords.Count(content), 6) * 2;
         if (message.Id == latestUserId) score += 50;
-        if (!string.IsNullOrWhiteSpace(message.AttachmentsJson) && message.AttachmentsJson.Trim() != "[]") score += 2;
+        if (!string.IsNullOrWhiteSpace(message.AttachmentsJson) &&
+            !message.AttachmentsJson.AsSpan().Trim().SequenceEqual("[]")) score += 2;
         return score;
     }
 
-    private static int CountKeywordHits(string? text, string[] keywords)
+    private static void KeepTop(List<(ChatMessage Message, int Score)> items, ChatMessage message, int score, int limit)
     {
-        if (string.IsNullOrWhiteSpace(text)) return 0;
-        var lower = text.ToLowerInvariant();
-        var hits = 0;
-        foreach (var keyword in keywords)
-        {
-            if (lower.Contains(keyword, StringComparison.Ordinal)) hits++;
-        }
-        return hits;
+        // History is newest first. Keep the newer message on ties.
+        var index = items.Count;
+        while (index > 0 && items[index - 1].Score < score) index--;
+        if (index >= limit) return;
+        if (items.Count == limit) items.RemoveAt(limit - 1);
+        items.Insert(index, (message, score));
     }
 
     private static string? ExtractUncertaintyMemoryExcerpt(string content, int maxChars)
     {
-        foreach (var raw in content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            var line = raw.Trim();
-            if (line.Length == 0) continue;
-            if (CountKeywordHits(line, UncertaintyKeywords) > 0)
-                return OneLineMemoryText(line, maxChars);
-        }
-        return null;
+        var at = Uncertainties.Find(content);
+        if (at < 0) return null;
+        var start = content.AsSpan(0, at).LastIndexOfAny('\r', '\n') + 1;
+        var line = content.AsSpan(start);
+        var end = line.IndexOfAny('\r', '\n');
+        return OneLineMemoryText((end < 0 ? line : line[..end]).Trim().ToString(), maxChars);
     }
 
     private static string MemoryToolName(ToolCallEntry entry) =>
@@ -988,7 +1179,7 @@ public sealed partial class GroupChatOrchestrator
 
     private static string MemoryAttachmentSuffix(ChatMessage message, MemoryBudget budget, int maxNames)
     {
-        var refs = ParseMemoryAttachments(message.AttachmentsJson);
+        var refs = ReadHistoryItems<AttachmentRef>(message.AttachmentsJson);
         if (refs.Count == 0) return string.Empty;
         var names = refs.Take(maxNames)
             .Select(item => ClampMemoryText(string.IsNullOrWhiteSpace(item.FileName) ? Path.GetFileName(item.LocalPath ?? string.Empty) : item.FileName, budget.Compact ? 18 : 32))
@@ -1006,13 +1197,11 @@ public sealed partial class GroupChatOrchestrator
         return value.Length >= 16 ? value[..16].Replace('T', ' ') : value;
     }
 
-    private static string FirstNonEmptyText(params string?[] values)
+    private static string FirstNonEmptyText(string? first, string? second, string? third = null)
     {
-        foreach (var value in values)
-        {
-            if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
-        }
-        return string.Empty;
+        if (!string.IsNullOrWhiteSpace(first)) return first.Trim();
+        if (!string.IsNullOrWhiteSpace(second)) return second.Trim();
+        return string.IsNullOrWhiteSpace(third) ? string.Empty : third.Trim();
     }
 
     private static string NormalizeMemoryFileKey(string path)
@@ -1029,23 +1218,24 @@ public sealed partial class GroupChatOrchestrator
         if (maxChars == 1) return "…";
         var end = maxChars - 1;
         if (char.IsHighSurrogate(text[end - 1])) end--;
-        return text[..end].TrimEnd() + "…";
+        return string.Concat(text.AsSpan(0, end).TrimEnd(), "…");
     }
 
     private static string OneLineMemoryText(string? text, int maxChars)
     {
         if (maxChars <= 0 || text is null || string.IsNullOrWhiteSpace(text)) return string.Empty;
-        var input = text.Length > maxChars * 8 ? text[..(maxChars * 8)] : text;
-        var sb = new StringBuilder(Math.Min(input.Length, maxChars + 16));
+        var limit = Math.Min(text.Length, maxChars * 8);
+        var sb = new StringBuilder(Math.Min(limit, maxChars + 16));
         var lastWasSpace = false;
-        foreach (var ch in input)
+        for (var i = 0; i < limit; i++)
         {
-            var normalized = char.IsWhiteSpace(ch) ? ' ' : ch;
-            if (normalized == ' ' && lastWasSpace) continue;
+            var normalized = char.IsWhiteSpace(text[i]) ? ' ' : text[i];
+            if (normalized == ' ' && (lastWasSpace || sb.Length == 0)) continue;
             sb.Append(normalized);
             lastWasSpace = normalized == ' ';
         }
-        return ClampMemoryText(sb.ToString().Trim(), maxChars);
+        while (sb.Length > 0 && sb[sb.Length - 1] == ' ') sb.Length--;
+        return ClampMemoryText(sb.ToString(), maxChars);
     }
 
     private static string JoinMemoryLines(IEnumerable<string> lines, int maxChars)

@@ -54,7 +54,7 @@ public static class CredentialRedactor
     }
 
     public static AgentStreamEvent Redact(AgentStreamEvent evt, CredentialRedactionScope scope) =>
-        evt with
+        scope.IsEmpty ? evt : evt with
         {
             Text = scope.Redact(evt.Text),
             ToolInput = scope.Redact(evt.ToolInput),
@@ -88,30 +88,35 @@ public sealed class CredentialRedactionScope
         _values = variants.Select(variant => variant.Value).ToArray();
         _labels = variants.Select(variant => $"[redacted credential:{variant.Name}]").ToArray();
     }
+    internal bool IsEmpty => _values.Length == 0;
+
     public string? Redact(string? text)
     {
-        if (string.IsNullOrEmpty(text) || _values.Length == 0) return text;
-        var output = new StringBuilder(text.Length);
+        if (string.IsNullOrEmpty(text) || IsEmpty) return text;
+        StringBuilder? output = null;
         var cursor = 0;
         while (cursor < text.Length)
         {
             var match = FindNext(text, cursor);
             if (match.Index < 0)
             {
+                if (output is null) return text;
                 output.Append(text, cursor, text.Length - cursor);
                 break;
             }
 
+            output ??= new StringBuilder(text.Length);
             output.Append(text, cursor, match.Index - cursor);
             output.Append(_labels[match.Variant]);
             cursor = match.Index + _values[match.Variant].Length;
         }
-        return output.ToString();
+        return output?.ToString() ?? text;
     }
 
     public string RedactDelta(string delta, StringBuilder carry)
     {
-        var combined = carry.Append(delta).ToString();
+        if (IsEmpty && carry.Length == 0) return delta;
+        var combined = carry.Length == 0 ? delta : carry.Append(delta).ToString();
         carry.Clear();
         if (combined.Length == 0) return string.Empty;
 

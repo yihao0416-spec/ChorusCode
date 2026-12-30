@@ -29,7 +29,7 @@ public static class AppVersion
             return $"{Math.Max(0, v.Major)}.{Math.Max(0, v.Minor)}.{Math.Max(0, v.Build)}";
         }
 
-        return "0.1.53";
+        return "0.1.54";
     }
 }
 
@@ -92,11 +92,9 @@ public sealed class UpdateService : IDisposable
         "github-releases.githubusercontent.com"
     };
 
-    private readonly string _dataDir;
     private readonly string _updatesDir;
     private readonly string _installDir;
     private readonly string _currentVersion;
-    private readonly bool _isDesktop;
     private readonly Action? _requestQuit;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
@@ -106,15 +104,7 @@ public sealed class UpdateService : IDisposable
     private readonly object _gate = new();
 
     private string _status = "idle";
-    private string _latestVersion = string.Empty;
-    private string _tag = string.Empty;
-    private string _publishedAt = string.Empty;
-    private string _releaseNotes = string.Empty;
-    private UpdateHighlights? _highlights;
-    private string _releaseUrl = string.Empty;
-    private string _assetName = string.Empty;
-    private string _downloadUrl = string.Empty;
-    private string _expectedSha256 = string.Empty;
+    private UpdateManifest? _manifest;
     private string _verifiedSha256 = string.Empty;
     private string _downloadedFilePath = string.Empty;
     private long _downloadedBytes;
@@ -123,8 +113,9 @@ public sealed class UpdateService : IDisposable
     private string _error = string.Empty;
     private string _checkedAt = string.Empty;
     private string _message = string.Empty;
-    private bool _canAutoUpdate;
-    private string _blockedReason = string.Empty;
+    private readonly bool _canAutoUpdate;
+    private readonly string _blockedReason;
+    private bool Busy => _status is "checking" or "downloading" or "applying";
     private Task? _downloadTask;
     private CancellationTokenSource? _downloadCts;
 
@@ -139,11 +130,9 @@ public sealed class UpdateService : IDisposable
         string? apiLatestUrl = null,
         bool allowLocalhostForTests = false)
     {
-        _dataDir = Path.GetFullPath(dataDir);
-        _updatesDir = Path.Combine(_dataDir, "updates");
+        _updatesDir = Path.Combine(Path.GetFullPath(dataDir), "updates");
         _installDir = Path.GetFullPath(string.IsNullOrWhiteSpace(installDir) ? AppContext.BaseDirectory : installDir);
         _currentVersion = string.IsNullOrWhiteSpace(currentVersion) ? AppVersion.Current : currentVersion.Trim().TrimStart('v', 'V');
-        _isDesktop = isDesktop;
         _requestQuit = requestQuit;
         _manifestUrl = string.IsNullOrWhiteSpace(manifestUrl) ? DefaultManifestUrl : manifestUrl.Trim();
         _apiLatestUrl = string.IsNullOrWhiteSpace(apiLatestUrl) ? DefaultApiLatestUrl : apiLatestUrl.Trim();
@@ -166,7 +155,7 @@ public sealed class UpdateService : IDisposable
             _ownsHttp = true;
         }
 
-        (_canAutoUpdate, var reason) = InspectInstallCapability(_isDesktop, _installDir);
+        (_canAutoUpdate, var reason) = InspectInstallCapability(isDesktop, _installDir);
         _blockedReason = reason ?? string.Empty;
     }
 
@@ -284,10 +273,11 @@ public sealed class UpdateService : IDisposable
 
     public async Task<UpdateStateSnapshot> CheckForUpdatesAsync(CancellationToken ct = default)
     {
+        (string Status, string Message, string Error) previous;
         lock (_gate)
         {
-            if (_status == "downloading")
-                return SnapshotLocked();
+            if (Busy) return SnapshotLocked();
+            previous = (_status, _message, _error);
             _status = "checking";
             _error = string.Empty;
             _message = "正在检查 GitHub 最新版本…";
@@ -296,123 +286,85 @@ public sealed class UpdateService : IDisposable
         try
         {
             var manifest = await FetchManifestAsync(ct);
-            if (manifest is null)
-            {
-                lock (_gate)
-                {
-                    _status = "up_to_date";
-                    _checkedAt = DateTimeOffset.UtcNow.ToString("O");
-                    _message = "尚未发布 GitHub Release，当前已是最新版本。";
-                    return SnapshotLocked();
-                }
-            }
-
-            var isNewer = CompareVersions(manifest.Version, _currentVersion) > 0;
+            var newer = manifest != null && CompareVersions(manifest.Version, _currentVersion) > 0;
+            var zip = newer ? PackagePath(manifest!.Version) : "";
+            string hash = "";
+            var cached = File.Exists(zip) && VerifyCachedPackage(zip, manifest!.Sha256, out hash);
+            long size = cached ? new FileInfo(zip).Length : 0;
+            ct.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                _latestVersion = manifest.Version;
-                _tag = manifest.Tag;
-                _publishedAt = manifest.PublishedAt;
-                _releaseNotes = manifest.Notes;
-                _highlights = manifest.Highlights;
-                _releaseUrl = manifest.ReleaseUrl;
-                _assetName = manifest.AssetName;
-                _downloadUrl = manifest.DownloadUrl;
-                _expectedSha256 = manifest.Sha256;
-                if (manifest.Size > 0) _totalBytes = manifest.Size;
+                _manifest = manifest;
                 _checkedAt = DateTimeOffset.UtcNow.ToString("O");
-                _error = string.Empty;
-
-                if (!isNewer)
-                {
-                    _status = "up_to_date";
-                    _message = $"已是最新版本（v{_currentVersion}）";
-                }
-                else
-                {
-                    var cachedZip = Path.Combine(_updatesDir, $"ChorusCode-{manifest.Version}.zip");
-                    if (File.Exists(cachedZip) &&
-                        VerifyCachedPackage(cachedZip, manifest.Sha256, out var verifiedHash))
-                    {
-                        _downloadedFilePath = cachedZip;
-                        _verifiedSha256 = verifiedHash;
-                        _totalBytes = new FileInfo(cachedZip).Length;
-                        _downloadedBytes = _totalBytes;
-                        _percent = 100;
-                        _status = "ready";
-                        _message = $"新版本 v{manifest.Version} 已下载并校验就绪，可立即安装并重启。";
-                    }
-                    else
-                    {
-                        _verifiedSha256 = string.Empty;
-                        _downloadedFilePath = string.Empty;
-                        _downloadedBytes = 0;
-                        _percent = 0;
-                        _status = "available";
-                        _message = $"发现新版本 v{manifest.Version}";
-                    }
-                }
+                _status = !newer ? "up_to_date" : cached ? "ready" : "available";
+                _downloadedFilePath = cached ? zip : "";
+                _verifiedSha256 = cached ? hash : "";
+                _downloadedBytes = size;
+                _totalBytes = cached ? size : manifest?.Size ?? 0;
+                _percent = cached ? 100 : 0;
+                _message = manifest == null ? "尚未发布 GitHub Release，当前已是最新版本。"
+                    : !newer ? $"已是最新版本（v{_currentVersion}）"
+                    : cached ? $"新版本 v{manifest.Version} 已下载并校验就绪，可立即安装并重启。"
+                    : $"发现新版本 v{manifest.Version}";
                 return SnapshotLocked();
             }
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            lock (_gate) (_status, _message, _error) = previous;
+            throw;
+        }
+        catch (Exception ex)
         {
             lock (_gate)
             {
-                _status = "error";
                 _checkedAt = DateTimeOffset.UtcNow.ToString("O");
-                _error = $"检查更新失败：{ex.Message}";
-                _message = _error;
-                return SnapshotLocked();
+                return FailLocked($"检查更新失败：{ex.Message}");
             }
         }
     }
+
+    private UpdateStateSnapshot FailLocked(string error)
+    {
+        _status = "error";
+        _message = _error = error;
+        return SnapshotLocked();
+    }
+
+    private string PackagePath(string version) => Path.Combine(_updatesDir, $"ChorusCode-{version}.zip");
 
     public UpdateStateSnapshot StartDownload()
     {
         lock (_gate)
         {
-            if (_status == "downloading")
-                return SnapshotLocked();
-            if (!_canAutoUpdate)
-                throw new InvalidOperationException(_blockedReason.Length > 0 ? _blockedReason : "当前环境不支持应用内自动更新。");
-            if (string.IsNullOrWhiteSpace(_latestVersion) || string.IsNullOrWhiteSpace(_downloadUrl))
+            if (Busy || (_status == "ready" && File.Exists(_downloadedFilePath))) return SnapshotLocked();
+            if (!_canAutoUpdate) throw new InvalidOperationException(_blockedReason);
+            var target = _manifest;
+            if (target == null || string.IsNullOrWhiteSpace(target.DownloadUrl) || CompareVersions(target.Version, _currentVersion) <= 0)
                 throw new InvalidOperationException("请先检查更新获取新版本信息。");
-            if (!IsAllowedDownloadUrl(_downloadUrl, _allowLocalhostForTests))
-                throw new InvalidOperationException($"更新包下载地址不在允许的可信域名范围内：{_downloadUrl}");
+            if (!IsAllowedDownloadUrl(target.DownloadUrl, _allowLocalhostForTests))
+                throw new InvalidOperationException($"更新包下载地址不在允许的可信域名范围内：{target.DownloadUrl}");
 
-            if (_status == "ready" && !string.IsNullOrWhiteSpace(_downloadedFilePath) && File.Exists(_downloadedFilePath))
-                return SnapshotLocked();
-
-            _downloadCts?.Cancel();
             _downloadCts?.Dispose();
             _downloadCts = new CancellationTokenSource();
-
-            _status = "downloading";
-            _error = string.Empty;
-            _verifiedSha256 = string.Empty;
-            _downloadedBytes = 0;
-            _percent = 0;
-            _message = $"正在下载 v{_latestVersion}…";
-
-            var targetUrl = _downloadUrl;
-            var targetVer = _latestVersion;
-            var expectedSha = _expectedSha256;
             var token = _downloadCts.Token;
-
-            _downloadTask = Task.Run(() => DownloadWorkerAsync(targetUrl, targetVer, expectedSha, token), CancellationToken.None);
+            _status = "downloading";
+            _error = _verifiedSha256 = _downloadedFilePath = string.Empty;
+            _downloadedBytes = _percent = 0;
+            _totalBytes = target.Size;
+            _message = $"正在下载 v{target.Version}…";
+            _downloadTask = Task.Run(() => DownloadWorkerAsync(target.DownloadUrl, target.Version, target.Sha256, token));
             return SnapshotLocked();
         }
     }
 
     private async Task DownloadWorkerAsync(string url, string version, string expectedSha, CancellationToken ct)
     {
-        Directory.CreateDirectory(_updatesDir);
-        var finalZip = Path.Combine(_updatesDir, $"ChorusCode-{version}.zip");
+        var finalZip = PackagePath(version);
         var partPath = finalZip + ".part";
-
         try
         {
+            Directory.CreateDirectory(_updatesDir);
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
             resp.EnsureSuccessStatusCode();
@@ -482,76 +434,89 @@ public sealed class UpdateService : IDisposable
                 _message = $"v{version} 下载并校验完成，点击「立即安装并重启」完成升级。";
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex)
         {
             TryDeleteFile(partPath);
-            lock (_gate)
+            lock (_gate) FailLocked(ex is OperationCanceledException ? "更新下载已取消。" : $"下载更新失败：{ex.Message}");
+        }
+    }
+
+    public UpdateStateSnapshot ApplyUpdate() => ApplyUpdate(StartInstaller);
+
+    internal UpdateStateSnapshot ApplyUpdate(Action<string> launch)
+    {
+        string zip;
+        string hash;
+        lock (_gate)
+        {
+            if (_status == "applying") return SnapshotLocked();
+            if (!_canAutoUpdate) throw new InvalidOperationException(_blockedReason);
+            if (_status != "ready") throw new InvalidOperationException("请先下载并校验更新包。");
+            zip = _downloadedFilePath;
+            hash = _verifiedSha256;
+            _status = "applying";
+            _message = "正在关闭并安装新版本，应用将自动重启…";
+        }
+
+        try
+        {
+            // Keep the verified package open with writers excluded until extraction finishes.
+            using var package = File.OpenRead(zip);
+            if (!Convert.ToHexString(SHA256.HashData(package)).Equals(hash, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("更新包已发生变化，请重新下载。");
+            var prep = PrepareStagingAndScript(zip, _installDir, _updatesDir, Environment.ProcessId);
+            try { launch(prep.ScriptPath); }
+            catch
             {
-                _status = "error";
-                _error = "更新下载已取消。";
-                _message = _error;
+                DiscardStage(prep.StageDir, prep.ScriptPath);
+                throw;
             }
         }
         catch (Exception ex)
         {
-            TryDeleteFile(partPath);
-            lock (_gate)
+            lock (_gate) return FailLocked($"启动安装失败：{ex.Message}");
+        }
+        return GetStatus();
+    }
+
+    private void StartInstaller(string scriptPath)
+    {
+        var info = new ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetTempPath(),
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", scriptPath }
+        };
+        var process = Process.Start(info) ?? throw new InvalidOperationException("无法启动更新程序。");
+        _ = ObserveInstallerAsync(process);
+    }
+
+    private async Task ObserveInstallerAsync(Process process)
+    {
+        using (process)
+        {
+            await Task.Delay(250);
+            try
             {
-                _status = "error";
-                _error = $"下载更新失败：{ex.Message}";
-                _message = _error;
+                if (!process.HasExited)
+                {
+                    try { _requestQuit?.Invoke(); } catch { }
+                    await process.WaitForExitAsync();
+                }
             }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                lock (_gate) FailLocked($"无法确认更新程序状态：{ex.Message}");
+                return;
+            }
+            // If we can still observe the helper exiting, it never replaced the running application.
+            lock (_gate) FailLocked("安装未完成，请关闭正在运行的任务后重试。");
         }
     }
 
-    public UpdateStateSnapshot ApplyUpdate()
+    private static void DiscardStage(string stageDir, string scriptPath)
     {
-        string zipPath;
-        lock (_gate)
-        {
-            if (!_canAutoUpdate)
-                throw new InvalidOperationException(_blockedReason.Length > 0 ? _blockedReason : "当前环境不支持应用内自动安装。");
-            if (_status != "ready" || string.IsNullOrWhiteSpace(_downloadedFilePath) || !File.Exists(_downloadedFilePath))
-                throw new InvalidOperationException("请先下载并校验更新包。");
-            zipPath = _downloadedFilePath;
-        }
-
-        var prep = PrepareStagingAndScript(zipPath, _installDir, _updatesDir, Environment.ProcessId);
-
-        var psi = new ProcessStartInfo("powershell.exe")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetTempPath()
-        };
-        psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-ExecutionPolicy");
-        psi.ArgumentList.Add("Bypass");
-        psi.ArgumentList.Add("-WindowStyle");
-        psi.ArgumentList.Add("Hidden");
-        psi.ArgumentList.Add("-File");
-        psi.ArgumentList.Add(prep.ScriptPath);
-
-        Process.Start(psi);
-
-        UpdateStateSnapshot snapshot;
-        lock (_gate)
-        {
-            _status = "applying";
-            _message = "正在关闭并安装新版本，应用将自动重启…";
-            snapshot = SnapshotLocked();
-        }
-
-        if (_requestQuit is not null)
-        {
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(250);
-                try { _requestQuit(); } catch { }
-            });
-        }
-
-        return snapshot;
+        TryDeleteFile(scriptPath);
+        try { Directory.Delete(stageDir, recursive: true); } catch { }
     }
 
     public static (string StageDir, string PayloadDir, string ScriptPath) PrepareStagingAndScript(
@@ -568,71 +533,106 @@ public sealed class UpdateService : IDisposable
         var stageDir = Path.Combine(updatesDir, $"stage-{Guid.NewGuid():N}");
         Directory.CreateDirectory(stageDir);
 
-        ExtractArchiveSafely(zipPath, stageDir);
-
-        var payloadDir = ResolvePayloadDirectory(stageDir)
-            ?? throw new InvalidOperationException("解压后的更新包中未找到 ChorusCode.exe。");
-
         var logPath = Path.Combine(updatesDir, "update.log");
         var scriptPath = Path.Combine(Path.GetTempPath(), $"chorus-apply-update-{Guid.NewGuid():N}.ps1");
+        try
+        {
+            ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
+            var payloadDir = File.Exists(Path.Combine(stageDir, "ChorusCode.exe")) ? stageDir
+                : Directory.EnumerateDirectories(stageDir).FirstOrDefault(dir => File.Exists(Path.Combine(dir, "ChorusCode.exe")))
+                    ?? throw new InvalidOperationException("解压后的更新包中未找到 ChorusCode.exe。");
 
-        var script = $$"""
-            param()
-            $ErrorActionPreference = 'Stop'
-            $TargetPid = {{targetPid}}
-            $SourceDir = '{{EscapePsSingleQuote(payloadDir)}}'
-            $TargetDir = '{{EscapePsSingleQuote(Path.GetFullPath(installDir).TrimEnd('\\'))}}'
-            $StageDir  = '{{EscapePsSingleQuote(stageDir)}}'
-            $ZipPath   = '{{EscapePsSingleQuote(zipPath)}}'
-            $LogPath   = '{{EscapePsSingleQuote(logPath)}}'
+            var script = $$"""
+                param()
+                $ErrorActionPreference = 'Stop'
+                $TargetPid = {{targetPid}}
+                $SourceDir = '{{EscapePsSingleQuote(payloadDir)}}'
+                $TargetDir = '{{EscapePsSingleQuote(Path.GetFullPath(installDir).TrimEnd('\\'))}}'
+                $StageDir  = '{{EscapePsSingleQuote(stageDir)}}'
+                $ZipPath   = '{{EscapePsSingleQuote(zipPath)}}'
+                $LogPath   = '{{EscapePsSingleQuote(logPath)}}'
 
-            function Write-UpdateLog([string]$msg) {
-              try {
-                $line = "[$(Get-Date -Format 'o')] $msg"
-                Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
-              } catch {}
-            }
-
-            Write-UpdateLog "Waiting for ChorusCode PID=$TargetPid to exit..."
-            for ($i = 0; $i -lt 120; $i++) {
-              if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
-              Start-Sleep -Milliseconds 250
-            }
-
-            Write-UpdateLog "Copying updated files from $SourceDir to $TargetDir..."
-            $copied = $false
-            for ($attempt = 1; $attempt -le 8; $attempt++) {
-              try {
-                # Copy-Item appends the source name when the destination directory already exists.
-                Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
-                  if ($_.Name -ieq 'data') { return }
-                  Copy-Item -LiteralPath $_.FullName -Destination $TargetDir -Recurse -Force
+                function Write-UpdateLog([string]$msg) {
+                  try {
+                    $line = "[$(Get-Date -Format 'o')] $msg"
+                    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+                  } catch {}
                 }
-                $copied = $true
-                break
-              } catch {
-                Write-UpdateLog "Attempt $attempt copy failed: $($_.Exception.Message)"
-                Start-Sleep -Milliseconds 500
-              }
-            }
 
-            if ($copied) {
-              Write-UpdateLog "Copy succeeded. Cleaning staging files and restarting..."
-              try { if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force } } catch {}
-              try { if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force } } catch {}
-              $exe = Join-Path $TargetDir 'ChorusCode.exe'
-              if (Test-Path -LiteralPath $exe) {
-                Start-Process -FilePath $exe -WorkingDirectory $TargetDir
-              }
-            } else {
-              Write-UpdateLog "Update copy failed after retries."
-            }
+                $BackupDir = "$StageDir.previous"
+                $preserveBackup = $false
+                try {
+                  Write-UpdateLog "Waiting for ChorusCode PID=$TargetPid to exit..."
+                  for ($i = 0; $i -lt 120; $i++) {
+                    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
+                    Start-Sleep -Milliseconds 250
+                  }
+                  if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) { throw 'Exit timed out.' }
 
-            try { Remove-Item -LiteralPath $PSCommandPath -Force } catch {}
-            """;
+                  # Preserve each file before its first write. Roll back only attempted copies.
+                  $paths = [Collections.Generic.List[string]]::new()
+                  try {
+                    $payload = Get-ChildItem -LiteralPath $SourceDir -Force | Where-Object { $_.Name -ine 'data' } | ForEach-Object {
+                      $_
+                      if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -Force }
+                    }
+                    foreach ($file in $payload) {
+                      $rel = $file.FullName.Substring($SourceDir.Length + 1)
+                      $target = [IO.Path]::Combine($TargetDir, $rel)
+                      if ($file.PSIsContainer) { [void][IO.Directory]::CreateDirectory($target); continue }
+                      if ([IO.Directory]::Exists($target)) { throw "A directory occupies $target" }
+                      if ([IO.File]::Exists($target)) {
+                        $backup = [IO.Path]::Combine($BackupDir, $rel)
+                        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($backup))
+                        [IO.File]::Copy($target, $backup)
+                      }
+                      $paths.Add($rel)
+                      for ($attempt = 1; $attempt -le 8; $attempt++) {
+                        try {
+                          Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+                          break
+                        } catch {
+                          if ($attempt -eq 8) { throw }
+                          Start-Sleep -Milliseconds 500
+                        }
+                      }
+                    }
+                    Start-Process -FilePath (Join-Path $TargetDir 'ChorusCode.exe') -WorkingDirectory $TargetDir
+                  } catch {
+                    Write-UpdateLog "Install failed: $_. Restoring previous files."
+                    foreach ($rel in $paths) {
+                      $target = [IO.Path]::Combine($TargetDir, $rel)
+                      $backup = [IO.Path]::Combine($BackupDir, $rel)
+                      try {
+                        if ([IO.File]::Exists($backup)) { [IO.File]::Copy($backup, $target, $true) }
+                        elseif ([IO.File]::Exists($target)) { [IO.File]::Delete($target) }
+                      } catch {
+                        $preserveBackup = $true
+                        Write-UpdateLog "Restore failed for $rel. Backup: $BackupDir. $_"
+                      }
+                    }
+                    throw
+                  }
+                  Write-UpdateLog "Update complete."
+                  Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                } catch {
+                  Write-UpdateLog "Update stopped: $_"
+                  exit 1
+                } finally {
+                  if (-not $preserveBackup) { Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }
+                  Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+                  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+                }
+                """;
 
-        File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        return (stageDir, payloadDir, scriptPath);
+            File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            return (stageDir, payloadDir, scriptPath);
+        }
+        catch
+        {
+            DiscardStage(stageDir, scriptPath);
+            throw;
+        }
     }
 
     private static string EscapePsSingleQuote(string value) => value.Replace("'", "''");
@@ -703,49 +703,6 @@ public sealed class UpdateService : IDisposable
         {
             return (false, $"更新包损坏或无法读取：{ex.Message}");
         }
-    }
-
-    private static void ExtractArchiveSafely(string zipPath, string destinationDir)
-    {
-        var destRoot = Path.GetFullPath(destinationDir);
-        if (!destRoot.EndsWith(Path.DirectorySeparatorChar))
-            destRoot += Path.DirectorySeparatorChar;
-
-        using var archive = ZipFile.OpenRead(zipPath);
-        foreach (var entry in archive.Entries)
-        {
-            if (string.IsNullOrEmpty(entry.FullName)) continue;
-            var relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
-            var targetPath = Path.GetFullPath(Path.Combine(destRoot, relative));
-            if (!targetPath.StartsWith(destRoot, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException($"拒绝解压越权路径：{entry.FullName}");
-
-            if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
-            {
-                Directory.CreateDirectory(targetPath);
-                continue;
-            }
-
-            var parent = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrEmpty(parent))
-                Directory.CreateDirectory(parent);
-
-            entry.ExtractToFile(targetPath, overwrite: true);
-        }
-    }
-
-    private static string? ResolvePayloadDirectory(string stageDir)
-    {
-        if (File.Exists(Path.Combine(stageDir, "ChorusCode.exe")))
-            return stageDir;
-
-        var subDirs = Directory.GetDirectories(stageDir);
-        foreach (var dir in subDirs)
-        {
-            if (File.Exists(Path.Combine(dir, "ChorusCode.exe")))
-                return dir;
-        }
-        return null;
     }
 
     private async Task<UpdateManifest?> FetchManifestAsync(CancellationToken ct)
@@ -966,14 +923,14 @@ public sealed class UpdateService : IDisposable
     private UpdateStateSnapshot SnapshotLocked() => new(
         CurrentVersion: _currentVersion,
         Status: _status,
-        LatestVersion: _latestVersion,
-        Tag: _tag,
-        PublishedAt: _publishedAt,
-        ReleaseNotes: _releaseNotes,
-        ReleaseUrl: _releaseUrl,
-        AssetName: _assetName,
-        DownloadUrl: _downloadUrl,
-        ExpectedSha256: _expectedSha256,
+        LatestVersion: _manifest?.Version ?? "",
+        Tag: _manifest?.Tag ?? "",
+        PublishedAt: _manifest?.PublishedAt ?? "",
+        ReleaseNotes: _manifest?.Notes ?? "",
+        ReleaseUrl: _manifest?.ReleaseUrl ?? "",
+        AssetName: _manifest?.AssetName ?? "",
+        DownloadUrl: _manifest?.DownloadUrl ?? "",
+        ExpectedSha256: _manifest?.Sha256 ?? "",
         VerifiedSha256: _verifiedSha256,
         DownloadedBytes: _downloadedBytes,
         TotalBytes: _totalBytes,
@@ -983,5 +940,5 @@ public sealed class UpdateService : IDisposable
         Error: _error,
         CheckedAt: _checkedAt,
         Message: _message,
-        Highlights: _highlights);
+        Highlights: _manifest?.Highlights);
 }

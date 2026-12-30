@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentCollab.Server.Drivers;
@@ -13,6 +15,10 @@ namespace AgentCollab.Server;
 /// </summary>
 public static class ServerHost
 {
+    private const string RelayEndpointError = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。";
+    private static readonly List<TeamPreset> BuiltInTeams = WorkspaceToolService.GetBuiltInPresets();
+    private static readonly HashSet<string> BuiltInTeamIds = new(BuiltInTeams.Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
+
     private static bool MatchesUiVersion(string folder)
     {
         var marker = Path.Combine(folder, "chorus-ui.version");
@@ -76,12 +82,13 @@ public static class ServerHost
         builder.Services.AddSingleton<DelegationService>();
         builder.Services.AddSingleton<GroupChatOrchestrator>();
         builder.Services.AddSingleton<ArenaService>();
-        builder.Services.AddSingleton(new UpdateService(
+        builder.Services.AddSingleton(_ => new UpdateService(
             dataDir: dataDir,
             isDesktop: desktopBridge is not null,
             requestQuit: desktopBridge is not null ? () => desktopBridge.QuitApplication() : null));
 
         var app = builder.Build();
+        app.Lifetime.ApplicationStopped.Register(app.Services.GetRequiredService<AppDatabase>().ClearConnectionPool);
         if (desktopBridge is not null) ArgumentException.ThrowIfNullOrEmpty(desktopSession);
 
         if (desktopBridge is not null)
@@ -127,14 +134,23 @@ public static class ServerHost
         app.UseDefaultFiles();
         app.UseStaticFiles();
 
-        var jsonOpts = new JsonSerializerOptions
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            Converters = { new JsonStringEnumConverter() }
-        };
+        var jsonOpts = app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>().Value.SerializerOptions;
+        MapPreferences(app);
+        MapDesktop(app, dataDir, desktopBridge, pickFolderAsync);
+        MapLibrary(app);
+        MapWorkspace(app);
+        MapAgents(app, jsonOpts);
+        MapConversations(app);
+        MapMessages(app);
+        MapTasks(app);
+        MapGit(app);
+        MapTerminal(app);
+        MapEvents(app, jsonOpts);
+        return app;
+    }
 
-        // ---- System & Settings API ----
-
+    private static void MapPreferences(WebApplication app)
+    {
         app.MapGet("/api/usage", (string? group, long? messageId, AppDatabase db) => Results.Ok(db.UsageBreakdown(group, messageId)));
         app.MapGet("/api/preferences", (AppDatabase db) => Results.Ok(db.GetWorkspacePreferences()));
         app.MapPut("/api/preferences/project", (ProjectPreferences req, AppDatabase db) => Results.Ok(db.SaveProjectPreference(req)));
@@ -153,46 +169,54 @@ public static class ServerHost
             db.SetPin(id, messageId, pinned, requirement == true);
             return Results.NoContent();
         });
-        app.MapGet("/api/conversations/{id}/context", async (string id, AppDatabase db, GitWorktreeService git) =>
+        app.MapGet("/api/conversations/{id}/context", async (string id, long? before, int? limit, AppDatabase db, GitWorktreeService git) =>
         {
             var room = db.GetConversation(id);
             if (room is null) return Results.NotFound();
-            var messages = db.GetMessages(id);
-            var pins = db.GetPins(id);
             var root = string.IsNullOrEmpty(room.WorktreePath) ? room.WorkspacePath : room.WorktreePath;
             var status = "";
-            try { status = (await git.GetDiffSummaryAsync(root)).StatusShort; }
+            try { if (before is null) status = (await git.GetDiffSummaryAsync(root, listOnly: true)).StatusShort; }
             catch (Exception ex) when (ex is IOException or InvalidOperationException) { status = "工作区状态不可用"; }
-            return Results.Ok(new
-            {
-                changes = status,
-                messages = messages.Where(m => m.Status != MessageStatuses.Streaming).Select(m => new
-                {
-                    m.Id, m.SenderName, m.SenderType, m.Content, m.Status,
-                    attachmentsJson = m.SenderType == "user" ? m.AttachmentsJson : "[]",
-                    pinned = pins.Contains(m.Id)
-                }),
-                tasks = db.GetTasks(id).Select(t => new { t.Title, t.Status, t.ResultSummary })
-            });
+            return Results.Ok(db.HandoffContext(id, before, limit, status));
         });
 
         app.MapGet("/api/settings", (AppDatabase db) => Results.Ok(db.GetAppSettings()));
 
         app.MapPut("/api/settings", (AppSettings req, AppDatabase db) =>
+            Results.Ok(db.UpdateAppSettings(prev => RecordDefaultWorkspace(prev, req))));
+
+        app.MapPatch("/api/settings", (System.Text.Json.Nodes.JsonObject patch, AppDatabase db) =>
         {
-            var prev = db.GetAppSettings();
-            var next = req;
-            var defaultWs = (req.DefaultWorkspace ?? string.Empty).Trim();
-            if (!string.IsNullOrEmpty(defaultWs) &&
-                (!string.Equals(prev.DefaultWorkspace, defaultWs, StringComparison.OrdinalIgnoreCase) ||
-                 !(req.RecentWorkspaces ?? []).Any(x => string.Equals(x?.Trim(), defaultWs, StringComparison.OrdinalIgnoreCase))))
+            try
             {
-                next = req.WithRecordedWorkspace(defaultWs);
+                return Results.Ok(db.UpdateAppSettings(current =>
+                {
+                    var fields = JsonSerializer.SerializeToNode(current, JsonSerializerOptions.Web)!.AsObject();
+                    foreach (var (key, value) in patch)
+                    {
+                        if (!fields.ContainsKey(key)) throw new JsonException();
+                        fields[key] = value?.DeepClone();
+                    }
+                    var next = fields.Deserialize<AppSettings>(JsonSerializerOptions.Web)!;
+                    if (patch.ContainsKey("modelDefaultEfforts") && next.ModelDefaultEfforts != null)
+                    {
+                        // Each picker edits one model. Normalization removes entries reset to auto.
+                        foreach (var (model, effort) in next.ModelDefaultEfforts)
+                            current.ModelDefaultEfforts[model] = effort;
+                        next.ModelDefaultEfforts = current.ModelDefaultEfforts;
+                    }
+                    return patch.ContainsKey("defaultWorkspace") ? RecordDefaultWorkspace(current, next) : next;
+                }));
             }
-            var saved = db.SaveAppSettings(next);
-            return Results.Ok(saved);
+            catch (JsonException) { return BadRequestError("设置字段或格式无效。"); }
         });
 
+        app.MapGet("/api/stats", (string? conversationId, AppDatabase db) =>
+            Results.Ok(db.GetUsageStats(conversationId)));
+    }
+
+    private static void MapDesktop(WebApplication app, string dataDir, IDesktopHostBridge? desktopBridge, Func<Task<string?>>? pickFolderAsync)
+    {
         app.MapGet("/api/system/info", (AppDatabase db) => Results.Ok(new
         {
             isDesktop = desktopBridge is not null,
@@ -250,274 +274,6 @@ public static class ServerHost
             return Results.Ok(new { opened });
         });
 
-        // ---- Teams (Built-in editable + Custom), Prompts, Rules, Files, Attachments, Stats ----
-
-        app.MapGet("/api/team-roles", () => Results.Ok(TeamRoleCatalog.All));
-
-        app.MapGet("/api/presets", (AppDatabase db) => Results.Ok(GetMergedTeams(db)));
-
-        app.MapPost("/api/presets", (CreatePresetRequest req, AppDatabase db) =>
-        {
-            if (string.IsNullOrWhiteSpace(req.Name))
-                return Results.BadRequest(new { error = "团队名称不能为空。" });
-            var preset = new TeamPreset(
-                Id: $"pre_{Guid.NewGuid():N}"[..14],
-                Name: req.Name.Trim(),
-                Description: req.Description?.Trim() ?? "",
-                GroupMode: GroupModes.IsValid(req.GroupMode) ? req.GroupMode : GroupModes.Mention,
-                UseWorktree: req.UseWorktree,
-                Roles: NormalizePresetRoles(req.Roles),
-                IsCustom: true,
-                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops),
-                RequireStageApproval: req.RequireStageApproval ?? false
-            );
-            return Results.Ok(db.UpsertCustomPreset(preset));
-        });
-
-        app.MapPut("/api/presets/{id}", (string id, CreatePresetRequest req, AppDatabase db) =>
-        {
-            if (string.IsNullOrWhiteSpace(req.Name))
-                return Results.BadRequest(new { error = "团队名称不能为空。" });
-            var preset = new TeamPreset(
-                Id: id,
-                Name: req.Name.Trim(),
-                Description: req.Description?.Trim() ?? "",
-                GroupMode: GroupModes.IsValid(req.GroupMode) ? req.GroupMode : GroupModes.Mention,
-                UseWorktree: req.UseWorktree,
-                Roles: NormalizePresetRoles(req.Roles),
-                IsCustom: !IsBuiltInTeamId(id),
-                MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops),
-                RequireStageApproval: req.RequireStageApproval ?? false
-            );
-            db.UpsertCustomPreset(preset);
-            var updated = GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            return Results.Ok(updated ?? preset);
-        });
-
-        app.MapPost("/api/presets/{id}/reset", (string id, AppDatabase db) =>
-        {
-            if (!IsBuiltInTeamId(id))
-                return Results.BadRequest(new { error = "仅内置团队支持恢复默认配置。" });
-            db.DeleteCustomPreset(id);
-            var restored = GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            return restored is not null ? Results.Ok(restored) : Results.NotFound();
-        });
-
-        app.MapPost("/api/teams/{id}/launch", async (string id, LaunchTeamRequest? req, AppDatabase db, GitWorktreeService git) =>
-        {
-            var team = GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
-            if (team is null) return Results.NotFound(new { error = "未找到指定的团队。" });
-
-            var usableAgents = db.GetAgents()
-                .Where(a => a.Installed && a.Enabled && a.Driver != AgentDriverType.OpenAiCompatible)
-                .ToList();
-            if (usableAgents.Count == 0)
-                return Results.BadRequest(new { error = "当前没有已安装并启用的本地智能体，请先在设置中安装或启用 CLI。" });
-
-            var workspace = !string.IsNullOrWhiteSpace(req?.WorkspacePath)
-                ? req!.WorkspacePath!.Trim()
-                : db.GetAppSettings().DefaultWorkspace;
-            if (string.IsNullOrWhiteSpace(workspace))
-                workspace = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-
-            workspace = WorkspacePath.Require(workspace);
-
-            var title = !string.IsNullOrWhiteSpace(req?.Title) ? req.Title.Trim() : team.Name;
-            var roles = new List<CreateMemberInput>();
-            foreach (var role in team.Roles)
-            {
-                if (role is null) return Results.BadRequest(new { error = "团队中有空角色，请先编辑团队。" });
-                var agent = string.IsNullOrWhiteSpace(role.AgentId)
-                    ? usableAgents[roles.Count % usableAgents.Count]
-                    : usableAgents.FirstOrDefault(a => a.Id.Equals(role.AgentId, StringComparison.OrdinalIgnoreCase));
-                if (agent is null)
-                    return Results.Conflict(new { error = $"角色“{role.RoleTitle}”指定的智能体 {role.AgentId} 不可用或仅作模型提供方，请在团队设置中改选本地 CLI。" });
-                roles.Add(new CreateMemberInput(agent.Id, role.RolePrompt, role.IsModerator,
-                    role.ModelOverride, role.RoleTitle, role.Handle, RoleKey: role.RoleKey));
-            }
-            if (roles.Count == 0)
-                roles.Add(new CreateMemberInput(usableAgents[0].Id, IsModerator: true, DisplayName: usableAgents[0].Name));
-
-            return await CreateRoomAsync(db, git, title, ConversationKinds.Group, team.GroupMode,
-                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles, team, team.RequireStageApproval);
-        });
-
-        app.MapDelete("/api/presets/{id}", (string id, AppDatabase db) =>
-        {
-            if (IsBuiltInTeamId(id))
-                return Results.BadRequest(new { error = "内置团队不可删除，可点击编辑或恢复默认。" });
-            return db.DeleteCustomPreset(id) ? Results.NoContent() : Results.NotFound();
-        });
-
-        app.MapGet("/api/prompts", (AppDatabase db) => Results.Ok(db.GetPromptRecipes()));
-
-        app.MapPost("/api/prompts", (UpsertPromptRecipeRequest req, AppDatabase db) =>
-        {
-            if (string.IsNullOrWhiteSpace(req.Title) || string.IsNullOrWhiteSpace(req.Content))
-                return Results.BadRequest(new { error = "配方标题和内容不能为空。" });
-            var saved = db.UpsertPromptRecipe(new PromptRecipe
-            {
-                Id = req.Id ?? string.Empty,
-                Title = req.Title,
-                Category = req.Category ?? "通用",
-                Content = req.Content
-            });
-            return Results.Ok(saved);
-        });
-
-        app.MapPut("/api/prompts/{id}", (string id, UpsertPromptRecipeRequest req, AppDatabase db) =>
-        {
-            if (string.IsNullOrWhiteSpace(req.Title) || string.IsNullOrWhiteSpace(req.Content))
-                return Results.BadRequest(new { error = "配方标题和内容不能为空。" });
-            return Results.Ok(db.UpsertPromptRecipe(new PromptRecipe
-            {
-                Id = id,
-                Title = req.Title,
-                Category = req.Category ?? "通用",
-                Content = req.Content
-            }));
-        });
-
-        app.MapDelete("/api/prompts/{id}", (string id, AppDatabase db) =>
-            db.DeletePromptRecipe(id) ? Results.NoContent() : Results.NotFound());
-
-        app.MapGet("/api/library/export", (AppDatabase db) =>
-            Results.Ok(new LibraryExportBundle(db.GetPromptRecipes(), db.GetCustomPresets())));
-
-        app.MapPost("/api/library/import", (LibraryExportBundle bundle, AppDatabase db) =>
-        {
-            var prompts = bundle.Prompts ?? [];
-            var teams = bundle.Presets ?? [];
-            if (prompts.Any(p => p is null || string.IsNullOrWhiteSpace(p.Title) || string.IsNullOrWhiteSpace(p.Content)))
-                return Results.BadRequest(new { error = "有配方缺少标题或正文，请检查导入文件。" });
-            if (teams.Any(t => t is null || string.IsNullOrWhiteSpace(t.Name) || t.Roles is null || t.Roles.Any(r => r is null)))
-                return Results.BadRequest(new { error = "有团队缺少名称或角色配置，请检查导入文件。" });
-
-            db.ImportLibrary(prompts, teams);
-            return Results.Ok(new { promptCount = prompts.Count, presetCount = teams.Count });
-        });
-
-        app.MapGet("/api/workspace/rules", (string? workspacePath, AppDatabase db, WorkspaceToolService ws) =>
-        {
-            var settings = db.GetAppSettings();
-            var root = string.IsNullOrWhiteSpace(workspacePath) ? settings.DefaultWorkspace : workspacePath;
-            var (resp, _) = ws.LoadProjectRules(root, settings.AutoInjectProjectRules);
-            return Results.Ok(resp);
-        });
-
-        app.MapPut("/api/workspace/rules", (SaveProjectRuleRequest req, AppDatabase db, WorkspaceToolService ws) =>
-        {
-            try
-            {
-                var root = string.IsNullOrWhiteSpace(req.WorkspacePath) ? db.GetAppSettings().DefaultWorkspace : req.WorkspacePath!;
-                var saved = ws.SaveProjectRuleFile(root, req.FileName, req.Content);
-                return Results.Ok(saved);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
-
-        app.MapGet("/api/search", (string? q, int? limit, string? project, string? role, AppDatabase db) =>
-            Results.Ok(db.SearchMessagesGlobal(q ?? string.Empty, limit ?? 50, project, role)));
-
-        app.MapPut("/api/inbox/{id}/{flag}", (string id, string flag, long value, AppDatabase db) =>
-        {
-            db.SetReadingState(id, flag, value);
-            return Results.Ok(new { ok = true });
-        });
-
-        app.MapGet("/api/inbox", (AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
-        {
-            var rooms = db.GetConversations();
-            return Results.Ok(new {
-                activity = db.InboxActivity(), running = rooms.Where(c => orch.IsRunning(c.Id)).Select(c => c.Id),
-                approvals = rooms.SelectMany(c => approvals.GetPending(c.Id))
-            });
-        });
-
-        app.MapGet("/api/system/ports", async (HttpContext ctx, WorkspaceToolService ws) =>
-        {
-            var ownPort = ctx.Connection.LocalPort;
-            return Results.Ok(await ws.GetListeningDevPortsAsync(ownPort));
-        });
-
-        app.MapGet("/api/workspace/files", (string? workspacePath, string? q, int? limit, AppDatabase db, WorkspaceToolService ws) =>
-        {
-            var root = string.IsNullOrWhiteSpace(workspacePath) ? db.GetAppSettings().DefaultWorkspace : workspacePath;
-            return Results.Ok(ws.SearchWorkspaceFiles(root, q, limit ?? 40));
-        });
-
-        app.MapGet("/api/workspace/inspect", (string path, string? workspacePath, AppDatabase db, WorkspaceToolService ws) =>
-        {
-            var root = string.IsNullOrWhiteSpace(workspacePath) ? db.GetAppSettings().DefaultWorkspace : workspacePath;
-            return Results.Ok(ws.InspectLocalPath(path, root));
-        });
-
-        app.MapGet("/preview-session/{token}/{*assetPath}", (string token, string assetPath, HttpContext ctx, WorkspaceToolService ws) =>
-        {
-            var resolved = ws.ResolvePreviewSessionAsset(token, assetPath);
-            if (resolved is null) return Results.NotFound();
-            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            ctx.Response.Headers["Cache-Control"] = "no-store";
-            ctx.Response.Headers["Access-Control-Allow-Origin"] = "*";
-            return Results.File(resolved.Value.FullPath, resolved.Value.MimeType, enableRangeProcessing: true);
-        });
-
-        app.MapPost("/api/system/open-external", (OpenExternalRequest req, AppDatabase db, WorkspaceToolService ws) =>
-        {
-            var root = string.IsNullOrWhiteSpace(req.WorkspacePath) ? db.GetAppSettings().DefaultWorkspace : req.WorkspacePath;
-            var effectiveReq = req with { WorkspacePath = root };
-            var res = ws.OpenExternalPath(effectiveReq);
-            return res.Opened ? Results.Ok(res) : Results.BadRequest(res);
-        });
-
-        app.MapPost("/api/attachments/image", async (UploadImageRequest req, WorkspaceToolService ws) =>
-        {
-            try
-            {
-                var saved = await ws.SaveBase64ImageAsync(req.DataUrl, req.FileName);
-                return Results.Ok(saved);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
-
-        app.MapPost("/api/attachments/file", async (UploadFileRequest req, WorkspaceToolService ws) =>
-        {
-            try
-            {
-                var saved = await ws.SaveBase64FileAsync(req.Base64Content, req.FileName);
-                return Results.Ok(saved);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
-
-        app.MapGet("/api/attachments/{fileName}", (string fileName, WorkspaceToolService ws) =>
-        {
-            var full = ws.ResolveAttachmentPath(fileName);
-            if (full is null) return Results.NotFound();
-            var ext = Path.GetExtension(full).ToLowerInvariant();
-            var mime = ext switch
-            {
-                ".jpg" or ".jpeg" => "image/jpeg",
-                ".webp" => "image/webp",
-                ".gif" => "image/gif",
-                ".png" => "image/png",
-                _ => "application/octet-stream"
-            };
-            return Results.File(full, mime);
-        });
-
-        app.MapGet("/api/stats", (string? conversationId, AppDatabase db) =>
-            Results.Ok(db.GetUsageStats(conversationId)));
-
         app.MapPost("/api/system/window/minimize", () =>
         {
             if (desktopBridge is null) return Results.Ok(new { supported = false });
@@ -541,13 +297,7 @@ public static class ServerHost
 
         app.MapPost("/api/system/window/hide-to-tray", (CloseDecisionRequest? req, AppDatabase db) =>
         {
-            if (req?.Remember == true)
-            {
-                var current = db.GetAppSettings();
-                current.CloseAction = CloseActions.Minimize;
-                db.SaveAppSettings(current);
-            }
-
+            RememberCloseAction(db, req, CloseActions.Minimize);
             if (desktopBridge is null) return Results.Ok(new { supported = false });
             desktopBridge.HideToTray();
             return Results.Ok(new { supported = true });
@@ -555,122 +305,221 @@ public static class ServerHost
 
         app.MapPost("/api/system/window/quit", (CloseDecisionRequest? req, AppDatabase db) =>
         {
-            if (req?.Remember == true)
-            {
-                var current = db.GetAppSettings();
-                current.CloseAction = CloseActions.Exit;
-                db.SaveAppSettings(current);
-            }
-
+            RememberCloseAction(db, req, CloseActions.Exit);
             if (desktopBridge is null) return Results.Ok(new { supported = false });
             desktopBridge.QuitApplication();
             return Results.Ok(new { supported = true });
         });
+    }
 
-        // ---- Agents API ----
+    private static void MapLibrary(WebApplication app)
+    {
+        app.MapGet("/api/team-roles", () => Results.Ok(TeamRoleCatalog.All));
 
+        app.MapGet("/api/presets", (AppDatabase db) => Results.Ok(GetMergedTeams(db)));
+
+        app.MapPost("/api/presets", (CreatePresetRequest req, AppDatabase db) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.Name))
+                return BadRequestError("团队名称不能为空。");
+            return Results.Ok(db.UpsertCustomPreset(BuildPreset($"pre_{Guid.NewGuid():N}"[..14], true, req)));
+        });
+
+        app.MapPut("/api/presets/{id}", (string id, CreatePresetRequest req, AppDatabase db) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.Name))
+                return BadRequestError("团队名称不能为空。");
+            var preset = BuildPreset(id, !IsBuiltInTeamId(id), req);
+            db.UpsertCustomPreset(preset);
+            return Results.Ok(FindMergedTeam(db, id) ?? preset);
+        });
+
+        app.MapPost("/api/presets/{id}/reset", (string id, AppDatabase db) =>
+        {
+            if (!IsBuiltInTeamId(id))
+                return BadRequestError("仅内置团队支持恢复默认配置。");
+            db.DeleteCustomPreset(id);
+            var restored = FindMergedTeam(db, id);
+            return restored is not null ? Results.Ok(restored) : Results.NotFound();
+        });
+
+        app.MapPost("/api/teams/{id}/launch", async (string id, LaunchTeamRequest? req, AppDatabase db, GitWorktreeService git) =>
+        {
+            var team = FindMergedTeam(db, id);
+            if (team is null) return Results.NotFound(new { error = "未找到指定的团队。" });
+
+            var usableAgents = db.GetAgents()
+                .Where(a => a.Installed && a.Enabled && a.Driver != AgentDriverType.OpenAiCompatible)
+                .ToList();
+            if (usableAgents.Count == 0)
+                return BadRequestError("当前没有已安装并启用的本地智能体，请先在设置中安装或启用 CLI。");
+
+            var workspace = !string.IsNullOrWhiteSpace(req?.WorkspacePath)
+                ? req!.WorkspacePath!.Trim()
+                : db.GetAppSettings().DefaultWorkspace;
+            if (string.IsNullOrWhiteSpace(workspace))
+                workspace = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            workspace = WorkspacePath.Require(workspace);
+
+            var title = !string.IsNullOrWhiteSpace(req?.Title) ? req.Title.Trim() : team.Name;
+            var roles = new List<CreateMemberInput>();
+            foreach (var role in team.Roles)
+            {
+                if (role is null) return BadRequestError("团队中有空角色，请先编辑团队。");
+                var agent = string.IsNullOrWhiteSpace(role.AgentId)
+                    ? usableAgents[roles.Count % usableAgents.Count]
+                    : usableAgents.FirstOrDefault(a => a.Id.Equals(role.AgentId, StringComparison.OrdinalIgnoreCase));
+                if (agent is null)
+                    return Results.Conflict(new { error = $"角色“{role.RoleTitle}”指定的智能体 {role.AgentId} 不可用或仅作模型提供方，请在团队设置中改选本地 CLI。" });
+                roles.Add(new CreateMemberInput(agent.Id, role.RolePrompt, role.IsModerator,
+                    role.ModelOverride, role.RoleTitle, role.Handle, RoleKey: role.RoleKey));
+            }
+            if (roles.Count == 0)
+                roles.Add(new CreateMemberInput(usableAgents[0].Id, IsModerator: true, DisplayName: usableAgents[0].Name));
+
+            return await CreateRoomAsync(db, git, title, ConversationKinds.Group, team.GroupMode,
+                team.MaxAutoHops, workspace, req?.UseWorktree ?? team.UseWorktree, roles, team, team.RequireStageApproval);
+        });
+
+        app.MapDelete("/api/presets/{id}", (string id, AppDatabase db) =>
+        {
+            if (IsBuiltInTeamId(id))
+                return BadRequestError("内置团队不可删除，可点击编辑或恢复默认。");
+            return db.DeleteCustomPreset(id) ? Results.NoContent() : Results.NotFound();
+        });
+
+        app.MapGet("/api/prompts", (AppDatabase db) => Results.Ok(db.GetPromptRecipes()));
+
+        app.MapPost("/api/prompts", (UpsertPromptRecipeRequest req, AppDatabase db) =>
+            SavePrompt(db, req.Id ?? string.Empty, req));
+
+        app.MapPut("/api/prompts/{id}", (string id, UpsertPromptRecipeRequest req, AppDatabase db) =>
+            SavePrompt(db, id, req));
+
+        app.MapDelete("/api/prompts/{id}", (string id, AppDatabase db) =>
+            db.DeletePromptRecipe(id) ? Results.NoContent() : Results.NotFound());
+
+        app.MapGet("/api/library/export", (AppDatabase db) =>
+            Results.Ok(new LibraryExportBundle(db.GetPromptRecipes(), db.GetCustomPresets())));
+
+        app.MapPost("/api/library/import", (LibraryExportBundle bundle, AppDatabase db) =>
+        {
+            var prompts = bundle.Prompts ?? [];
+            var teams = bundle.Presets ?? [];
+            if (prompts.Any(p => p is null || string.IsNullOrWhiteSpace(p.Title) || string.IsNullOrWhiteSpace(p.Content)))
+                return BadRequestError("有配方缺少标题或正文，请检查导入文件。");
+            if (teams.Any(t => t is null || string.IsNullOrWhiteSpace(t.Name) || t.Roles is null || t.Roles.Any(r => r is null)))
+                return BadRequestError("有团队缺少名称或角色配置，请检查导入文件。");
+
+            db.ImportLibrary(prompts, teams);
+            return Results.Ok(new { promptCount = prompts.Count, presetCount = teams.Count });
+        });
+    }
+
+    private static void MapWorkspace(WebApplication app)
+    {
+        app.MapGet("/api/workspace/rules", (string? workspacePath, AppDatabase db, WorkspaceToolService ws) =>
+        {
+            var settings = db.GetAppSettings();
+            var root = string.IsNullOrWhiteSpace(workspacePath) ? settings.DefaultWorkspace : workspacePath;
+            var (resp, _) = ws.LoadProjectRules(root, settings.AutoInjectProjectRules);
+            return Results.Ok(resp);
+        });
+
+        app.MapPut("/api/workspace/rules", (SaveProjectRuleRequest req, AppDatabase db, WorkspaceToolService ws) =>
+            Results.Ok(ws.SaveProjectRuleFile(
+                ResolveWorkspaceRoot(db, req.WorkspacePath), req.FileName, req.Content)));
+
+        app.MapGet("/api/search", (string? q, int? limit, string? project, string? role, AppDatabase db, CancellationToken ct) =>
+            Results.Ok(db.SearchMessagesGlobal(q ?? string.Empty, limit ?? 50, project, role, ct)));
+
+        app.MapPut("/api/inbox/{id}/{flag}", (string id, string flag, long value, AppDatabase db) =>
+        {
+            db.SetReadingState(id, flag, value);
+            return Results.Ok(new { ok = true });
+        });
+
+        app.MapGet("/api/inbox", (AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
+        {
+            var (activity, rooms) = db.ReadInbox();
+            return Results.Ok(new {
+                activity, running = rooms.Where(orch.IsRunning),
+                approvals = approvals.GetPending().Where(a => rooms.Contains(a.ConversationId))
+            });
+        });
+
+        app.MapGet("/api/system/ports", async (HttpContext ctx, WorkspaceToolService ws) =>
+        {
+            var ownPort = ctx.Connection.LocalPort;
+            return Results.Ok(await ws.GetListeningDevPortsAsync(ownPort));
+        });
+
+        app.MapGet("/api/workspace/files", (string? workspacePath, string? q, int? limit, AppDatabase db, WorkspaceToolService ws) =>
+        {
+            var root = ResolveWorkspaceRoot(db, workspacePath);
+            return Results.Ok(ws.SearchWorkspaceFiles(root, q, limit ?? 40));
+        });
+
+        app.MapGet("/api/workspace/inspect", (string path, string? workspacePath, AppDatabase db, WorkspaceToolService ws) =>
+        {
+            var root = ResolveWorkspaceRoot(db, workspacePath);
+            return Results.Ok(ws.InspectLocalPath(path, root));
+        });
+
+        app.MapGet("/preview-session/{token}/{*assetPath}", (string token, string assetPath, HttpContext ctx, WorkspaceToolService ws) =>
+        {
+            var resolved = ws.ResolvePreviewSessionAsset(token, assetPath);
+            if (resolved is null) return Results.NotFound();
+            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            ctx.Response.Headers["Access-Control-Allow-Origin"] = "*";
+            return Results.File(resolved.Value.FullPath, resolved.Value.MimeType, enableRangeProcessing: true);
+        });
+
+        app.MapPost("/api/system/open-external", (OpenExternalRequest req, AppDatabase db, WorkspaceToolService ws) =>
+        {
+            var root = ResolveWorkspaceRoot(db, req.WorkspacePath);
+            var effectiveReq = req with { WorkspacePath = root };
+            var res = ws.OpenExternalPath(effectiveReq);
+            return res.Opened ? Results.Ok(res) : Results.BadRequest(res);
+        });
+
+        app.MapPost("/api/attachments/image", async (UploadImageRequest req, WorkspaceToolService ws) =>
+            Results.Ok(await ws.SaveBase64ImageAsync(req.DataUrl, req.FileName)));
+
+        app.MapPost("/api/attachments/file", async (UploadFileRequest req, WorkspaceToolService ws) =>
+            Results.Ok(await ws.SaveBase64FileAsync(req.Base64Content, req.FileName)));
+
+        app.MapGet("/api/attachments/{fileName}", (string fileName, WorkspaceToolService ws) =>
+        {
+            var full = ws.ResolveAttachmentPath(fileName);
+            if (full is null) return Results.NotFound();
+            var ext = Path.GetExtension(full).ToLowerInvariant();
+            var mime = ext switch
+            {
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".webp" => "image/webp",
+                ".gif" => "image/gif",
+                ".png" => "image/png",
+                _ => "application/octet-stream"
+            };
+            return Results.File(full, mime);
+        });
+    }
+
+    private static void MapAgents(WebApplication app, JsonSerializerOptions jsonOpts)
+    {
         app.MapGet("/api/agents/discovery-status", (ProviderDiscoveryService svc) => Results.Ok(new { pending = svc.Pending, error = svc.Error }));
 
         app.MapGet("/api/agents", (AppDatabase db) => Results.Ok(db.GetAgents()));
 
-        app.MapPost("/api/agents/discover", async (ProviderDiscoveryService svc) =>
-        {
-            var agents = await svc.DiscoverAndSyncAsync();
-            return Results.Ok(agents);
-        });
+        app.MapPost("/api/agents/discover", async (ProviderDiscoveryService svc) => Results.Ok(await svc.DiscoverAndSyncAsync()));
 
-        app.MapPost("/api/agents", async (UpsertAgentRequest req, AppDatabase db, ProviderDiscoveryService svc, AcpAgentDriver acpDriver) =>
-        {
-            var id = string.IsNullOrWhiteSpace(req.Id) ? $"custom_{Guid.NewGuid():N}" : req.Id.Trim();
-            if (db.GetAgent(id) is not null) return Results.Conflict(new { error = "智能体标识已存在。" });
-            var handle = req.Handle?.Trim().TrimStart('@').ToLowerInvariant();
-            var protocol = req.Driver == AgentDriverType.OpenAiCompatible
-                ? ModelProviderProtocols.Normalize(req.Protocol)
-                : string.Empty;
-            if (req.Driver == AgentDriverType.OpenAiCompatible)
-            {
-                var validEndpoint = protocol == ModelProviderProtocols.OpenAiCompletions
-                    ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
-                    : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
-                if (!validEndpoint)
-                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
-                if (string.IsNullOrWhiteSpace(handle))
-                    handle = MakeFriendlyRelayHandle(req.Name, req.CustomBaseUrl, db.GetAgents());
-            }
-            else if (string.IsNullOrWhiteSpace(req.CommandPath))
-            {
-                return Results.BadRequest(new { error = "命令路径不能为空。" });
-            }
-            if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(handle))
-                return Results.BadRequest(new { error = "名称和 Handle 不能为空。" });
-
-            var agent = new AgentConfig
-            {
-                Id = id,
-                Name = req.Name.Trim(),
-                Handle = handle,
-                Driver = req.Driver,
-                CommandPath = req.CommandPath?.Trim() ?? "",
-                CommandArgs = req.CommandArgs ?? [],
-                DefaultModel = req.DefaultModel?.Trim() ?? "",
-                PermissionMode = string.IsNullOrWhiteSpace(req.PermissionMode) ? "default" : req.PermissionMode.Trim(),
-                Color = string.IsNullOrWhiteSpace(req.Color) ? "#FBBF24" : req.Color.Trim(),
-                Enabled = req.Enabled,
-                IsCustom = true,
-                CustomBaseUrl = req.CustomBaseUrl?.Trim() ?? "",
-                CustomApiKey = req.CustomApiKey?.Trim() ?? "",
-                Protocol = protocol,
-                EnvVars = req.EnvVars ?? []
-            };
-            db.UpsertAgent(agent);
-            acpDriver.ResetClient(id);
-            var updated = await svc.ProbeSingleAgentAsync(id);
-            return Results.Ok(updated ?? agent);
-        });
-
-        app.MapPut("/api/agents/{id}", async (string id, UpsertAgentRequest req, AppDatabase db, ProviderDiscoveryService svc, AcpAgentDriver acpDriver) =>
-        {
-            var existing = db.GetAgent(id);
-            if (existing is null) return Results.NotFound();
-
-            if (existing.Driver == AgentDriverType.OpenAiCompatible && req.Driver != existing.Driver)
-                return Results.BadRequest(new { error = "不可修改已保存模型提供方的驱动类型。" });
-            var nextProtocol = existing.Driver == AgentDriverType.OpenAiCompatible || req.Driver == AgentDriverType.OpenAiCompatible
-                ? ModelProviderProtocols.Normalize(req.Protocol ?? existing.Protocol)
-                : string.Empty;
-            if (req.Driver == AgentDriverType.OpenAiCompatible)
-            {
-                var nextEndpoint = req.CustomBaseUrl?.Trim() ?? existing.CustomBaseUrl;
-                var validNext = ModelProviderRouting.TryNormalizeEndpoints(nextEndpoint, nextProtocol, out var nextBase, out _, out _);
-                if (!validNext)
-                    return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
-                if (req.CustomApiKey is null && existing.CustomApiKey.Length > 0 &&
-                    (!ModelProviderRouting.TryNormalizeEndpoints(existing.CustomBaseUrl, ModelProviderProtocols.Normalize(existing.Protocol), out var oldBase, out _, out _) ||
-                     !nextBase.Equals(oldBase, StringComparison.Ordinal)))
-                    return Results.BadRequest(new { error = "更改端点时，请更新或清除已保存的 API Key。" });
-            }
-
-            existing.Name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim();
-            existing.Handle = string.IsNullOrWhiteSpace(req.Handle) ? existing.Handle : req.Handle.Trim().TrimStart('@').ToLowerInvariant();
-            existing.Driver = req.Driver;
-            existing.Protocol = nextProtocol;
-            existing.CommandPath = string.IsNullOrWhiteSpace(req.CommandPath) ? existing.CommandPath : req.CommandPath.Trim();
-            if (req.CommandArgs is not null) existing.CommandArgs = req.CommandArgs;
-            existing.DefaultModel = req.DefaultModel?.Trim() ?? existing.DefaultModel;
-            existing.PermissionMode = string.IsNullOrWhiteSpace(req.PermissionMode) ? existing.PermissionMode : req.PermissionMode.Trim();
-            existing.Color = string.IsNullOrWhiteSpace(req.Color) ? existing.Color : req.Color.Trim();
-            existing.Enabled = req.Enabled;
-            if (req.CustomBaseUrl is not null) existing.CustomBaseUrl = req.CustomBaseUrl.Trim();
-            if (req.CustomApiKey is not null) existing.CustomApiKey = req.CustomApiKey.Trim();
-            if (req.EnvVars is not null)
-                existing.EnvVars = req.EnvVars.ToDictionary(kv => kv.Key, kv =>
-                    string.IsNullOrEmpty(kv.Value) && existing.EnvVars.TryGetValue(kv.Key, out var saved) ? saved : kv.Value);
-
-            db.UpsertAgent(existing);
-            acpDriver.ResetClient(id);
-            var updated = await svc.ProbeSingleAgentAsync(id);
-            return Results.Ok(updated ?? existing);
-        });
+        app.MapPost("/api/agents", (UpsertAgentRequest req, AppDatabase db, ProviderDiscoveryService svc, AcpAgentDriver acpDriver) =>
+            SaveAgentAsync(null, req, db, svc, acpDriver));
+        app.MapPut("/api/agents/{id}", (string id, UpsertAgentRequest req, AppDatabase db, ProviderDiscoveryService svc, AcpAgentDriver acpDriver) =>
+            SaveAgentAsync(id, req, db, svc, acpDriver));
 
         app.MapPost("/api/agents/{id}/install", async (string id, bool? upgrade, HttpContext ctx, CliLifecycleService lifecycle, CancellationToken ct) =>
         {
@@ -712,41 +561,12 @@ public static class ServerHost
                 : Results.BadRequest(new { error = message, command });
         });
 
-        app.MapPost("/api/agents/{id}/refresh-auth", async (string id, ProviderDiscoveryService svc) =>
-        {
-            var updated = await svc.ProbeSingleAgentAsync(id);
-            return updated is null ? Results.NotFound() : Results.Ok(updated);
-        });
-
-        app.MapPost("/api/agents/{id}/refresh-models", async (string id, ProviderDiscoveryService svc) =>
-        {
-            var updated = await svc.ProbeSingleAgentAsync(id);
-            return updated is null ? Results.NotFound() : Results.Ok(updated);
-        });
+        app.MapPost("/api/agents/{id}/refresh-auth", ProbeAgentAsync);
+        app.MapPost("/api/agents/{id}/refresh-models", ProbeAgentAsync);
 
         app.MapPost("/api/relays/probe-models", async (ProbeRelayModelsRequest req, AppDatabase db, CancellationToken ct) =>
         {
-            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
-            var protocol = ModelProviderProtocols.Normalize(req.Protocol ?? savedAgent?.Protocol);
-            var valid = protocol == ModelProviderProtocols.OpenAiCompletions
-                ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
-                : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
-            if (!valid)
-                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
-
-            var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
-            if (!keyOk)
-                return Results.BadRequest(new { error = keyErr });
-
-            var tempAgent = new AgentConfig
-            {
-                Id = string.IsNullOrWhiteSpace(req.AgentId) ? "relay-preview" : req.AgentId.Trim(),
-                Name = "Relay Preview",
-                Driver = AgentDriverType.OpenAiCompatible,
-                Protocol = protocol,
-                CustomBaseUrl = req.CustomBaseUrl.Trim(),
-                CustomApiKey = resolvedKey
-            };
+            var (_, tempAgent) = PrepareRelayPreview(db, req.AgentId, req.Protocol, req.CustomBaseUrl, req.CustomApiKey);
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var (models, status, suggestedEndpoint) = await CliModelDiscoveryService.ProbeRelayModelsAsync(tempAgent, ct);
@@ -762,33 +582,11 @@ public static class ServerHost
 
         app.MapPost("/api/relays/test-connection", async (TestRelayConnectionRequest req, AppDatabase db, CancellationToken ct) =>
         {
-            var savedAgent = !string.IsNullOrWhiteSpace(req.AgentId) ? db.GetAgent(req.AgentId.Trim()) : null;
-            var protocol = ModelProviderProtocols.Normalize(req.Protocol ?? savedAgent?.Protocol);
-            var valid = protocol == ModelProviderProtocols.OpenAiCompletions
-                ? OpenAiCompatibleDriver.TryGetEndpoints(req.CustomBaseUrl, out _, out _)
-                : ModelProviderRouting.TryNormalizeEndpoints(req.CustomBaseUrl, protocol, out _, out _, out _);
-            if (!valid)
-                return Results.BadRequest(new { error = "请提供有效的 HTTP(S) 模型提供方端点，密钥请单独填写。" });
-
-            var (keyOk, resolvedKey, keyErr) = ResolveRelayKeyForPreview(db, req.AgentId, req.CustomBaseUrl, req.CustomApiKey);
-            if (!keyOk)
-                return Results.BadRequest(new { error = keyErr });
-
-            var tempAgent = new AgentConfig
-            {
-                Id = savedAgent?.Id ?? "relay-test",
-                Name = savedAgent?.Name ?? "Relay Test",
-                Driver = AgentDriverType.OpenAiCompatible,
-                Protocol = protocol,
-                CustomBaseUrl = req.CustomBaseUrl.Trim(),
-                CustomApiKey = resolvedKey,
-                DefaultModel = savedAgent?.DefaultModel ?? "",
-                CliDefaultModel = savedAgent?.CliDefaultModel ?? ""
-            };
-
+            var (savedAgent, tempAgent) = PrepareRelayPreview(db, req.AgentId, req.Protocol, req.CustomBaseUrl, req.CustomApiKey);
             var (ok, statusCode, latencyMs, model, message) = await OpenAiCompatibleDriver.TestConnectionAsync(tempAgent, req.Model, ct);
-            var recorded = savedAgent is not null && savedAgent.CustomBaseUrl == tempAgent.CustomBaseUrl && savedAgent.CustomApiKey == resolvedKey;
-            if (recorded) db.RecordRelayCheck(savedAgent!.Id, model, latencyMs, ok);
+            var configured = string.IsNullOrEmpty(tempAgent.DefaultModel) ? tempAgent.CliDefaultModel : tempAgent.DefaultModel;
+            var recorded = savedAgent != null && (string.IsNullOrWhiteSpace(req.Model) || req.Model.Trim() == configured)
+                && db.RecordRelayCheck(savedAgent.Id, model, latencyMs, ok, tempAgent);
             return Results.Ok(new { ok, statusCode, latencyMs, model, message, recorded });
         });
 
@@ -798,13 +596,14 @@ public static class ServerHost
             acpDriver.ResetClient(id);
             return Results.NoContent();
         });
+    }
 
-        // ---- Conversations API ----
-
+    private static void MapConversations(WebApplication app)
+    {
         app.MapGet("/api/conversations", (AppDatabase db, GroupChatOrchestrator orchestrator) =>
         {
-            var members = db.GetMembers().ToLookup(m => m.ConversationId);
-            var list = db.GetConversations().Select(c => new
+            var (rooms, members) = db.ReadSidebar();
+            var list = rooms.Select(c => new
             {
                 conversation = c,
                 members = members[c.Id],
@@ -835,109 +634,57 @@ public static class ServerHost
             return await CreateRoomAsync(db, git, title, kind, mode, maxHops, workspace, req.UseWorktree, req.Members ?? [], team, requireStageApproval);
         });
 
-        ConversationDetailDto? Detail(string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch)
+        app.MapGet("/api/conversations/{id}", (string id, GroupChatOrchestrator orch, EventBus bus) =>
         {
-            var conv = db.GetConversation(id);
-            if (conv is null) return null;
-            var page = db.GetMessagePage(id);
-            return new(conv, db.GetMembers(id), page.Messages, db.GetTasks(id), page.Checkpoints,
-                approvals.GetPending(id), page.HasOlder, orch.IsRunning(id), orch.GetQueuedMessages(id), db.GetPins(id),
-                db.GetRunProgress(id), db.GetRoomPermission(id), db.GetProjectRequirementIds(id));
-        }
-
-        app.MapGet("/api/conversations/{id}", (string id, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
-            Detail(id, db, approvals, orch) is { } detail ? Results.Ok(detail) : Results.NotFound());
-        app.MapGet("/api/conversations/{id}/messages", (string id, long? before, long? after, AppDatabase db) =>
-            Results.Ok(db.GetMessagePage(id, before, after)));
+            if (orch.GetDetail(id) is not { } detail) return Results.NotFound();
+            bus.RestoreStreaming(detail.Messages);
+            return Results.Ok(detail);
+        });
+        app.MapGet("/api/conversations/{id}/messages", (string id, long? before, long? after, AppDatabase db, EventBus bus) =>
+        {
+            var page = db.GetMessagePage(id, before, after);
+            bus.RestoreStreaming(page.Messages);
+            return Results.Ok(page);
+        });
         app.MapPost("/api/conversations/{id}/viewed", (string id, AppDatabase db) => { db.SetLastViewed(id); return Results.NoContent(); });
 
-        app.MapPatch("/api/conversations/{id}", (string id, UpdateConversationRequest req, AppDatabase db, AcpAgentDriver acp, GroupChatOrchestrator orch) =>
+        app.MapPatch("/api/conversations/{id}", (string id, UpdateConversationRequest req, GroupChatOrchestrator orch) =>
         {
-            var conv = db.GetConversation(id);
-            if (conv is null) return Results.NotFound();
-
-            if (!string.IsNullOrWhiteSpace(req.Title)) conv.Title = req.Title.Trim();
-            if (GroupModes.IsValid(req.GroupMode)) conv.GroupMode = req.GroupMode!;
-            if (req.MaxAutoHops.HasValue) conv.MaxAutoHops = AutoHopLimits.Normalize(req.MaxAutoHops.Value);
-            if (req.RequireStageApproval.HasValue) conv.RequireStageApproval = req.RequireStageApproval.Value;
-            if (!string.IsNullOrWhiteSpace(req.WorkspacePath))
+            var path = string.IsNullOrWhiteSpace(req.WorkspacePath) ? null : WorkspacePath.Require(req.WorkspacePath);
+            try
             {
-                var nextWs = WorkspacePath.Require(req.WorkspacePath);
-                var wsChanged = !string.Equals(conv.WorkspacePath, nextWs, StringComparison.OrdinalIgnoreCase);
-                if (wsChanged && (db.GetMessages(id, limit: 1).Count > 0 || !string.IsNullOrEmpty(conv.WorktreePath) || orch.IsRunning(id)))
-                    return Results.Conflict(new { error = "该会话已开始对话或已绑定独立工作树，工作区已锁定。请在新工作区创建新会话。" });
-                conv.WorkspacePath = nextWs;
-                db.SaveAppSettings(db.GetAppSettings().WithRecordedWorkspace(nextWs));
-                if (wsChanged)
-                {
-                    acp.CloseConversationSessions(id);
-                    db.ClearAgentSessions(id);
-                    foreach (var member in db.GetMembers(id))
-                    {
-                        db.UpdateMemberRuntime(member.Id, clearSession: true, lastSeenMessageId: 0);
-                    }
-                }
+                var room = orch.PatchConversation(id, req with { WorkspacePath = path });
+                return room is null ? Results.NotFound() : Results.Ok(room);
             }
-            conv.UpdatedAt = DateTimeOffset.UtcNow.ToString("O");
-
-            db.UpdateConversation(conv);
-            return Results.Ok(conv);
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
 
-        app.MapDelete("/api/conversations/{id}", async (string id, AppDatabase db, GroupChatOrchestrator orch, AcpAgentDriver acp, GitWorktreeService git) =>
-        {
-            if (orch.IsRunning(id) || db.GetTasks(id).Any(t => t.Status == TaskStatuses.Running))
-                return Results.Conflict(new { error = "请先停止运行中的任务，再删除会话。" });
-            foreach (var cp in db.GetCheckpoints(id)) await git.DeleteCheckpointRefAsync(cp, db.GetConversation(id)?.WorkspacePath);
-            orch.ClearQueuedMessages(id);
-            acp.CloseConversationSessions(id);
-
-            return db.DeleteConversation(id) ? Results.NoContent() : Results.NotFound();
-        });
+        app.MapDelete("/api/conversations/{id}", (string id, GroupChatOrchestrator orch) =>
+            DeleteHistoryAsync(orch, id));
 
         // ---- Members API ----
 
-        app.MapPost("/api/conversations/{id}/members", (string id, AddMemberRequest req, AppDatabase db) =>
+        app.MapPost("/api/conversations/{id}/members", (string id, AddMemberRequest req, AppDatabase db, GroupChatOrchestrator orch) =>
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
             var agent = db.GetAgent(req.AgentId);
-            if (agent is null) return Results.BadRequest(new { error = "智能体不存在。" });
+            if (agent is null) return BadRequestError("智能体不存在。");
             if (agent.Driver == AgentDriverType.OpenAiCompatible)
                 return Results.BadRequest(new { error = $"「{agent.Name}」是模型提供方，不能直接添加为执行成员；请选择本地 CLI 智能体，并在模型下拉框中选用此提供方的模型。" });
 
-            var current = db.GetMembers(id);
-            var usedHandles = new HashSet<string>(
-                current.Select(x => x.EffectiveHandle).Where(h => !string.IsNullOrWhiteSpace(h)),
-                StringComparer.OrdinalIgnoreCase);
-            var memberHandle = MakeUniqueMemberHandle(usedHandles, req.MemberHandle, agent.Handle);
-            var latestMsgId = db.GetMessages(id, limit: 1, newestFirst: true).FirstOrDefault()?.Id ?? 0;
-            var resolvedRole = TeamRoleCatalog.Resolve(req.RoleKey, memberHandle, req.DisplayName);
-            var member = db.UpsertMember(new ConversationMember
+            var edit = new UpdateMemberRequest(req.RolePrompt, req.IsModerator, false, req.ModelOverride,
+                req.DisplayName, req.MemberHandle, req.AgentId, req.ReasoningEffortOverride, req.RoleKey);
+            try
             {
-                Id = $"mem_{Guid.NewGuid():N}"[..16],
-                ConversationId = id,
-                AgentId = req.AgentId,
-                DisplayName = req.DisplayName?.Trim() ?? "",
-                MemberHandle = memberHandle,
-                RoleKey = resolvedRole?.Key ?? (req.RoleKey?.Trim() ?? ""),
-                RolePrompt = req.RolePrompt?.Trim() ?? "",
-                IsModerator = req.IsModerator,
-                ModelOverride = req.ModelOverride?.Trim() ?? "",
-                ReasoningEffortOverride = NormalizeMemberEffortOverride(req.ReasoningEffortOverride),
-                SortOrder = current.Count,
-                LastSeenMessageId = latestMsgId
-            });
-            if (req.IsModerator) db.ClearOtherModerators(id, member.Id);
-            return Results.Ok(db.GetMembers(id));
+                return orch.EditMember(id, null, edit, agent) is { } members ? Results.Ok(members) : Results.NotFound();
+            }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
 
         app.MapGet("/api/conversations/{id}/members/{memberId}/switch-preview", async (
             string id, string memberId, string? query, GroupChatOrchestrator orch) =>
-        {
-            try { return Results.Ok(await orch.PreviewSwitchAsync(id, memberId, query)); }
-            catch (InvalidOperationException ex) { return Results.BadRequest(new { error = ex.Message }); }
-        });
+            Results.Ok(await orch.PreviewSwitchAsync(id, memberId, query)));
 
         app.MapPost("/api/conversations/{id}/members/{memberId}/switch", async (
             string id, string memberId, AgentSwitchRequest request, GroupChatOrchestrator orch, CancellationToken ct) =>
@@ -947,136 +694,45 @@ public static class ServerHost
         });
 
         app.MapPatch("/api/conversations/{id}/members/{memberId}", async (
-            string id,
-            string memberId,
-            UpdateMemberRequest req,
-            AppDatabase db,
-            EventBus bus,
-            GroupChatOrchestrator orch,
-            AcpAgentDriver acp) =>
+            string id, string memberId, UpdateMemberRequest req, AppDatabase db, GroupChatOrchestrator orch) =>
         {
-            var conv = db.GetConversation(id);
-            var m = db.GetMember(memberId);
-            if (conv is null || m is null || m.ConversationId != id) return Results.NotFound();
-            if (req.AgentId is { Length: > 0 } target && target.Trim() != m.AgentId)
+            try
             {
-                try
+                if (req.AgentId is { Length: > 0 } target)
                 {
-                    await orch.SwitchAgentAsync(id, memberId, new AgentSwitchRequest(target, m.AgentId,
-                        req.ModelOverride, req.ReasoningEffortOverride));
-                    m = db.GetMember(memberId)!;
-                    req = req with { AgentId = null, ModelOverride = null, ReasoningEffortOverride = null };
+                    var current = db.GetMember(memberId);
+                    if (current?.ConversationId != id) return Results.NotFound();
+                    if (target.Trim() != current.AgentId)
+                    {
+                        await orch.SwitchAgentAsync(id, memberId, new AgentSwitchRequest(target, current.AgentId,
+                            req.ModelOverride, req.ReasoningEffortOverride, ExpectedModel: current.ModelOverride,
+                            ExpectedReasoningEffort: current.ReasoningEffortOverride) { MemberEdit = req });
+                        return Results.Ok(db.GetMembers(id));
+                    }
                 }
-                catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+                return orch.EditMember(id, memberId, req) is { } members ? Results.Ok(members) : Results.NotFound();
             }
-            if (orch.IsRunning(id) && (req.ResetSession == true || req.ModelOverride != null))
-                return Results.Conflict(new { error = "请先停止当前任务，或在切换智能体窗口选择等待。" });
-
-            var oldAgent = db.GetAgent(m.AgentId);
-            var oldModelLabel = MemberModelLabel(m.ModelOverride, oldAgent, db);
-
-            var nextModelOverride = req.ModelOverride;
-            string? nextEffortOverride = req.ReasoningEffortOverride is null
-                ? null
-                : NormalizeMemberEffortOverride(req.ReasoningEffortOverride);
-            var nextDisplayName = req.DisplayName?.Trim();
-            var nextMemberHandle = req.MemberHandle?.Trim();
-            var shouldResetSession = req.ResetSession == true;
-            var targetAgentHandle = m.AgentHandle;
-
-            if (nextMemberHandle is not null)
-            {
-                var usedHandles = db.GetMembers(id).Where(other => other.Id != memberId)
-                    .Select(other => other.EffectiveHandle).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                nextMemberHandle = MakeUniqueMemberHandle(usedHandles, nextMemberHandle, targetAgentHandle);
-            }
-
-            var modelChanged = nextModelOverride is not null &&
-                !string.Equals(nextModelOverride.Trim(), m.ModelOverride, StringComparison.OrdinalIgnoreCase);
-            var effortChanged = nextEffortOverride is not null &&
-                !string.Equals(nextEffortOverride, m.ReasoningEffortOverride ?? string.Empty, StringComparison.OrdinalIgnoreCase);
-            if (modelChanged)
-            {
-                shouldResetSession = true;
-            }
-
-            db.UpdateMemberRuntime(
-                memberId,
-                rolePrompt: req.RolePrompt?.Trim(),
-                isModerator: req.IsModerator,
-                clearSession: shouldResetSession,
-                modelOverride: nextModelOverride,
-                displayName: nextDisplayName,
-                memberHandle: nextMemberHandle,
-                reasoningEffortOverride: nextEffortOverride,
-                roleKey: req.RoleKey is null ? null : (TeamRoleCatalog.FindByKey(req.RoleKey)?.Key ?? req.RoleKey.Trim())
-            );
-            if (req.IsModerator == true)
-                db.ClearOtherModerators(id, memberId);
-            if (shouldResetSession)
-            {
-                if (req.ResetSession == true) db.ClearAgentSessions(id, m.Id);
-                acp.CloseMemberSession(id, m.Id, m.AgentId);
-            }
-
-            if ((modelChanged || effortChanged) && db.GetMessages(id, limit: 1).Count > 0)
-            {
-                var effectiveAgent = oldAgent;
-                var updatedMember = db.GetMember(memberId) ?? m;
-                var newModelLabel = MemberModelLabel(updatedMember.ModelOverride, effectiveAgent, db);
-                var effLabel = string.IsNullOrWhiteSpace(updatedMember.ReasoningEffortOverride)
-                    ? ""
-                    : $"（默认思考强度：{updatedMember.ReasoningEffortOverride}）";
-
-                string noticeText;
-                if (modelChanged)
-                {
-                    noticeText = conv.Kind == ConversationKinds.Direct
-                        ? $"模型已从 {oldModelLabel} 更改为 {newModelLabel}{effLabel}。"
-                        : $"@{updatedMember.EffectiveHandle} ({updatedMember.EffectiveName}) 的模型已从 {oldModelLabel} 更改为 {newModelLabel}{effLabel}。";
-                }
-                else
-                {
-                    var nextEffDesc = string.IsNullOrWhiteSpace(updatedMember.ReasoningEffortOverride)
-                        ? "跟随模型默认"
-                        : updatedMember.ReasoningEffortOverride;
-                    noticeText = conv.Kind == ConversationKinds.Direct
-                        ? $"模型 {newModelLabel} 的默认思考强度已更改为 {nextEffDesc}。"
-                        : $"@{updatedMember.EffectiveHandle} ({updatedMember.EffectiveName}) ({newModelLabel}) 的默认思考强度已更改为 {nextEffDesc}。";
-                }
-
-                var noticeMsg = db.InsertMessage(new ChatMessage
-                {
-                    ConversationId = id,
-                    SenderType = "system",
-                    SenderName = "model_switch",
-                    SenderColor = "#6366F1",
-                    Content = noticeText,
-                    Status = MessageStatuses.Completed,
-                    CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-                });
-                db.TouchConversation(id);
-                bus.Publish(id, "message_completed", noticeMsg);
-            }
-
-            return Results.Ok(db.GetMembers(id));
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
 
         app.MapDelete("/api/conversations/{id}/members/{memberId}", (
-            string id,
-            string memberId,
-            AppDatabase db,
-            AcpAgentDriver acp) =>
+            string id, string memberId, GroupChatOrchestrator orch) =>
         {
-            var m = db.GetMember(memberId);
-            if (m is null || m.ConversationId != id) return Results.NotFound();
-            if (!db.DeleteMember(id, memberId)) return Results.NotFound();
-            acp.CloseMemberSession(id, m.Id, m.AgentId);
-            return Results.Ok(db.GetMembers(id));
+            try { return orch.DeleteMember(id, memberId) is { } members ? Results.Ok(members) : Results.NotFound(); }
+            catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
 
-        // ---- Chat, Stop, Handoff, Delegation ----
+        app.MapGet("/api/conversations/{id}/export/markdown", (string id, AppDatabase db) =>
+        {
+            var md = db.BuildConversationMarkdownExport(id);
+            if (md is null) return Results.NotFound();
+            var conv = db.GetConversation(id);
+            return Results.Ok(new { title = conv?.Title ?? id, markdown = md });
+        });
+    }
 
+    private static void MapMessages(WebApplication app)
+    {
         app.MapPost("/api/conversations/{id}/messages", async (
             string id,
             SendMessageRequest req,
@@ -1086,7 +742,7 @@ public static class ServerHost
             var hasFiles = req.FilePaths is { Count: > 0 };
             var hasAttachments = req.Attachments is { Count: > 0 };
             if (!hasContent && !hasFiles && !hasAttachments)
-                return Results.BadRequest(new { error = "消息内容或附件不能为空。" });
+                return BadRequestError("消息内容或附件不能为空。");
 
             var effectiveContent = hasContent
                 ? req.Content.Trim()
@@ -1101,9 +757,7 @@ public static class ServerHost
             }
             catch (InvalidOperationException ex)
             {
-                return ex.Message.Contains("不存在", StringComparison.Ordinal)
-                    ? Results.NotFound(new { error = ex.Message })
-                    : Results.BadRequest(new { error = ex.Message });
+                return NotFoundOrBadRequest(ex);
             }
         });
 
@@ -1128,43 +782,22 @@ public static class ServerHost
             }
             catch (InvalidOperationException ex)
             {
-                return ex.Message.Contains("不存在", StringComparison.Ordinal)
-                    ? Results.NotFound(new { error = ex.Message })
-                    : Results.BadRequest(new { error = ex.Message });
+                return NotFoundOrBadRequest(ex);
             }
         });
 
         app.MapPost("/api/conversations/{id}/messages/{msgId:long}/translate-thinking", async (
             string id, long msgId, ThinkingTranslationRequest? req, GroupChatOrchestrator orch, CancellationToken ct) =>
         {
-            if (req is null) return Results.BadRequest(new { error = "翻译请求无效。" });
-            try
-            {
-                var translations = await orch.TranslateThinkingAsync(id, msgId, req, ct);
-                return Results.Ok(new { translations });
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
+            if (req is null) return BadRequestError("翻译请求无效。");
+            return Results.Ok(new { translations = await orch.TranslateThinkingAsync(id, msgId, req, ct) });
         });
 
         app.MapPost("/api/conversations/{id}/messages/{msgId:long}/retry", async (
-            string id,
-            long msgId,
-            string? agentId,
-            string? model,
-            GroupChatOrchestrator orch) =>
+            string id, long msgId, string? agentId, string? model, GroupChatOrchestrator orch) =>
         {
-            try
-            {
-                await orch.RetryAgentMessageAsync(id, msgId, agentId, model);
-                return Results.Ok(new { ok = true });
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
+            await orch.RetryAgentMessageAsync(id, msgId, agentId, model);
+            return Results.Ok(new { ok = true });
         });
 
         app.MapPost("/api/conversations/{id}/slash", async (
@@ -1173,7 +806,7 @@ public static class ServerHost
             GroupChatOrchestrator orch) =>
         {
             if (string.IsNullOrWhiteSpace(req.Command))
-                return Results.BadRequest(new { error = "命令不能为空。" });
+                return BadRequestError("命令不能为空。");
 
             try
             {
@@ -1189,14 +822,8 @@ public static class ServerHost
         app.MapGet("/api/conversations/{id}/checkpoints", (string id, AppDatabase db) =>
             Results.Ok(db.GetCheckpoints(id)));
 
-        app.MapDelete("/api/conversations/{id}/checkpoints/{cpId}", async (string id, string cpId, AppDatabase db, GitWorktreeService git) =>
-        {
-            var cp = db.GetCheckpoint(cpId);
-            if (cp is null || cp.ConversationId != id) return Results.NotFound();
-            await git.DeleteCheckpointRefAsync(cp, db.GetConversation(id)?.WorkspacePath);
-            db.DeleteCheckpoint(cpId, id);
-            return Results.NoContent();
-        });
+        app.MapDelete("/api/conversations/{id}/checkpoints/{cpId}", (string id, string cpId, GroupChatOrchestrator orch) =>
+            DeleteHistoryAsync(orch, id, cpId));
 
         app.MapPost("/api/conversations/{id}/checkpoints/{cpId}/restore", async (
             string id,
@@ -1209,37 +836,12 @@ public static class ServerHost
         });
 
         app.MapPost("/api/conversations/{id}/fork", async (
-            string id,
-            ForkConversationRequest req,
-            GroupChatOrchestrator orch) =>
-        {
-            try
-            {
-                var forked = await orch.ForkConversationAsync(id, req);
-                return Results.Ok(forked);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
+            string id, ForkConversationRequest req, GroupChatOrchestrator orch) =>
+            Results.Ok(await orch.ForkConversationAsync(id, req)));
 
         app.MapPost("/api/conversations/{id}/summarize", async (
-            string id,
-            SummarizeRequest req,
-            GroupChatOrchestrator orch,
-            CancellationToken ct) =>
-        {
-            try
-            {
-                var content = await orch.GenerateSummaryAsync(id, req, ct);
-                return Results.Ok(new { content });
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
+            string id, SummarizeRequest req, GroupChatOrchestrator orch, CancellationToken ct) =>
+            Results.Ok(new { content = await orch.GenerateSummaryAsync(id, req, ct) }));
 
         app.MapPost("/api/conversations/{id}/system-message", (
             string id,
@@ -1248,25 +850,20 @@ public static class ServerHost
             EventBus bus) =>
         {
             if (string.IsNullOrWhiteSpace(req.Content))
-                return Results.BadRequest(new { error = "消息内容不能为空。" });
+                return BadRequestError("消息内容不能为空。");
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
 
-            var sys = db.InsertMessage(new ChatMessage
-            {
-                ConversationId = id,
-                SenderType = "system",
-                SenderName = string.IsNullOrWhiteSpace(req.Title) ? "群聊总结" : req.Title.Trim(),
-                SenderColor = "#818CF8",
-                Content = req.Content.Trim(),
-                Status = MessageStatuses.Completed,
-                CreatedAt = DateTimeOffset.UtcNow.ToString("O")
-            });
+            var title = string.IsNullOrWhiteSpace(req.Title) ? "群聊总结" : req.Title.Trim();
+            var sys = db.InsertMessage(ChatMessage.Notice(id, title, req.Content.Trim()));
             db.TouchConversation(id);
             bus.Publish(id, "message_completed", sys);
             return Results.Ok(sys);
         });
+    }
 
+    private static void MapTasks(WebApplication app)
+    {
         app.MapGet("/api/conversations/{id}/approvals", (string id, ApprovalService approvals) =>
             Results.Ok(approvals.GetPending(id)));
 
@@ -1291,20 +888,8 @@ public static class ServerHost
         });
 
         app.MapPost("/api/conversations/{id}/handoff", async (
-            string id,
-            HandoffRequest req,
-            GroupChatOrchestrator orch) =>
-        {
-            try
-            {
-                var conv = await orch.CreateHandoffAsync(id, req);
-                return Results.Ok(conv);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
-        });
+            string id, HandoffRequest req, GroupChatOrchestrator orch) =>
+            Results.Ok(await orch.CreateHandoffAsync(id, req)));
 
         app.MapGet("/api/conversations/{id}/tasks", (string id, AppDatabase db) =>
             Results.Ok(db.GetTasks(id)));
@@ -1315,11 +900,9 @@ public static class ServerHost
             DelegationService delegation) =>
         {
             if (string.IsNullOrWhiteSpace(req.Prompt))
-                return Results.BadRequest(new { error = "委派提示词不能为空。" });
+                return BadRequestError("委派提示词不能为空。");
 
-            try
-            {
-                var task = await delegation.StartDelegationAsync(
+            return Results.Ok(await delegation.StartDelegationAsync(
                     id,
                     parentAgentId: "user",
                     targetAgentIdOrHandle: req.TargetAgentId,
@@ -1327,13 +910,7 @@ public static class ServerHost
                     prompt: req.Prompt.Trim(),
                     useWorktree: req.UseWorktree,
                     dependencies: req.Dependencies
-                );
-                return Results.Ok(task);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
+                ));
         });
 
         app.MapPost("/api/tasks/{taskId}/step", (string taskId, bool accept, DelegationService delegation, AppDatabase db, GroupChatOrchestrator orch) =>
@@ -1350,14 +927,35 @@ public static class ServerHost
             return ok ? Results.Ok(new { cancelled = true }) : Results.NotFound();
         });
 
-        // ---- Git & Worktrees ----
+        app.MapGet("/api/arena", (AppDatabase db) => Results.Ok(db.GetArenaRuns()));
 
+        app.MapPost("/api/arena/start", async (StartArenaRequest req, ArenaService arena) =>
+            Results.Ok(await arena.StartArenaAsync(req)));
+
+        app.MapGet("/api/arena/{arenaId}", async (string arenaId, ArenaService arena) =>
+        {
+            var detail = await arena.GetArenaDetailAsync(arenaId);
+            return detail is null ? Results.NotFound() : Results.Ok(detail);
+        });
+
+        app.MapPost("/api/arena/{arenaId}/check", async (string arenaId, ArenaCheckRequest req, ArenaService arena, WorkspaceToolService tools, CancellationToken ct) =>
+            Results.Ok(await arena.CheckAsync(arenaId, req, tools, ct)));
+
+        app.MapPost("/api/arena/{arenaId}/adopt", async (string arenaId, AdoptArenaRequest req, ArenaService arena) =>
+        {
+            var (ok, msg) = await arena.AdoptWinnerAsync(arenaId, req);
+            return ok ? Results.Ok(new { ok = true, message = msg }) : BadRequestError(msg);
+        });
+    }
+
+    private static void MapGit(WebApplication app)
+    {
         app.MapGet("/api/conversations/{id}/git/diff", async (string id, AppDatabase db, GitWorktreeService git,
             string? scope, int? offset, string? file, bool? listOnly) =>
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
-            var cwd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
+            var cwd = ConversationWorkDir(conv);
             var managed = !string.IsNullOrWhiteSpace(conv.BranchName);
             var baseline = scope switch
             {
@@ -1379,17 +977,17 @@ public static class ServerHost
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
-            var cwd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
-            if (string.IsNullOrWhiteSpace(req.Version)) return Results.BadRequest(new { error = "请先预览并确认当前版本。" });
+            var cwd = ConversationWorkDir(conv);
+            if (string.IsNullOrWhiteSpace(req.Version)) return BadRequestError("请先预览并确认当前版本。");
             var (ok, err, token) = await git.DiscardFileAsync(cwd, req.FilePath, req.Version);
-            return ok ? Results.Ok(new { ok = true, token }) : Results.BadRequest(new { error = err });
+            return ok ? Results.Ok(new { ok = true, token }) : BadRequestError(err);
         });
 
         app.MapPost("/api/conversations/{id}/git/undo/{token}", async (string id, string token, AppDatabase db, GitWorktreeService git) =>
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
-            var cwd = string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorkspacePath : conv.WorktreePath;
+            var cwd = ConversationWorkDir(conv);
             await git.UndoDiscardAsync(cwd, token);
             return Results.Ok(new { ok = true });
         });
@@ -1399,10 +997,10 @@ public static class ServerHost
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
             if (string.IsNullOrWhiteSpace(conv.BranchName))
-                return Results.BadRequest(new { error = "当前会话未关联独立 Worktree 分支。" });
+                return BadRequestError("当前会话未关联独立 Worktree 分支。");
 
             var workRoot = await git.GetRepoRootAsync(conv.WorktreePath);
-            if (workRoot is null) return Results.BadRequest(new { error = "找不到工作树，请刷新后重试。" });
+            if (workRoot is null) return BadRequestError("找不到工作树，请刷新后重试。");
             var linked = db.GetConversations().Where(c => WorkspacePath.Contains(workRoot, c.WorktreePath) || WorkspacePath.Contains(workRoot, c.WorkspacePath)).ToList();
             if (linked.Any(c => orch.IsRunning(c.Id))) return Results.Conflict(new { error = "该工作树正在使用中。" });
             if (req.TargetBranch != null && await GitWorktreeService.CurrentBranchAsync(conv.WorkspacePath) != req.TargetBranch)
@@ -1410,15 +1008,10 @@ public static class ServerHost
             var (ok, msg) = await git.MergeWorktreeToMainAsync(conv.WorkspacePath, conv.BranchName, conv.WorktreePath,
                 req.RemoveAfter && linked.Count == 1, req.CommitMessage);
             if (ok && req.RemoveAfter && linked.Count > 1) msg += " 其他会话仍关联此工作树，已保留。";
-            if (!ok) return Results.BadRequest(new { error = msg });
+            if (!ok) return BadRequestError(msg);
 
             if (req.RemoveAfter && !Directory.Exists(conv.WorktreePath))
-            {
-                conv.WorktreePath = string.Empty;
-                conv.BranchName = string.Empty;
-                conv.UpdatedAt = DateTimeOffset.UtcNow.ToString("O");
-                db.UpdateConversation(conv);
-            }
+                db.DetachWorktree(id, conv.WorktreePath);
             return Results.Ok(new { ok = true, message = msg });
         });
 
@@ -1426,63 +1019,60 @@ public static class ServerHost
         {
             var conv = db.GetConversation(id);
             if (conv is null) return Results.NotFound();
-            var cwd = !string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath;
+            var cwd = ConversationWorkDir(conv);
             var (ok, res) = await git.CreatePullRequestAsync(cwd, req.Title, req.Body);
-            return ok ? Results.Ok(new { ok = true, url = res }) : Results.BadRequest(new { error = res });
+            return ok ? Results.Ok(new { ok = true, url = res }) : BadRequestError(res);
         });
 
-        // ---- Arena (Parallel Comparison) ----
-
-        app.MapGet("/api/arena", (AppDatabase db) => Results.Ok(db.GetArenaRuns()));
-
-        app.MapPost("/api/arena/start", async (StartArenaRequest req, ArenaService arena) =>
+        app.MapGet("/api/git/worktrees", async (string workspacePath, GitWorktreeService git) =>
         {
-            try
-            {
-                var run = await arena.StartArenaAsync(req);
-                return Results.Ok(run);
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
+            var list = await git.ListWorktreesAsync(workspacePath);
+            return Results.Ok(list);
         });
 
-        app.MapGet("/api/arena/{arenaId}", async (string arenaId, ArenaService arena) =>
+        app.MapGet("/api/git/worktrees/audit", async (string? workspacePath, AppDatabase db, GitWorktreeService git) =>
         {
-            var detail = await arena.GetArenaDetailAsync(arenaId);
-            return detail is null ? Results.NotFound() : Results.Ok(detail);
+            var root = ResolveWorkspaceRoot(db, workspacePath);
+            var convs = db.GetConversations();
+            var audit = await git.AuditWorktreesAsync(root, convs);
+            return Results.Ok(audit);
         });
 
-        app.MapPost("/api/arena/{arenaId}/check", async (string arenaId, ArenaCheckRequest req, ArenaService arena, WorkspaceToolService tools, CancellationToken ct) =>
-            Results.Ok(await arena.CheckAsync(arenaId, req, tools, ct)));
-
-        app.MapPost("/api/arena/{arenaId}/adopt", async (string arenaId, AdoptArenaRequest req, ArenaService arena) =>
+        app.MapPost("/api/git/worktrees/cleanup", async (CleanupWorktreeRequest req, AppDatabase db, GitWorktreeService git) =>
         {
-            try
-            {
-                var (ok, msg) = await arena.AdoptWinnerAsync(arenaId, req);
-                return ok ? Results.Ok(new { ok = true, message = msg }) : Results.BadRequest(new { error = msg });
-            }
-            catch (InvalidOperationException ex)
-            {
-                return Results.BadRequest(new { error = ex.Message });
-            }
+            var root = ResolveWorkspaceRoot(db, req.WorkspacePath);
+            var (ok, msg) = await git.CleanupWorktreeAsync(root, req.WorktreePath, req.BranchName, req.DeleteBranch, db.GetConversations());
+            return ok ? Results.Ok(new { ok = true, message = msg }) : BadRequestError(msg);
         });
 
-        // ---- Integrated Terminal ----
+        app.MapPost("/api/git/worktrees/prune-orphans", async (PruneWorktreesRequest req, AppDatabase db, GitWorktreeService git) =>
+        {
+            var root = ResolveWorkspaceRoot(db, req.WorkspacePath);
+            var convs = db.GetConversations();
+            var (count, logs) = await git.PruneOrphanWorktreesAsync(root, convs, req.DeleteMergedBranches, req.Candidates);
+            return Results.Ok(new { removedCount = count, logs });
+        });
 
+        app.MapDelete("/api/git/worktrees", async (string workspacePath, string worktreePath, GitWorktreeService git, AppDatabase db) =>
+        {
+            var (ok, err) = await git.CleanupWorktreeAsync(workspacePath, worktreePath, null, false, db.GetConversations());
+            return ok ? Results.NoContent() : BadRequestError(err);
+        });
+    }
+
+    private static void MapTerminal(WebApplication app)
+    {
         app.MapPost("/api/terminal/exec", async (TerminalExecRequest req, AppDatabase db, WorkspaceToolService ws, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Command))
-                return Results.BadRequest(new { error = "命令不能为空。" });
+                return BadRequestError("命令不能为空。");
 
             var cwd = req.WorkingDirectory;
             if (string.IsNullOrWhiteSpace(cwd) && !string.IsNullOrWhiteSpace(req.ConversationId))
             {
                 var conv = db.GetConversation(req.ConversationId);
                 if (conv is null) return Results.NotFound();
-                cwd = (!string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorktreePath : conv.WorkspacePath);
+                cwd = ConversationWorkDir(conv);
             }
             if (string.IsNullOrWhiteSpace(cwd))
                 cwd = db.GetAppSettings().DefaultWorkspace;
@@ -1494,52 +1084,10 @@ public static class ServerHost
 
         app.MapPost("/api/terminal/{runId}/kill", (string runId, WorkspaceToolService ws) =>
             ws.KillTerminalRun(runId) ? Results.Ok(new { killed = true }) : Results.NotFound());
+    }
 
-        app.MapGet("/api/conversations/{id}/export/markdown", (string id, AppDatabase db) =>
-        {
-            var md = db.BuildConversationMarkdownExport(id);
-            if (md is null) return Results.NotFound();
-            var conv = db.GetConversation(id);
-            return Results.Ok(new { title = conv?.Title ?? id, markdown = md });
-        });
-
-        app.MapGet("/api/git/worktrees", async (string workspacePath, GitWorktreeService git) =>
-        {
-            var list = await git.ListWorktreesAsync(workspacePath);
-            return Results.Ok(list);
-        });
-
-        app.MapGet("/api/git/worktrees/audit", async (string? workspacePath, AppDatabase db, GitWorktreeService git) =>
-        {
-            var root = string.IsNullOrWhiteSpace(workspacePath) ? db.GetAppSettings().DefaultWorkspace : workspacePath;
-            var convs = db.GetConversations();
-            var audit = await git.AuditWorktreesAsync(root, convs);
-            return Results.Ok(audit);
-        });
-
-        app.MapPost("/api/git/worktrees/cleanup", async (CleanupWorktreeRequest req, AppDatabase db, GitWorktreeService git) =>
-        {
-            var root = string.IsNullOrWhiteSpace(req.WorkspacePath) ? db.GetAppSettings().DefaultWorkspace : req.WorkspacePath!;
-            var (ok, msg) = await git.CleanupWorktreeAsync(root, req.WorktreePath, req.BranchName, req.DeleteBranch, db.GetConversations());
-            return ok ? Results.Ok(new { ok = true, message = msg }) : Results.BadRequest(new { error = msg });
-        });
-
-        app.MapPost("/api/git/worktrees/prune-orphans", async (PruneWorktreesRequest req, AppDatabase db, GitWorktreeService git) =>
-        {
-            var root = string.IsNullOrWhiteSpace(req.WorkspacePath) ? db.GetAppSettings().DefaultWorkspace : req.WorkspacePath!;
-            var convs = db.GetConversations();
-            var (count, logs) = await git.PruneOrphanWorktreesAsync(root, convs, req.DeleteMergedBranches, req.Candidates);
-            return Results.Ok(new { removedCount = count, logs });
-        });
-
-        app.MapDelete("/api/git/worktrees", async (string workspacePath, string worktreePath, GitWorktreeService git, AppDatabase db) =>
-        {
-            var (ok, err) = await git.CleanupWorktreeAsync(workspacePath, worktreePath, null, false, db.GetConversations());
-            return ok ? Results.NoContent() : Results.BadRequest(new { error = err });
-        });
-
-        // ---- SSE Stream ----
-
+    private static void MapEvents(WebApplication app, JsonSerializerOptions jsonOpts)
+    {
         app.MapGet("/api/inbox/events", async (HttpContext ctx, EventBus bus) =>
         {
             ctx.Response.ContentType = "text/event-stream; charset=utf-8";
@@ -1558,20 +1106,20 @@ public static class ServerHost
             catch (OperationCanceledException) when (abort.IsCancellationRequested) { }
         });
 
-        app.MapGet("/api/conversations/{id}/events", async (string id, HttpContext ctx, EventBus bus, AppDatabase db, ApprovalService approvals, GroupChatOrchestrator orch) =>
+        app.MapGet("/api/conversations/{id}/events", async (string id, HttpContext ctx, EventBus bus, GroupChatOrchestrator orch) =>
         {
             ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
             ctx.Response.Headers.CacheControl = "no-cache, no-transform";
             ctx.Response.Headers["X-Accel-Buffering"] = "no";
             ctx.Response.Headers.Connection = "keep-alive";
 
-            using var sub = bus.Subscribe(id, out var reader, () => Detail(id, db, approvals, orch));
-            await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted);
-            await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
-
+            using var sub = bus.Subscribe(id, out var reader, () => orch.GetDetail(id));
             try
             {
                 var abort = ctx.RequestAborted;
+                var output = ctx.Response.BodyWriter;
+                await ctx.Response.WriteAsync(": connected\n\n", abort);
+                using var json = new Utf8JsonWriter(output);
                 using var heartbeat = new PeriodicTimer(TimeSpan.FromSeconds(15));
                 var nextTick = heartbeat.WaitForNextTickAsync(abort).AsTask();
                 var ready = reader.WaitToReadAsync(abort).AsTask();
@@ -1581,20 +1129,30 @@ public static class ServerHost
                     if (nextTick.IsCompleted)
                     {
                         if (!await nextTick) break;
-                        await ctx.Response.WriteAsync(": heartbeat\n\n", abort);
+                        output.Write(": heartbeat\n\n"u8);
                         nextTick = heartbeat.WaitForNextTickAsync(abort).AsTask();
                     }
                     if (ready.IsCompleted)
                     {
                         if (!await ready) break;
-                        while (reader.TryRead(out var evt))
+                        // Limit each flush so a continuously producing room cannot starve the client.
+                        long payloadBytes = 0;
+                        for (var i = 0; i < 64 && reader.TryRead(out var evt); i++)
                         {
-                            var data = JsonSerializer.Serialize(evt.Payload, jsonOpts);
-                            await ctx.Response.WriteAsync($"event: {evt.Type}\ndata: {data}\n\n", abort);
+                            output.Write("event: "u8);
+                            Encoding.UTF8.GetBytes(evt.Type, output);
+                            output.Write("\ndata: "u8);
+                            json.Reset(output);
+                            JsonSerializer.Serialize(json, evt.Payload, jsonOpts);
+                            json.Flush();
+                            output.Write("\n\n"u8);
+                            payloadBytes += json.BytesCommitted;
+                            if (payloadBytes >= 64 * 1024) break;
                         }
                         ready = reader.WaitToReadAsync(abort).AsTask();
                     }
-                    await ctx.Response.Body.FlushAsync(abort);
+                    var written = await output.FlushAsync(abort);
+                    if (written.IsCompleted || written.IsCanceled) break;
                 }
             }
             catch (OperationCanceledException)
@@ -1602,8 +1160,6 @@ public static class ServerHost
                 // Client disconnected
             }
         });
-
-        return app;
     }
 
     private static async Task<IResult> CreateRoomAsync(AppDatabase db, GitWorktreeService git, string title,
@@ -1624,17 +1180,19 @@ public static class ServerHost
         };
         var members = new List<ConversationMember>(roles.Count);
         var handles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var agentsById = db.MemberDirectory();
         foreach (var role in roles)
         {
-            if (role is null || string.IsNullOrWhiteSpace(role.AgentId) || db.GetAgent(role.AgentId) is not { } agent)
-                return Results.BadRequest(new { error = "所选智能体已不存在，请重新选择成员后再创建会话。" });
+            if (role is null || string.IsNullOrWhiteSpace(role.AgentId) ||
+                !agentsById.TryGetValue(role.AgentId, out var agent))
+                return BadRequestError("所选智能体已不存在，请重新选择成员后再创建会话。");
             if (agent.Driver == AgentDriverType.OpenAiCompatible)
                 return Results.BadRequest(new { error = $"「{agent.Name}」是模型提供方，不能直接作为执行成员；请选择本地 CLI 智能体并在模型列表中选用此提供方。" });
             members.Add(new ConversationMember
             {
                 Id = $"mem_{Guid.NewGuid():N}"[..16],
                 ConversationId = conv.Id,
-                AgentId = agent.Id,
+                AgentId = role.AgentId,
                 DisplayName = role.DisplayName?.Trim() ?? "",
                 MemberHandle = MakeUniqueMemberHandle(handles, role.MemberHandle, agent.Handle),
                 RoleKey = TeamRoleCatalog.Resolve(role.RoleKey, role.MemberHandle, role.DisplayName)?.Key ?? (role.RoleKey?.Trim() ?? ""),
@@ -1665,46 +1223,31 @@ public static class ServerHost
         return Results.Ok(new ConversationDetailDto(conv, db.GetMembers(conv.Id), [], []));
     }
 
-    public static bool IsBuiltInTeamId(string id) =>
-        WorkspaceToolService.GetBuiltInPresets()
-            .Any(b => string.Equals(b.Id, id, StringComparison.OrdinalIgnoreCase));
+    public static bool IsBuiltInTeamId(string id) => BuiltInTeamIds.Contains(id);
 
     public static List<TeamPreset> GetMergedTeams(AppDatabase db)
     {
-        var builtIns = WorkspaceToolService.GetBuiltInPresets();
-        var savedList = db.GetCustomPresets();
-        var savedById = savedList.GroupBy(p => p.Id, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var savedById = new Dictionary<string, TeamPreset>(StringComparer.OrdinalIgnoreCase);
+        foreach (var preset in db.GetCustomPresets())
+            savedById.TryAdd(preset.Id, preset);
 
-        var merged = new List<TeamPreset>();
-        var builtInIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var b in builtIns)
+        var merged = new List<TeamPreset>(BuiltInTeams.Count + savedById.Count);
+        foreach (var builtIn in BuiltInTeams)
         {
-            builtInIds.Add(b.Id);
-            if (savedById.TryGetValue(b.Id, out var ov))
+            var overridden = savedById.TryGetValue(builtIn.Id, out var custom);
+            var source = overridden ? custom! : builtIn;
+            merged.Add(source with
             {
-                merged.Add(ov with
-                {
-                    IsCustom = false,
-                    IsBuiltIn = true,
-                    IsOverridden = true
-                });
-            }
-            else
-            {
-                merged.Add(b with
-                {
-                    IsCustom = false,
-                    IsBuiltIn = true,
-                    IsOverridden = false
-                });
-            }
+                Roles = [.. source.Roles],
+                IsCustom = false,
+                IsBuiltIn = true,
+                IsOverridden = overridden
+            });
         }
 
         foreach (var c in savedById.Values)
         {
-            if (builtInIds.Contains(c.Id)) continue;
+            if (BuiltInTeamIds.Contains(c.Id)) continue;
             merged.Add(c with
             {
                 IsCustom = true,
@@ -1715,6 +1258,166 @@ public static class ServerHost
 
         return merged;
     }
+
+    private static TeamPreset? FindMergedTeam(AppDatabase db, string id) =>
+        GetMergedTeams(db).FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase));
+
+    private static TeamPreset BuildPreset(string id, bool isCustom, CreatePresetRequest req) => new(
+        Id: id,
+        Name: req.Name.Trim(),
+        Description: req.Description?.Trim() ?? "",
+        GroupMode: GroupModes.IsValid(req.GroupMode) ? req.GroupMode : GroupModes.Mention,
+        UseWorktree: req.UseWorktree,
+        Roles: NormalizePresetRoles(req.Roles),
+        IsCustom: isCustom,
+        MaxAutoHops: AutoHopLimits.Normalize(req.MaxAutoHops),
+        RequireStageApproval: req.RequireStageApproval ?? false);
+
+    private static IResult SavePrompt(AppDatabase db, string id, UpsertPromptRecipeRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.Title) || string.IsNullOrWhiteSpace(req.Content))
+            return BadRequestError("配方标题和内容不能为空。");
+        return Results.Ok(db.UpsertPromptRecipe(new PromptRecipe
+        {
+            Id = id,
+            Title = req.Title,
+            Category = req.Category ?? "通用",
+            Content = req.Content
+        }));
+    }
+
+    private static AppSettings RecordDefaultWorkspace(AppSettings previous, AppSettings next)
+    {
+        var path = next.DefaultWorkspace?.Trim();
+        if (string.IsNullOrEmpty(path) || (path.Equals(previous.DefaultWorkspace, StringComparison.OrdinalIgnoreCase) &&
+            (next.RecentWorkspaces ?? []).Any(item => path.Equals(item?.Trim(), StringComparison.OrdinalIgnoreCase))))
+            return next;
+        return next.WithRecordedWorkspace(path);
+    }
+
+    private static void RememberCloseAction(AppDatabase db, CloseDecisionRequest? req, string action)
+    {
+        if (req?.Remember != true) return;
+        db.UpdateAppSettings(settings =>
+        {
+            settings.CloseAction = action;
+            return settings;
+        });
+    }
+
+    private static async Task<IResult> SaveAgentAsync(string? routeId, UpsertAgentRequest req, AppDatabase db,
+        ProviderDiscoveryService discovery, AcpAgentDriver acp)
+    {
+        var create = routeId is null;
+        var id = routeId ?? (string.IsNullOrWhiteSpace(req.Id) ? $"custom_{Guid.NewGuid():N}" : req.Id.Trim());
+        var saved = db.EditAgent(id, create, agent =>
+        {
+            if (agent.Driver == AgentDriverType.OpenAiCompatible && req.Driver != agent.Driver)
+                throw new InvalidOperationException("不可修改已保存模型提供方的驱动类型。");
+            var endpoint = req.CustomBaseUrl?.Trim() ?? agent.CustomBaseUrl;
+            var protocol = req.Driver == AgentDriverType.OpenAiCompatible
+                ? ModelProviderProtocols.Normalize(req.Protocol ?? agent.Protocol) : string.Empty;
+            if (req.Driver == AgentDriverType.OpenAiCompatible)
+            {
+                if (!ModelProviderRouting.TryNormalizeEndpoints(endpoint, protocol, out var nextBase, out _, out _))
+                    throw new InvalidOperationException(RelayEndpointError);
+                if (req.CustomApiKey is null && agent.CustomApiKey.Length > 0 &&
+                    (!ModelProviderRouting.TryNormalizeEndpoints(agent.CustomBaseUrl, agent.Protocol, out var oldBase, out _, out _) ||
+                     !nextBase.Equals(oldBase, StringComparison.Ordinal)))
+                    throw new InvalidOperationException("更改端点时，请更新或清除已保存的 API Key。");
+            }
+
+            if (!string.IsNullOrWhiteSpace(req.Name)) agent.Name = req.Name.Trim();
+            if (!string.IsNullOrWhiteSpace(req.Handle)) agent.Handle = req.Handle.Trim().TrimStart('@').ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(req.CommandPath)) agent.CommandPath = req.CommandPath.Trim();
+            if (create && req.Driver == AgentDriverType.OpenAiCompatible && agent.Handle.Length == 0)
+                agent.Handle = MakeFriendlyRelayHandle(agent.Name, endpoint, db.GetAgents());
+            if (create && req.Driver != AgentDriverType.OpenAiCompatible && agent.CommandPath.Length == 0)
+                throw new InvalidOperationException("命令路径不能为空。");
+            if (agent.Name.Length == 0 || agent.Handle.Length == 0)
+                throw new InvalidOperationException("名称和 Handle 不能为空。");
+
+            agent.Driver = req.Driver;
+            agent.Protocol = protocol;
+            agent.CommandArgs = req.CommandArgs ?? agent.CommandArgs;
+            agent.DefaultModel = req.DefaultModel?.Trim() ?? agent.DefaultModel;
+            if (!string.IsNullOrWhiteSpace(req.PermissionMode)) agent.PermissionMode = req.PermissionMode.Trim();
+            if (!string.IsNullOrWhiteSpace(req.Color)) agent.Color = req.Color.Trim();
+            agent.Enabled = req.Enabled;
+            agent.CustomBaseUrl = endpoint;
+            agent.CustomApiKey = req.CustomApiKey?.Trim() ?? agent.CustomApiKey;
+            if (req.EnvVars is not null)
+                agent.EnvVars = req.EnvVars.ToDictionary(kv => kv.Key, kv =>
+                    string.IsNullOrEmpty(kv.Value) && agent.EnvVars.TryGetValue(kv.Key, out var value) ? value : kv.Value);
+        });
+        if (saved is null)
+            return create ? Results.Conflict(new { error = "智能体标识已存在。" }) : Results.NotFound();
+        acp.ResetClient(id);
+        return Results.Ok(await discovery.ProbeSingleAgentAsync(id) ?? saved);
+    }
+
+    private static async Task<IResult> ProbeAgentAsync(ProviderDiscoveryService svc, string id, CancellationToken ct)
+    {
+        var updated = await svc.ProbeSingleAgentAsync(id, ct);
+        return updated is null ? Results.NotFound() : Results.Ok(updated);
+    }
+
+    private static bool IsValidRelayEndpoint(string? baseUrl, string protocol) =>
+        protocol == ModelProviderProtocols.OpenAiCompletions
+            ? OpenAiCompatibleDriver.TryGetEndpoints(baseUrl, out _, out _)
+            : ModelProviderRouting.TryNormalizeEndpoints(baseUrl, protocol, out _, out _, out _);
+
+    private static (AgentConfig? Saved, AgentConfig Preview) PrepareRelayPreview(
+        AppDatabase db, string? agentId, string? protocol, string customBaseUrl, string? customApiKey)
+    {
+        var saved = string.IsNullOrWhiteSpace(agentId) ? null : db.GetAgent(agentId.Trim());
+        var selected = ModelProviderProtocols.Normalize(protocol ?? saved?.Protocol);
+        if (!IsValidRelayEndpoint(customBaseUrl, selected))
+            throw new InvalidOperationException(RelayEndpointError);
+        var key = customApiKey?.Trim() ?? "";
+        if (key.Length == 0 && saved is { Driver: AgentDriverType.OpenAiCompatible, CustomApiKey.Length: > 0 })
+        {
+            if (!OpenAiCompatibleDriver.TryGetEndpoints(customBaseUrl, out var nextChat, out _) ||
+                !OpenAiCompatibleDriver.TryGetEndpoints(saved.CustomBaseUrl, out var oldChat, out _) ||
+                !nextChat.AbsoluteUri.Equals(oldChat.AbsoluteUri, StringComparison.Ordinal))
+                throw new InvalidOperationException("更改端点时，请填写新端点的 API Key，不可跨端点复用旧密钥。");
+            key = saved.CustomApiKey;
+        }
+        return (saved, new AgentConfig
+        {
+            Id = saved?.Id ?? "relay-preview", Name = saved?.Name ?? "Relay Preview",
+            Driver = AgentDriverType.OpenAiCompatible, Protocol = selected,
+            CustomBaseUrl = customBaseUrl.Trim(), CustomApiKey = key,
+            DefaultModel = saved?.DefaultModel ?? "", CliDefaultModel = saved?.CliDefaultModel ?? ""
+        });
+    }
+
+    private static string ConversationWorkDir(Conversation conv) =>
+        string.IsNullOrWhiteSpace(conv.WorktreePath) ? conv.WorkspacePath : conv.WorktreePath;
+
+    private static string ResolveWorkspaceRoot(AppDatabase db, string? workspacePath) =>
+        string.IsNullOrWhiteSpace(workspacePath) ? db.GetAppSettings().DefaultWorkspace : workspacePath;
+
+    private static async Task<IResult> DeleteHistoryAsync(GroupChatOrchestrator orch, string id, string? checkpointId = null)
+    {
+        try
+        {
+            return await orch.DeleteHistoryAsync(id, checkpointId) switch
+            {
+                null => Results.NotFound(),
+                true => Results.NoContent(),
+                false => Results.Ok(new { warning = "已删除记录，部分快照的 Git 引用未能清理。" })
+            };
+        }
+        catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
+    }
+
+    private static IResult BadRequestError(string message) => Results.BadRequest(new { error = message });
+
+    private static IResult NotFoundOrBadRequest(InvalidOperationException ex) =>
+        ex.Message.Contains("不存在", StringComparison.Ordinal)
+            ? Results.NotFound(new { error = ex.Message })
+            : BadRequestError(ex.Message);
 
     public static List<PresetRoleTemplate> NormalizePresetRoles(IReadOnlyList<PresetRoleTemplate>? roles)
     {
@@ -1760,60 +1463,10 @@ public static class ServerHost
         return normalized;
     }
 
-    public static string MakeUniqueMemberHandle(HashSet<string> usedHandles, string? desired, string fallback)
-    {
-        static string Clean(string? value) =>
-            new((value ?? "").Where(ch => char.IsLetterOrDigit(ch) || ch is '_' or '-').ToArray());
-        var clean = Clean(desired);
-        if (clean.Length == 0) clean = Clean(fallback);
-        if (clean.Length == 0) clean = "agent";
+    public static string MakeUniqueMemberHandle(HashSet<string> usedHandles, string? desired, string fallback) =>
+        ConversationMember.UniqueHandle(usedHandles, desired, fallback);
 
-        var candidate = clean;
-        var suffix = 2;
-        while (!usedHandles.Add(candidate))
-        {
-            candidate = $"{clean}-{suffix++}";
-        }
-        return candidate;
-    }
-
-    private static string MemberModelLabel(string modelOverride, AgentConfig? agent, AppDatabase db)
-    {
-        var id = modelOverride.Trim();
-        if (id.Length == 0) id = agent?.DefaultModel.Trim() ?? "";
-        if (id.Length == 0) id = agent?.CliDefaultModel.Trim() ?? "";
-        if (id.Length == 0) return "默认模型";
-        if (ModelProviderRouting.FormatDisplayModel(id, db.GetAgent) is { } borrowedDisplay)
-            return borrowedDisplay;
-        return agent is not null && DeepSeekHarness.IsAgent(agent.Id)
-            ? DeepSeekHarness.DisplayModel(id, agent.AvailableModels)
-            : id;
-    }
-
-    private static (bool Ok, string ApiKey, string Error) ResolveRelayKeyForPreview(
-        AppDatabase db,
-        string? agentId,
-        string targetBaseUrl,
-        string? suppliedApiKey)
-    {
-        if (!string.IsNullOrWhiteSpace(suppliedApiKey))
-            return (true, suppliedApiKey.Trim(), string.Empty);
-
-        if (!string.IsNullOrWhiteSpace(agentId) && db.GetAgent(agentId.Trim()) is { } existing &&
-            existing.Driver == AgentDriverType.OpenAiCompatible &&
-            existing.CustomApiKey.Length > 0)
-        {
-            if (!OpenAiCompatibleDriver.TryGetEndpoints(targetBaseUrl, out var nextChat, out _) ||
-                !OpenAiCompatibleDriver.TryGetEndpoints(existing.CustomBaseUrl, out var oldChat, out _) ||
-                !nextChat.AbsoluteUri.Equals(oldChat.AbsoluteUri, StringComparison.Ordinal))
-            {
-                return (false, string.Empty, "更改端点时，请填写新端点的 API Key，不可跨端点复用旧密钥。");
-            }
-            return (true, existing.CustomApiKey, string.Empty);
-        }
-
-        return (true, string.Empty, string.Empty);
-    }
+    // Generated handles are only used for a newly created relay.
 
     private static string MakeFriendlyRelayHandle(string? name, string? baseUrl, IReadOnlyList<AgentConfig> existingAgents)
     {
@@ -1852,12 +1505,7 @@ public static class ServerHost
         return candidate;
     }
 
-    public static string NormalizeMemberEffortOverride(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
-        var norm = ReasoningEfforts.Normalize(value);
-        return norm == ReasoningEfforts.Auto ? string.Empty : norm;
-    }
+    public static string NormalizeMemberEffortOverride(string? value) => ReasoningEfforts.MemberOverride(value);
 
     public static async Task InitializeAsync(WebApplication app)
     {

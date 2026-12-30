@@ -112,6 +112,11 @@ public class WorkspaceAndStatsTests
             });
             Assert.True(msg.Id > 0);
 
+            db.InsertMessage(new ChatMessage { ConversationId = "c1", SenderType = "agent",
+                SenderAgentId = "claude", Status = MessageStatuses.Streaming });
+            Assert.Single(db.UsageBreakdown("agent", msg.Id));
+            Assert.Empty(db.UsageBreakdown("agent", long.MaxValue));
+            Assert.Equal(1, db.GetUsageStats("c1").TotalTurns);
             var stats = db.GetUsageStats();
             Assert.Equal(1, stats.TotalTurns);
             Assert.Equal(1500, stats.TotalDurationMs);

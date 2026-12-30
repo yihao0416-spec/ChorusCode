@@ -500,14 +500,16 @@ public sealed partial class WorkspaceToolService
         {
             // Prefer the literal filename above, then try the Markdown-encoded spelling.
             var decoded = Uri.UnescapeDataString(requested);
-            if (decoded.IndexOfAny(Path.GetInvalidPathChars()) >= 0) return parsed;
-            string? local;
-            try { local = WorkspacePath.ResolveChild(root.FullName, decoded); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return parsed; }
-            if (local is null) return parsed;
-            if (File.Exists(local) || Directory.Exists(local))
+            string? local = null;
+            if (decoded.IndexOfAny(Path.GetInvalidPathChars()) < 0)
+            {
+                try { local = WorkspacePath.ResolveChild(root.FullName, decoded); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            if (local is not null && (File.Exists(local) || Directory.Exists(local)))
                 return (local, parsed.StartLine, parsed.EndLine);
-            requested = Path.GetRelativePath(root.FullName, local);
+            if (local is not null)
+                requested = Path.GetRelativePath(root.FullName, local);
         }
 
         var directoryOnly = Path.EndsInDirectorySeparator(input);
@@ -533,9 +535,10 @@ public sealed partial class WorkspaceToolService
         var name = Path.GetFileName(requested);
         var suffix = Path.DirectorySeparatorChar + requested;
         var assetKey = BuildAssetKey(name);
+        var assetExt = Path.GetExtension(name);
         var exact = new List<string>();
         var sameName = new List<string>();
-        var related = new List<string>();
+        List<string>? related = assetKey is null ? null : [];
         var pending = new Queue<DirectoryInfo>();
         pending.Enqueue(root);
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
@@ -562,11 +565,13 @@ public sealed partial class WorkspaceToolService
 
                     if (entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
                     {
-                        var matches = entry.FullName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? exact : sameName;
-                        matches.Add(entry.FullName);
+                        related = null;
+                        var full = entry.FullName;
+                        (full.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? exact : sameName).Add(full);
                     }
-                    else if (assetKey is not null && entry is FileInfo &&
-                             assetKey.Equals(BuildAssetKey(entry.Name), StringComparison.OrdinalIgnoreCase))
+                    else if (related is not null && entry is FileInfo &&
+                             entry.Extension.Equals(assetExt, StringComparison.OrdinalIgnoreCase) &&
+                             assetKey!.Equals(BuildAssetKey(entry.Name), StringComparison.OrdinalIgnoreCase))
                     {
                         related.Add(entry.FullName);
                     }
@@ -579,7 +584,7 @@ public sealed partial class WorkspaceToolService
         }
         uniqueSuffix = complete && exact.Count == 1;
         if (exact.Count > 0) return exact;
-        return sameName.Count > 0 ? sameName : related;
+        return sameName.Count > 0 ? sameName : related ?? [];
     }
 
     public string RegisterPreviewSession(string directoryPath)
@@ -659,69 +664,24 @@ public sealed partial class WorkspaceToolService
             var dirInfo = new DirectoryInfo(fullPath);
             var entries = new List<LocalDirectoryEntry>();
             var totalEntries = 0;
-            var entriesTruncated = false;
+            string? error = null;
 
             try
             {
-                var dirs = dirInfo.EnumerateDirectories().OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase);
-                var files = dirInfo.EnumerateFiles().OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase);
-
-                foreach (var d in dirs)
+                var children = dirInfo.GetFileSystemInfos();
+                totalEntries = children.Length;
+                foreach (var entry in children.OrderBy(e => e is FileInfo)
+                             .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase).Take(300))
                 {
-                    totalEntries++;
-                    if (entries.Count < 300)
-                    {
-                        entries.Add(new LocalDirectoryEntry(
-                            Name: d.Name,
-                            FullPath: d.FullName,
-                            IsDirectory: true,
-                            SizeBytes: 0,
-                            Extension: string.Empty,
-                            LastModifiedIso: d.LastWriteTimeUtc.ToString("O")));
-                    }
-                    else
-                    {
-                        entriesTruncated = true;
-                    }
-                }
-
-                foreach (var f in files)
-                {
-                    totalEntries++;
-                    if (entries.Count < 300)
-                    {
-                        entries.Add(new LocalDirectoryEntry(
-                            Name: f.Name,
-                            FullPath: f.FullName,
-                            IsDirectory: false,
-                            SizeBytes: f.Length,
-                            Extension: f.Extension.ToLowerInvariant(),
-                            LastModifiedIso: f.LastWriteTimeUtc.ToString("O")));
-                    }
-                    else
-                    {
-                        entriesTruncated = true;
-                    }
+                    entries.Add(new LocalDirectoryEntry(entry.Name, entry.FullName, entry is DirectoryInfo,
+                        entry is FileInfo file ? file.Length : 0,
+                        entry is FileInfo ? entry.Extension.ToLowerInvariant() : string.Empty,
+                        entry.LastWriteTimeUtc.ToString("O")));
                 }
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
-                return new LocalPathInspectResponse(
-                    Exists: true,
-                    Kind: "directory",
-                    FullPath: dirInfo.FullName,
-                    Name: dirInfo.Name,
-                    Extension: string.Empty,
-                    ViewerType: "directory",
-                    MimeType: "inode/directory",
-                    SizeBytes: 0,
-                    LastModifiedIso: dirInfo.LastWriteTimeUtc.ToString("O"),
-                    ParentPath: dirInfo.Parent?.FullName,
-                    Breadcrumbs: breadcrumbs,
-                    Entries: entries,
-                    EntriesTruncated: entriesTruncated,
-                    TotalEntries: totalEntries,
-                    Error: $"部分内容无法访问: {ex.Message}");
+                error = $"部分内容无法访问: {ex.Message}";
             }
 
             return new LocalPathInspectResponse(
@@ -737,8 +697,9 @@ public sealed partial class WorkspaceToolService
                 ParentPath: dirInfo.Parent?.FullName,
                 Breadcrumbs: breadcrumbs,
                 Entries: entries,
-                EntriesTruncated: entriesTruncated,
-                TotalEntries: totalEntries);
+                EntriesTruncated: entries.Count < totalEntries,
+                TotalEntries: totalEntries,
+                Error: error);
         }
 
         if (File.Exists(fullPath))
@@ -773,7 +734,7 @@ public sealed partial class WorkspaceToolService
                     }
 
                     if (!string.IsNullOrEmpty(textContent))
-                        totalLines = textContent.Split('\n').Length;
+                        totalLines = textContent.AsSpan().Count('\n') + 1;
                 }
                 catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
                 {

@@ -142,6 +142,75 @@ public class WorkspacePreviewServiceTests
     }
 
     [Fact]
+    public void InspectLocalPath_DoesNotLetInvalidDecodedPathHideLiteralPercentNames()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-literal-percent-");
+        try
+        {
+            var svc = new WorkspaceToolService(root.FullName);
+            var nested = root.CreateSubdirectory("nested");
+            var literal = Path.Combine(nested.FullName, "rate%00.txt");
+            File.WriteAllText(literal, "literal percent");
+
+            var found = svc.InspectLocalPath("rate%00.txt", root.FullName);
+            Assert.True(found.Exists);
+            Assert.Equal(literal, found.FullPath);
+
+            var other = root.CreateSubdirectory("other");
+            File.WriteAllText(Path.Combine(other.FullName, "rate%00.txt"), "second");
+            var ambiguous = svc.InspectLocalPath("rate%00.txt", root.FullName);
+            Assert.False(ambiguous.Exists);
+            Assert.Equal(2, ambiguous.CandidatePaths?.Count);
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void InspectLocalPath_PreservesLegacyHashesPreviewLimitsAndSymlinkSkipping()
+    {
+        var root = Directory.CreateTempSubdirectory("chorus-preview-contract-");
+        try
+        {
+            var svc = new WorkspaceToolService(root.FullName);
+            var assets = root.CreateSubdirectory("dist/assets");
+            var legacy = Path.Combine(assets.FullName, "app.0123456789abcdef0123456789abcdef.js");
+            File.WriteAllText(legacy, string.Join("\n", Enumerable.Repeat("x", 1000)));
+            var renamed = svc.InspectLocalPath("app.fedcba9876543210fedcba9876543210.js", root.FullName);
+            Assert.Equal(legacy, Assert.Single(renamed.CandidatePaths!));
+            var full = svc.InspectLocalPath(legacy, root.FullName);
+            Assert.Equal(1000, full.TotalLines);
+
+            var dir = root.CreateSubdirectory("many");
+            for (var i = 0; i < 301; i++) File.WriteAllText(Path.Combine(dir.FullName, $"f{i:D3}.txt"), "x");
+            Directory.CreateDirectory(Path.Combine(dir.FullName, "zdir"));
+            var listing = svc.InspectLocalPath(dir.FullName, null);
+            Assert.Equal(302, listing.TotalEntries);
+            Assert.Equal(300, listing.Entries!.Count);
+            Assert.True(listing.EntriesTruncated);
+            Assert.True(listing.Entries[0].IsDirectory);
+
+            try
+            {
+                var pkg = root.CreateSubdirectory("node_modules/pkg");
+                File.WriteAllText(Path.Combine(pkg.FullName, "only-link.txt"), "hidden behind ignored dir");
+                Directory.CreateSymbolicLink(Path.Combine(root.FullName, "link"), pkg.FullName);
+                var viaLink = svc.InspectLocalPath("only-link.txt", root.FullName);
+                Assert.False(viaLink.Exists);
+                Assert.Null(viaLink.CandidatePaths);
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (IOException) { }
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void ParseLocalPathInput_HandlesFileUrisUtf8AndLineRanges()
     {
         var (p1, s1, e1) = WorkspaceToolService.ParseLocalPathInput(

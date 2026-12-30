@@ -56,6 +56,12 @@ public static class StartupViews
 
 public static class ReasoningEfforts
 {
+    internal static string MemberOverride(string? value)
+    {
+        var normalized = Normalize(value);
+        return normalized == Auto ? string.Empty : normalized;
+    }
+
     public const string Auto = "auto";
     public const string Minimal = "minimal";
     public const string Low = "low";

@@ -53,6 +53,17 @@ public class GroupChatRoutingTests
         Assert.Equal("claude", target.AgentId);
     }
 
+    [Theory]
+    [InlineData("[array] `@kimi` [@codex](x \"@all\") @claude")]
+    [InlineData("@claude ```cs\r\n@codex \n @all")]
+    [InlineData("`unfinished\n@claude `@codex`")]
+    [InlineData("请看 ```\n[@kimi](x)\n``` @claude")]
+    public void OnlyProseDispatchesAcrossMixedAndIncompleteLiterals(string text)
+    {
+        var parsed = GroupChatRouter.ExtractMentions(text, SampleMembers());
+        Assert.Equal("claude", Assert.Single(parsed.Targets).AgentId);
+    }
+
     [Fact]
     public void ExtractMentions_KeepsFilePathAndLongestHandleRules()
     {

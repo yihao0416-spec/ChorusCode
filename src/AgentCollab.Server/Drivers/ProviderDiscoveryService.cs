@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using AgentCollab.Server.Models;
 using AgentCollab.Server.Storage;
@@ -22,130 +23,105 @@ public sealed class ProviderDiscoveryService
     public string[] Pending => _pending.Keys.Order().ToArray();
     public string? Error { get; private set; }
 
-    public async Task<List<AgentConfig>> DiscoverAndSyncAsync()
+    public async Task<List<AgentConfig>> DiscoverAndSyncAsync(CancellationToken ct = default)
     {
-        await _discovery.WaitAsync();
+        await _discovery.WaitAsync(ct);
         try
         {
             Error = null;
-            return await DiscoverAsync();
+            return await DiscoverAsync(ct);
         }
-        catch (Exception ex) { Error = ex.Message; throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Error = ex.Message; throw; }
         finally { _pending.Clear(); _discovery.Release(); }
     }
 
-    private async Task<List<AgentConfig>> DiscoverAsync()
+    private async Task<List<AgentConfig>> DiscoverAsync(CancellationToken ct)
     {
         CliProcessHelper.RefreshProcessPathFromWindowsRegistry();
         var existing = _db.GetAgents().ToDictionary(a => a.Id, StringComparer.OrdinalIgnoreCase);
 
-        var catalogIds = CliCatalog.All.Select(c => c.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var id in catalogIds.Concat(existing.Keys)) _pending[id] = 0;
-        var catalogTasks = CliCatalog.All.Select(async entry =>
+        var catalog = CliCatalog.All.ToDictionary(entry => entry.Id, StringComparer.OrdinalIgnoreCase);
+        var ids = catalog.Keys.Concat(existing.Values.Where(a => a.IsCustom && !catalog.ContainsKey(a.Id))
+            .Select(a => a.Id)).ToList();
+        var localReads = new ModelConfigFiles(ct);
+        var errors = new ConcurrentQueue<string>();
+        foreach (var id in ids) _pending[id] = 0;
+        await Task.WhenAll(ids.Select(async id =>
         {
-            var agent = new AgentConfig
+            try
             {
-                Id = entry.Id,
-                Name = entry.Name,
-                Handle = entry.Handle,
-                Driver = entry.Driver,
-                CommandPath = ResolveDefaultCommand(entry),
-                CommandArgs = [.. entry.DefaultArgs],
-                PermissionMode = entry.PermissionMode,
-                Color = entry.Color,
-                Enabled = true,
-                IsCustom = false
-            };
-
-            if (existing.TryGetValue(agent.Id, out var saved))
-            {
-                agent.Name = saved.Name;
-                agent.Handle = saved.Handle;
-                agent.Driver = saved.Driver;
-                agent.DefaultModel = saved.DefaultModel;
-                agent.PermissionMode = saved.PermissionMode;
-                agent.Color = saved.Color;
-                agent.Enabled = saved.Enabled;
-                agent.CustomBaseUrl = saved.CustomBaseUrl;
-                agent.CustomApiKey = saved.CustomApiKey;
-                agent.EnvVars = saved.EnvVars;
-
-                if (!string.IsNullOrWhiteSpace(saved.CommandPath) &&
-                    CliProcessHelper.FindOnPath(saved.CommandPath) is not null)
+                var entry = catalog.GetValueOrDefault(id);
+                var original = existing.GetValueOrDefault(id);
+                var agent = original?.Clone() ?? new AgentConfig
                 {
-                    agent.CommandPath = saved.CommandPath;
-                }
-                if (saved.CommandArgs.Count > 0)
-                    agent.CommandArgs = saved.CommandArgs;
-
-                // Auto-migrate legacy Antigravity ACP preset to official `agy` StreamJson headless driver
-                if (agent.Id.Equals("antigravity", StringComparison.OrdinalIgnoreCase) &&
-                    saved.Driver == AgentDriverType.Acp &&
-                    saved.CommandArgs.Count == 1 &&
-                    string.Equals(saved.CommandArgs[0], "acp", StringComparison.OrdinalIgnoreCase))
+                    Id = id, Name = entry!.Name, Handle = entry.Handle, Driver = entry.Driver,
+                    PermissionMode = entry.PermissionMode, Color = entry.Color
+                };
+                if (entry is not null)
                 {
-                    agent.Driver = AgentDriverType.StreamJson;
-                    agent.CommandArgs = [];
+                    agent.IsCustom = false;
+                    if (agent.CommandArgs.Count == 0) agent.CommandArgs = [.. entry.DefaultArgs];
+                    // Migrate the legacy Antigravity ACP preset to the native stream driver.
+                    if (id == "antigravity" && agent.Driver == AgentDriverType.Acp &&
+                        agent.CommandArgs is [var arg] && arg.Equals("acp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        agent.Driver = AgentDriverType.StreamJson;
+                        agent.CommandArgs = [];
+                    }
                 }
+                await ProbeAndSaveAsync(agent, original, entry, localReads, ct);
             }
-
-            await ProbeAgentInstallAndAuthAsync(agent, entry);
-            CliCatalog.Enrich(agent);
-            _db.SaveAgentProbe(agent, saved);
-            _pending.TryRemove(agent.Id, out _);
-        });
-
-        await Task.WhenAll(catalogTasks);
-
-        // Re-probe any user-added custom agents
-        var customTasks = existing.Values
-            .Where(a => a.IsCustom && !catalogIds.Contains(a.Id))
-            .Select(async custom =>
-            {
-                await ProbeAgentInstallAndAuthAsync(custom, CliCatalog.Find(custom.Id));
-                CliCatalog.Enrich(custom);
-                _db.SaveAgentProbe(custom, custom);
-                _pending.TryRemove(custom.Id, out _);
-            });
-
-        await Task.WhenAll(customTasks);
-
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { errors.Enqueue($"{id}: {ex.Message}"); }
+            finally { _pending.TryRemove(id, out _); }
+        }));
+        ct.ThrowIfCancellationRequested();
+        if (!errors.IsEmpty) Error = string.Join("；", errors.Take(5));
         return _db.GetAgents();
     }
 
-    public async Task<AgentConfig?> ProbeSingleAgentAsync(string agentId)
+    public async Task<AgentConfig?> ProbeSingleAgentAsync(string agentId, CancellationToken ct = default)
     {
-        CliProcessHelper.RefreshProcessPathFromWindowsRegistry();
-        var existing = _db.GetAgent(agentId);
-        if (existing is null) return null;
-
+        ct.ThrowIfCancellationRequested();
         var original = _db.GetAgent(agentId);
-        var entry = CliCatalog.Find(agentId);
-        if (entry is not null && CliProcessHelper.FindOnPath(existing.CommandPath) is null)
-            existing.CommandPath = ResolveDefaultCommand(entry);
-
-        await ProbeAgentInstallAndAuthAsync(existing, entry);
-        CliCatalog.Enrich(existing);
-        _db.SaveAgentProbe(existing, original);
-        return _db.GetAgent(agentId);
+        if (original is null) return null;
+        if (original.Driver != AgentDriverType.OpenAiCompatible)
+            CliProcessHelper.RefreshProcessPathFromWindowsRegistry();
+        var agent = original.Clone();
+        return await ProbeAndSaveAsync(agent, original, CliCatalog.Find(agent.Id), new ModelConfigFiles(ct), ct) ? agent : _db.GetAgent(agentId);
     }
 
-    private async Task ProbeAgentInstallAndAuthAsync(AgentConfig agent, CliCatalogEntry? entry)
+    private async Task<bool> ProbeAndSaveAsync(AgentConfig agent, AgentConfig? original, CliCatalogEntry? entry,
+        ModelConfigFiles localReads, CancellationToken ct)
+    {
+        await ProbeAgentInstallAndAuthAsync(agent, entry, localReads, ct);
+        ct.ThrowIfCancellationRequested();
+        CliCatalog.Enrich(agent);
+        return _db.SaveAgentProbe(agent, original);
+    }
+
+    private async Task ProbeAgentInstallAndAuthAsync(AgentConfig agent, CliCatalogEntry? entry,
+        ModelConfigFiles localReads, CancellationToken ct)
     {
         if (agent.Driver == AgentDriverType.OpenAiCompatible)
         {
-            agent.Installed = OpenAiCompatibleDriver.TryGetEndpoints(agent.CustomBaseUrl, out _, out _);
+            agent.Installed = CliModelDiscoveryService.TryGetModelListUrls(agent.CustomBaseUrl, agent.Protocol, out _);
             agent.Version = "OpenAI-compatible API";
             agent.StatusMessage = agent.Installed ? "API 配置已就绪" : "请配置 Base URL";
             agent.AuthStatus = string.IsNullOrWhiteSpace(agent.CustomApiKey) ? "logged_out" : "custom_api";
             agent.AuthSummary = string.IsNullOrWhiteSpace(agent.CustomApiKey) ? "请配置 API Key" : "已配置 API Key";
-            var (model, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent);
+            var (model, models) = await CliModelDiscoveryService.DiscoverModelsAsync(agent, ct);
             agent.CliDefaultModel = model;
             agent.AvailableModels = models;
             return;
         }
         var resolved = CliProcessHelper.FindOnPath(agent.CommandPath);
+        if (resolved is null && entry is not null)
+        {
+            (string Command, string? Resolved) fallback = ResolveDefaultCommand(entry);
+            agent.CommandPath = fallback.Command;
+            resolved = fallback.Resolved;
+        }
         if (resolved is null)
         {
             agent.Installed = false;
@@ -164,14 +140,14 @@ public sealed class ProviderDiscoveryService
                 agent.AuthStatus = "unknown";
                 agent.AuthSummary = "尚未安装 CLI";
             }
-            var (cfgDef, cfgModels) = await CliModelDiscoveryService.DiscoverModelsAsync(agent);
+            var (cfgDef, cfgModels) = await CliModelDiscoveryService.DiscoverModelsCoreAsync(agent, ct, null, null, null, localReads);
             agent.CliDefaultModel = cfgDef;
             agent.AvailableModels = cfgModels;
             return;
         }
 
         agent.CommandPath = resolved;
-        var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(resolved, ["--version"], timeoutMs: 8000);
+        var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(resolved, ["--version"], timeoutMs: 8000, ct: ct);
         if (code == 0 && DeepSeekHarness.IsAgent(agent.Id))
         {
             var probeEnv = new Dictionary<string, string>
@@ -179,7 +155,7 @@ public sealed class ProviderDiscoveryService
                 ["DSH_HOME"] = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(_db.DbPath) ?? ".", "deepseek-probe"))
             };
             var (acpCode, help, _) = await CliProcessHelper.RunQuickProbeAsync(
-                resolved, ["--profile", "acp", "--help"], timeoutMs: 8000, extraEnv: probeEnv);
+                resolved, ["--profile", "acp", "--help"], timeoutMs: 8000, extraEnv: probeEnv, ct: ct);
             if (acpCode != 0 || !help.Contains("Agent Client Protocol", StringComparison.OrdinalIgnoreCase))
             {
                 code = -1;
@@ -191,11 +167,16 @@ public sealed class ProviderDiscoveryService
             agent.Installed = true;
             agent.Version = FirstNonEmptyLine(stdout) ?? FirstNonEmptyLine(stderr) ?? "ready";
             agent.StatusMessage = "已就绪";
-            var authTask = ProbeAuthStatusAsync(agent);
-            var modelTask = CliModelDiscoveryService.DiscoverModelsAsync(agent, dataDirectory: Path.GetDirectoryName(_db.DbPath));
+            Lazy<Task<(int ExitCode, string Stdout, string Stderr)>>? grokModelsProbe = string.Equals(agent.Id, "grok", StringComparison.OrdinalIgnoreCase)
+                ? new Lazy<Task<(int ExitCode, string Stdout, string Stderr)>>(
+                    () => CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["models"], timeoutMs: 7000, ct: ct))
+                : null;
+            var authTask = ProbeAuthStatusCoreAsync(agent, grokModelsProbe, homeDirectory: null, ct, localReads);
+            var modelTask = CliModelDiscoveryService.DiscoverModelsCoreAsync(
+                agent, ct, Path.GetDirectoryName(_db.DbPath), homeDirectory: null, grokModelsProbe, localReads);
             await Task.WhenAll(authTask, modelTask);
-            var (authStatus, authSummary) = authTask.Result;
-            var (cliDef, availModels) = modelTask.Result;
+            var (authStatus, authSummary) = await authTask;
+            var (cliDef, availModels) = await modelTask;
             agent.AuthStatus = authStatus;
             agent.AuthSummary = authSummary;
             agent.CliDefaultModel = cliDef;
@@ -217,23 +198,23 @@ public sealed class ProviderDiscoveryService
     {
         if (!string.IsNullOrWhiteSpace(agent.CustomApiKey) || !string.IsNullOrWhiteSpace(agent.CustomBaseUrl))
             return true;
-        if (agent.EnvVars is { Count: > 0 })
-        {
-            foreach (var (k, v) in agent.EnvVars)
-            {
-                if (string.IsNullOrWhiteSpace(v)) continue;
-                var up = k.ToUpperInvariant();
-                if (up.Contains("KEY", StringComparison.Ordinal) ||
-                    up.Contains("TOKEN", StringComparison.Ordinal) ||
-                    up.Contains("BASE_URL", StringComparison.Ordinal))
-                    return true;
-            }
-        }
-        return false;
+        return agent.EnvVars.Any(kv => !string.IsNullOrWhiteSpace(kv.Value) &&
+            (kv.Key.Contains("KEY", StringComparison.OrdinalIgnoreCase) ||
+             kv.Key.Contains("TOKEN", StringComparison.OrdinalIgnoreCase) ||
+             kv.Key.Contains("BASE_URL", StringComparison.OrdinalIgnoreCase)));
     }
 
-    public static async Task<(string Status, string Summary)> ProbeAuthStatusAsync(AgentConfig agent)
+    public static Task<(string Status, string Summary)> ProbeAuthStatusAsync(AgentConfig agent)
+        => ProbeAuthStatusCoreAsync(agent, grokModelsProbe: null, homeDirectory: null);
+
+    internal static async Task<(string Status, string Summary)> ProbeAuthStatusCoreAsync(
+        AgentConfig agent,
+        Lazy<Task<(int ExitCode, string Stdout, string Stderr)>>? grokModelsProbe,
+        string? homeDirectory,
+        CancellationToken ct = default,
+        ModelConfigFiles? localReads = null)
     {
+        ct.ThrowIfCancellationRequested();
         if (DeepSeekHarness.IsAgent(agent.Id))
             return DeepSeekHarness.DescribeCredentials(agent);
 
@@ -243,51 +224,32 @@ public sealed class ProviderDiscoveryService
             return ("custom_api", $"自定义模型直连（免登录{modelNote}）");
         }
 
+        async Task<(string, string)> Probe(string[] args, Func<int, string, (string, string)> parse)
+        {
+            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, args, timeoutMs: 8000, ct: ct);
+            return parse(code, stdout + "\n" + stderr);
+        }
         var id = agent.Id.ToLowerInvariant();
-        if (id == "claude")
+        switch (id)
         {
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["auth", "status"], timeoutMs: 8000);
-            return ParseClaudeAuthStatus(code, stdout + "\n" + stderr);
-        }
-        if (id == "codex")
-        {
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["login", "status"], timeoutMs: 8000);
-            return ParseCodexAuthStatus(code, stdout + "\n" + stderr);
-        }
-        if (id == "opencode")
-        {
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["auth", "list"], timeoutMs: 8000);
-            return ParseOpenCodeAuthList(code, stdout + "\n" + stderr);
-        }
-        if (id is "qoder" or "qoder_cn")
-        {
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["status"], timeoutMs: 8000);
-            return ParseQoderStatus(code, stdout + "\n" + stderr);
-        }
-        if (id == "kimi")
-        {
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["provider", "list"], timeoutMs: 8000);
-            return ParseKimiProviders(code, stdout + "\n" + stderr);
+            case "claude": return await Probe(["auth", "status"], ParseClaudeAuthStatus);
+            case "codex": return await Probe(["login", "status"], ParseCodexAuthStatus);
+            case "opencode": return await Probe(["auth", "list"], ParseOpenCodeAuthList);
+            case "qoder" or "qoder_cn": return await Probe(["status"], ParseQoderStatus);
+            case "kimi": return await Probe(["provider", "list"], ParseKimiProviders);
         }
 
         // Check standard local credential hints on disk without running heavy interactive shells
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var home = homeDirectory ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (id == "antigravity")
         {
-            var settingsFile = Path.Combine(home, ".gemini", "antigravity-cli", "settings.json");
-            if (File.Exists(settingsFile))
+            var settingsFile = CliModelDiscoveryService.AntigravitySettingsPath(home);
+            if (await (localReads ?? new ModelConfigFiles(ct)).ReadAsync(settingsFile) is { } txt &&
+                txt.Contains("\"modelProvider\"", StringComparison.OrdinalIgnoreCase) &&
+                txt.Contains("\"gemini\"", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY")))
             {
-                try
-                {
-                    var txt = await File.ReadAllTextAsync(settingsFile);
-                    if (txt.Contains("\"modelProvider\"", StringComparison.OrdinalIgnoreCase) &&
-                        txt.Contains("\"gemini\"", StringComparison.OrdinalIgnoreCase) &&
-                        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY")))
-                    {
-                        return ("custom_api", "Gemini API Key 模式");
-                    }
-                }
-                catch { }
+                return ("custom_api", "Gemini API Key 模式");
             }
             if (Directory.Exists(Path.Combine(home, ".gemini", "antigravity")))
                 return ("logged_in", "与本机 Antigravity 共享认证凭据");
@@ -297,7 +259,9 @@ public sealed class ProviderDiscoveryService
         {
             if (File.Exists(Path.Combine(home, ".grok", "auth.json")))
                 return ("logged_in", "Grok 本地凭证已就绪");
-            var (code, stdout, stderr) = await CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["models"], timeoutMs: 6000);
+            var probeTask = grokModelsProbe?.Value
+                ?? CliProcessHelper.RunQuickProbeAsync(agent.CommandPath, ["models"], timeoutMs: 6000, ct: ct);
+            var (code, stdout, stderr) = await probeTask;
             if (code == 0)
             {
                 var (_, _, notAuth) = CliModelDiscoveryService.ParseGrokModelsOutput(stdout + "\n" + stderr);
@@ -323,7 +287,9 @@ public sealed class ProviderDiscoveryService
                 {
                     if (loggedProp.GetBoolean())
                     {
-                        var method = root.TryGetProperty("authMethod", out var mp) ? mp.GetString() : "logged_in";
+                        var method = root.TryGetProperty("authMethod", out var mp) && mp.ValueKind == JsonValueKind.String
+                            ? mp.GetString()
+                            : "logged_in";
                         return ("logged_in", $"已登录 Claude ({method})");
                     }
                     return ("logged_out", "未登录 Anthropic 账户");
@@ -355,15 +321,30 @@ public sealed class ProviderDiscoveryService
             return ("unknown", "按需登录 OpenCode");
 
         var clean = CliModelDiscoveryService.StripAnsi(output);
-        var lines = clean.Split('\n')
-            .Select(l => l.Trim())
-            .Where(l => l.StartsWith("•", StringComparison.Ordinal) || l.StartsWith("-", StringComparison.Ordinal))
-            .Select(l => l.TrimStart('•', '-', ' ').Trim())
-            .Where(l => !string.IsNullOrWhiteSpace(l) && !l.Contains("credential", StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        var firstTwo = new List<string>(2);
+        var count = 0;
+        var remaining = clean.AsSpan();
+        while (remaining.Length > 0)
+        {
+            var newline = remaining.IndexOf('\n');
+            var raw = newline >= 0 ? remaining[..newline] : remaining;
+            remaining = newline >= 0 ? remaining[(newline + 1)..] : ReadOnlySpan<char>.Empty;
 
-        if (lines.Count > 0)
-            return ("logged_in", $"已配置 {lines.Count} 个供应商 ({string.Join(", ", lines.Take(2))})");
+            var line = raw.Trim();
+            if (line.IsEmpty || (line[0] != '•' && line[0] != '-')) continue;
+
+            var rest = line;
+            while (rest.Length > 0 && (rest[0] == '•' || rest[0] == '-' || rest[0] == ' '))
+                rest = rest[1..];
+            rest = rest.Trim();
+            if (rest.IsEmpty || rest.Contains("credential", StringComparison.OrdinalIgnoreCase)) continue;
+
+            count++;
+            if (firstTwo.Count < 2) firstTwo.Add(rest.ToString());
+        }
+
+        if (count > 0)
+            return ("logged_in", $"已配置 {count} 个供应商 ({string.Join(", ", firstTwo)})");
 
         if (clean.Contains("0 credentials", StringComparison.OrdinalIgnoreCase) ||
             clean.Contains("no credentials", StringComparison.OrdinalIgnoreCase))
@@ -388,94 +369,59 @@ public sealed class ProviderDiscoveryService
 
     public static (string Status, string Summary) ParseKimiProviders(int exitCode, string output)
     {
-        var kimiToml = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".kimi", "config.toml");
         if (exitCode == 0 && !output.Contains("No providers", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(output))
             return ("logged_in", "Kimi CLI 已配置凭证/供应商");
-        if (File.Exists(kimiToml))
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (File.Exists(CliModelDiscoveryService.KimiConfigPath(home, legacy: true)))
             return ("logged_in", "已检测到 ~/.kimi/config.toml");
+        if (File.Exists(CliModelDiscoveryService.KimiConfigPath(home)))
+            return ("logged_in", "已检测到 ~/.kimi-code/config.toml");
         return ("logged_out", "未登录 Kimi 账户");
     }
 
-    private static string ResolveDefaultCommand(CliCatalogEntry entry) => entry.Id switch
+    private static (string Command, string? Resolved) ResolveDefaultCommand(CliCatalogEntry entry)
     {
-        DeepSeekHarness.Id => DeepSeekHarness.FindCommand(),
-        "kimi" => FindKimiBinary(),
-        "antigravity" => FindAntigravityBinary(),
-        "grok" => FindGrokBinary(),
-        "qoder_cn" => FindQoderCnBinary(),
-        "codely" => FindCodelyBinary(),
-        _ => CliProcessHelper.FindOnPath(entry.DefaultCommand) ?? entry.DefaultCommand
-    };
+        (string Command, string? Resolved) Find(string fallback, string[] names, string[] files)
+        {
+            foreach (var name in names)
+            {
+                if (CliProcessHelper.FindOnPath(name) is { } onPath) return (onPath, onPath);
+            }
+            var local = files.FirstOrDefault(File.Exists);
+            return local is null ? (fallback, null) : (local, local);
+        }
 
-    private static string FindKimiBinary()
-    {
-        var onPath = CliProcessHelper.FindOnPath("kimi");
-        if (onPath is not null) return onPath;
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var defaultPath = Path.Combine(home, ".kimi-code", "bin", OperatingSystem.IsWindows() ? "kimi.exe" : "kimi");
-        return File.Exists(defaultPath) ? defaultPath : "kimi";
-    }
-
-    private static string FindAntigravityBinary()
-    {
-        var onPath = CliProcessHelper.FindOnPath("agy") ?? CliProcessHelper.FindOnPath("antigravity");
-        if (onPath is not null) return onPath;
+        if (entry.Id == DeepSeekHarness.Id)
+        {
+            var dsh = CliProcessHelper.FindOnPath(DeepSeekHarness.FindCommand());
+            return (dsh ?? entry.DefaultCommand, dsh);
+        }
 
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidates = new[]
+        return entry.Id switch
         {
-            Path.Combine(localApp, "agy", "bin", "agy.exe"),
-            Path.Combine(home, ".local", "bin", "agy.exe"),
-            Path.Combine(home, ".gemini", "antigravity-cli", "bin", "agy.exe"),
-            Path.Combine(localApp, "Programs", "antigravity", "bin", "agy.exe"),
-            Path.Combine(localApp, "Programs", "antigravity", "resources", "bin", "agy.exe")
+            "kimi" => Find("kimi", ["kimi"], [Path.Combine(home, ".kimi-code", "bin", OperatingSystem.IsWindows() ? "kimi.exe" : "kimi")]),
+            "antigravity" => Find("agy", ["agy", "antigravity"], [
+                Path.Combine(localApp, "agy", "bin", "agy.exe"),
+                Path.Combine(home, ".local", "bin", "agy.exe"),
+                Path.Combine(home, ".gemini", "antigravity-cli", "bin", "agy.exe"),
+                Path.Combine(localApp, "Programs", "antigravity", "bin", "agy.exe"),
+                Path.Combine(localApp, "Programs", "antigravity", "resources", "bin", "agy.exe")
+            ]),
+            "grok" => Find("grok", ["grok"], [Path.Combine(home, ".grok", "bin", "grok.exe")]),
+            "qoder_cn" => Find("qoderclicn", ["qoderclicn"], [Path.Combine(home, ".qoder-cn", "bin", "qoderclicn", "qoderclicn.exe")]),
+            "codely" => Find("codely", ["codely"], [Path.Combine(localApp, "Programs", "Tuanjie Cowork", "cli", "bin", "win32-x64", "codely.exe")]),
+            _ => Find(entry.DefaultCommand, [entry.DefaultCommand], [])
         };
-        return candidates.FirstOrDefault(File.Exists) ?? "agy";
-    }
-
-    private static string FindGrokBinary()
-    {
-        var onPath = CliProcessHelper.FindOnPath("grok");
-        if (onPath is not null) return onPath;
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var def = Path.Combine(home, ".grok", "bin", "grok.exe");
-        return File.Exists(def) ? def : "grok";
-    }
-
-    private static string FindQoderCnBinary()
-    {
-        var onPath = CliProcessHelper.FindOnPath("qoderclicn");
-        if (onPath is not null) return onPath;
-
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var def = Path.Combine(home, ".qoder-cn", "bin", "qoderclicn", "qoderclicn.exe");
-        return File.Exists(def) ? def : "qoderclicn";
-    }
-
-    private static string FindCodelyBinary()
-    {
-        var onPath = CliProcessHelper.FindOnPath("codely");
-        if (onPath is not null) return onPath;
-
-        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidates = new[]
-        {
-            Path.Combine(localApp, "Programs", "Tuanjie Cowork", "cli", "bin", "win32-x64", "codely.exe"),
-            @"D:\Users\12133\AppData\Local\Programs\Tuanjie Cowork\cli\bin\win32-x64\codely.exe"
-        };
-        return candidates.FirstOrDefault(File.Exists) ?? "codely";
     }
 
     private static string? FirstNonEmptyLine(string text)
     {
-        foreach (var raw in text.Split('\n'))
+        foreach (var raw in text.AsSpan().EnumerateLines())
         {
             var line = raw.Trim();
-            if (!string.IsNullOrWhiteSpace(line))
-                return line.Length > 80 ? line[..80] : line;
+            if (!line.IsEmpty) return line.Length > 80 ? line[..80].ToString() : line.ToString();
         }
         return null;
     }

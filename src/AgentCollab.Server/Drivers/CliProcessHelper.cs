@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Text;
+using AgentCollab.Server.Models;
 
 namespace AgentCollab.Server.Drivers;
 
@@ -262,10 +264,10 @@ public static class CliProcessHelper
             {
                 var isAnthropic = bp.Protocol == ModelProviderProtocols.AnthropicMessages;
                 var ocBaseUrl = isAnthropic ? ModelProviderRouting.EnsureV1Suffix(bp.BaseUrl) : bp.BaseUrl;
-                var ocConfig = new
+                var ocConfig = new Dictionary<string, object>
                 {
-                    schema = "https://opencode.ai/config.json",
-                    provider = new Dictionary<string, object>
+                    ["$schema"] = "https://opencode.ai/config.json",
+                    ["provider"] = new Dictionary<string, object>
                     {
                         ["chorus_provider"] = new
                         {
@@ -283,8 +285,7 @@ public static class CliProcessHelper
                         }
                     }
                 };
-                var json = System.Text.Json.JsonSerializer.Serialize(ocConfig).Replace("\"schema\":", "\"$schema\":", StringComparison.Ordinal);
-                env["OPENCODE_CONFIG_CONTENT"] = json;
+                env["OPENCODE_CONFIG_CONTENT"] = System.Text.Json.JsonSerializer.Serialize(ocConfig);
                 if (isAnthropic)
                 {
                     env["ANTHROPIC_BASE_URL"] = ocBaseUrl;
@@ -320,42 +321,35 @@ public static class CliProcessHelper
                 }
             }
 
-            if (agent.EnvVars is { Count: > 0 })
+        }
+        else
+        {
+            var hasBaseUrl = !string.IsNullOrWhiteSpace(agent.CustomBaseUrl);
+            var hasApiKey = !string.IsNullOrWhiteSpace(agent.CustomApiKey);
+
+            if (hasBaseUrl && entry is not null && !string.IsNullOrWhiteSpace(entry.BaseUrlEnvVar))
             {
-                foreach (var (k, v) in agent.EnvVars)
+                env[entry.BaseUrlEnvVar] = agent.CustomBaseUrl.Trim();
+            }
+
+            if (hasApiKey)
+            {
+                if (agent.Driver == Models.AgentDriverType.Claude || string.Equals(agent.Id, "claude", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.IsNullOrWhiteSpace(k) && v is not null)
-                        env[k.Trim()] = v;
+                    // Official Anthropic API uses ANTHROPIC_API_KEY; third-party/direct compatible endpoints use ANTHROPIC_AUTH_TOKEN
+                    var keyVar = hasBaseUrl ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
+                    env[keyVar] = agent.CustomApiKey.Trim();
+                }
+                else if (entry is not null && !string.IsNullOrWhiteSpace(entry.ApiKeyEnvVar))
+                {
+                    env[entry.ApiKeyEnvVar] = agent.CustomApiKey.Trim();
                 }
             }
-            return env;
-        }
 
-        var hasBaseUrl = !string.IsNullOrWhiteSpace(agent.CustomBaseUrl);
-        var hasApiKey = !string.IsNullOrWhiteSpace(agent.CustomApiKey);
-
-        if (hasBaseUrl && entry is not null && !string.IsNullOrWhiteSpace(entry.BaseUrlEnvVar))
-        {
-            env[entry.BaseUrlEnvVar] = agent.CustomBaseUrl.Trim();
-        }
-
-        if (hasApiKey)
-        {
-            if (agent.Driver == Models.AgentDriverType.Claude || string.Equals(agent.Id, "claude", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(agent.DefaultModel) && entry is not null && !string.IsNullOrWhiteSpace(entry.ModelEnvVar))
             {
-                // Official Anthropic API uses ANTHROPIC_API_KEY; third-party/direct compatible endpoints use ANTHROPIC_AUTH_TOKEN
-                var keyVar = hasBaseUrl ? "ANTHROPIC_AUTH_TOKEN" : "ANTHROPIC_API_KEY";
-                env[keyVar] = agent.CustomApiKey.Trim();
+                env[entry.ModelEnvVar] = agent.DefaultModel.Trim();
             }
-            else if (entry is not null && !string.IsNullOrWhiteSpace(entry.ApiKeyEnvVar))
-            {
-                env[entry.ApiKeyEnvVar] = agent.CustomApiKey.Trim();
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(agent.DefaultModel) && entry is not null && !string.IsNullOrWhiteSpace(entry.ModelEnvVar))
-        {
-            env[entry.ModelEnvVar] = agent.DefaultModel.Trim();
         }
 
         if (agent.EnvVars is { Count: > 0 })
@@ -418,8 +412,10 @@ public static class CliProcessHelper
         string commandPath,
         IReadOnlyList<string> args,
         int timeoutMs = 6000,
-        IReadOnlyDictionary<string, string>? extraEnv = null)
+        IReadOnlyDictionary<string, string>? extraEnv = null,
+        CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         Process? proc = null;
         try
         {
@@ -428,19 +424,18 @@ public static class CliProcessHelper
             proc = Process.Start(psi);
             if (proc is null) return (-1, "", "Failed to start process");
 
-            using var cts = new CancellationTokenSource(timeoutMs);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(timeoutMs);
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
             var stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
             await proc.WaitForExitAsync(cts.Token);
+            ct.ThrowIfCancellationRequested();
             return (proc.ExitCode, await stdoutTask, await stderrTask);
         }
         catch (Exception ex)
         {
-            if (proc is not null)
-            {
-                TryKillTree(proc);
-                try { await proc.WaitForExitAsync(CancellationToken.None); } catch { }
-            }
+            if (proc is not null) StopAndReap(proc);
+            ct.ThrowIfCancellationRequested();
             return (-1, "", ex.Message);
         }
         finally
@@ -459,6 +454,161 @@ public static class CliProcessHelper
         catch
         {
             // Ignore race on already-exited process
+        }
+    }
+
+    internal static void AddOption(List<string> args, string flag, string? value)
+    {
+        if (!string.IsNullOrWhiteSpace(value))
+        {
+            args.Add(flag);
+            args.Add(value.Trim());
+        }
+    }
+
+    /// <summary>
+    /// Runs one short-lived CLI turn with concurrent stderr draining and overlapped stdin writing.
+    /// Cancellation or early disposal kills and reaps the process tree, then propagates cancellation.
+    /// </summary>
+    internal static async IAsyncEnumerable<AgentStreamEvent> RunStreamAsync(
+        AgentRunRequest request, IReadOnlyList<string> args, string label, string? input,
+        CliStreamParser parser, IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var ct = request.CancellationToken;
+        ct.ThrowIfCancellationRequested();
+        var exe = ResolveWindowsLaunch(request.Agent.CommandPath, request.Agent.CommandArgs);
+        var psi = CreateStartInfo(exe, args, request.WorkingDirectory, redirectStdin: true,
+            extraEnv: environment ?? BuildAgentEnvironment(request.Agent));
+        var proc = StartProcess(psi, out var startError);
+        if (proc is null)
+        {
+            yield return new AgentStreamEvent(AgentEventKind.Error, Text: startError ?? $"无法启动 {label} 进程。");
+            yield break;
+        }
+
+        using (proc)
+        using (ct.Register(() => TryKillTree(proc)))
+        {
+            var stderrTask = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+            var stdinTask = WriteStandardInputAsync(proc, input, ct);
+            var buffer = new List<AgentStreamEvent>();
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var line = await ReadStdoutLineAsync(proc.StandardOutput, ct);
+                    if (line is null) break;
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    buffer.Clear();
+                    parser.OnLine(line, buffer);
+                    foreach (var evt in buffer)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        yield return evt;
+                    }
+                }
+
+                ct.ThrowIfCancellationRequested();
+                await stdinTask;
+                await proc.WaitForExitAsync(ct);
+                var stderr = await ReadStderrAsync(stderrTask);
+                ct.ThrowIfCancellationRequested();
+                buffer.Clear();
+                parser.OnExit(proc.ExitCode, stderr.Trim(), label, buffer);
+                foreach (var evt in buffer)
+                    yield return evt;
+            }
+            finally
+            {
+                StopAndReap(proc);
+            }
+        }
+    }
+
+    private static Process? StartProcess(ProcessStartInfo psi, out string? error)
+    {
+        try
+        {
+            error = null;
+            return Process.Start(psi);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException or
+                                   UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            error = ex.Message;
+            return null;
+        }
+    }
+
+    private static async Task<string?> ReadStdoutLineAsync(StreamReader reader, CancellationToken ct)
+    {
+        try
+        {
+            return await reader.ReadLineAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task WriteStandardInputAsync(Process proc, string? input, CancellationToken ct)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(input))
+            {
+                await proc.StandardInput.WriteAsync(input.AsMemory(), ct);
+                await proc.StandardInput.FlushAsync(ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation is handled by the stdout loop/finally; never mask the turn outcome here.
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            // Child closed stdin early (e.g. argument/auth error). Drain stdout/stderr for its real diagnostic.
+        }
+        finally
+        {
+            try { proc.StandardInput.Close(); } catch { }
+        }
+    }
+
+    private static async Task<string> ReadStderrAsync(Task<string> stderrTask)
+    {
+        try
+        {
+            return await stderrTask.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        catch
+        {
+            _ = stderrTask.ContinueWith(t => _ = t.Exception,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            return "";
+        }
+    }
+
+    private static void StopAndReap(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+            {
+                TryKillTree(proc);
+                proc.WaitForExit(3000);
+            }
+        }
+        catch
+        {
+            // The process may exit between the check and the kill.
         }
     }
 }

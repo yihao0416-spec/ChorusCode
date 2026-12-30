@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using AgentCollab.Server.Drivers;
 using AgentCollab.Server.Models;
@@ -478,6 +479,156 @@ public class DeepSeekHarnessTests
         finally
         {
             try { workspace.Delete(recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Acp_DisposeDuringSessionInitialization_DoesNotRunPromptOrLeakProcess()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var fixture = Directory.CreateTempSubdirectory("chorus-acp-dispose-");
+        var driver = new AcpAgentDriver();
+        try
+        {
+            var scriptPath = Path.Combine(fixture.FullName, "agent.ps1");
+            var commandPath = Path.Combine(fixture.FullName, "agent.cmd");
+            await File.WriteAllTextAsync(scriptPath, """
+                while (($line = [Console]::In.ReadLine()) -ne $null) {
+                    $request = $line | ConvertFrom-Json
+                    if ($null -eq $request.id) { continue }
+                    if ($request.method -eq 'initialize') {
+                        Set-Content -LiteralPath (Join-Path $args[0] ("init-" + $PID + ".txt")) -Value $PID
+                        Start-Sleep -Milliseconds 1500
+                        $result = @{ protocolVersion = 1 }
+                    } elseif ($request.method -eq 'session/new') {
+                        $result = @{ sessionId = "s-$PID" }
+                    } elseif ($request.method -eq 'session/prompt') {
+                        Set-Content -LiteralPath (Join-Path $args[0] ("prompt-" + $PID + ".txt")) -Value $request.params.prompt[0].text
+                        $result = @{ stopReason = 'end_turn' }
+                    } else { continue }
+                    [Console]::Out.WriteLine((@{ jsonrpc = '2.0'; id = $request.id; result = $result } | ConvertTo-Json -Compress -Depth 8))
+                }
+                """);
+            await File.WriteAllTextAsync(commandPath,
+                $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{scriptPath}\" \"{fixture.FullName}\"\r\n");
+
+            var agent = new AgentConfig
+            {
+                Id = "acp-dispose-fixture",
+                Name = "ACP dispose fixture",
+                Driver = AgentDriverType.Acp,
+                CommandPath = commandPath
+            };
+            var turn = driver.RunTurnAsync(new AgentRunRequest(
+                "room", agent, "hello", fixture.FullName, null, CancellationToken.None)).ToListAsync().AsTask();
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            string[] initMarkers;
+            while ((initMarkers = Directory.GetFiles(fixture.FullName, "init-*.txt")).Length == 0)
+                await Task.Delay(50, timeout.Token);
+
+            driver.Dispose();
+
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => turn).WaitAsync(timeout.Token);
+            Assert.Empty(Directory.GetFiles(fixture.FullName, "prompt-*.txt"));
+
+            var pid = int.Parse((await File.ReadAllTextAsync(initMarkers[0], timeout.Token)).Trim());
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    using var process = Process.GetProcessById(pid);
+                    if (process.HasExited) break;
+                }
+                catch (ArgumentException)
+                {
+                    break;
+                }
+                await Task.Delay(50);
+            }
+            Assert.Throws<ArgumentException>(() => { using var _ = Process.GetProcessById(pid); });
+        }
+        finally
+        {
+            driver.Dispose();
+            try { fixture.Delete(recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Acp_CloseAndResetMethodsDisposeOnlyMatchingSessions()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var fixture = Directory.CreateTempSubdirectory("chorus-acp-close-");
+        using var driver = new AcpAgentDriver();
+        try
+        {
+            var scriptPath = Path.Combine(fixture.FullName, "agent.ps1");
+            var commandPath = Path.Combine(fixture.FullName, "agent.cmd");
+            await File.WriteAllTextAsync(scriptPath, """
+                while (($line = [Console]::In.ReadLine()) -ne $null) {
+                    $request = $line | ConvertFrom-Json
+                    if ($null -eq $request.id) { continue }
+                    if ($request.method -eq 'initialize') {
+                        $result = @{ protocolVersion = 1 }
+                    } elseif ($request.method -eq 'session/new') {
+                        $result = @{ sessionId = "s-$PID" }
+                    } elseif ($request.method -eq 'session/prompt') {
+                        $result = @{ stopReason = 'end_turn' }
+                    } else { continue }
+                    [Console]::Out.WriteLine((@{ jsonrpc = '2.0'; id = $request.id; result = $result } | ConvertTo-Json -Compress -Depth 8))
+                }
+                """);
+            await File.WriteAllTextAsync(commandPath,
+                $"@echo off\r\npowershell.exe -NoLogo -NoProfile -File \"{scriptPath}\"\r\n");
+
+            var agent = new AgentConfig
+            {
+                Id = "acp-close-fixture",
+                Name = "ACP close fixture",
+                Driver = AgentDriverType.Acp,
+                CommandPath = commandPath
+            };
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+            async Task<string> SessionIdOf(string conversationId, string? memberId = null)
+            {
+                var events = await driver.RunTurnAsync(new AgentRunRequest(
+                    conversationId, agent, "hi", fixture.FullName, null, cts.Token, MemberId: memberId)).ToListAsync(cts.Token);
+                Assert.DoesNotContain(events, e => e.Kind == AgentEventKind.Error);
+                return events.Single(e => e.Kind == AgentEventKind.SessionStarted).SessionId!;
+            }
+
+            var fallback = await SessionIdOf("room");
+            Assert.Equal(fallback, await SessionIdOf("room"));
+            var member1 = await SessionIdOf("room", "m1");
+            var member2 = await SessionIdOf("room", "m2");
+            var otherRoom = await SessionIdOf("room2", "m1");
+            Assert.Equal(4, new[] { fallback, member1, member2, otherRoom }.Distinct().Count());
+
+            driver.CloseMemberSession("room", "m1", agent.Id);
+            var fallbackAfterMemberClose = await SessionIdOf("room");
+            Assert.NotEqual(fallback, fallbackAfterMemberClose);
+            Assert.NotEqual(member1, await SessionIdOf("room", "m1"));
+            Assert.Equal(member2, await SessionIdOf("room", "m2"));
+            Assert.Equal(otherRoom, await SessionIdOf("room2", "m1"));
+
+            driver.CloseSession("room", agent.Id);
+            Assert.NotEqual(fallbackAfterMemberClose, await SessionIdOf("room"));
+
+            driver.CloseConversationSessions("room");
+            Assert.Equal(otherRoom, await SessionIdOf("room2", "m1"));
+
+            driver.ResetClient(agent.Id.ToUpperInvariant());
+            Assert.NotEqual(otherRoom, await SessionIdOf("room2", "m1"));
+        }
+        finally
+        {
+            driver.Dispose();
+            try { fixture.Delete(recursive: true); } catch { }
         }
     }
 }

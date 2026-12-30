@@ -48,6 +48,32 @@ public static class ModelProviderRouting
 {
     public const string RoutePrefix = "relay::";
 
+    internal static string ModelChangeText(string kind, ConversationMember member, string previous,
+        string? changedModel, Func<string, AgentConfig?> getAgent)
+    {
+        string Label(string model)
+        {
+            if (string.IsNullOrWhiteSpace(model)) model = member.AgentDefaultModel;
+            if (string.IsNullOrWhiteSpace(model)) model = member.AgentCliDefaultModel;
+            if (string.IsNullOrWhiteSpace(model)) return "默认模型";
+            var id = model.Trim();
+            if (FormatDisplayModel(id, getAgent) is { } borrowed) return borrowed;
+            return DeepSeekHarness.IsAgent(member.AgentId) && getAgent(member.AgentId) is { } agent
+                ? DeepSeekHarness.DisplayModel(id, agent.AvailableModels) : id;
+        }
+
+        var model = Label(changedModel ?? member.ModelOverride);
+        var subject = kind == ConversationKinds.Direct ? "" : $"@{member.EffectiveHandle} ({member.EffectiveName}) ";
+        var effort = member.ReasoningEffortOverride;
+        if (changedModel != null)
+        {
+            var label = effort.Length == 0 ? "" : $"（默认思考强度：{effort}）";
+            return $"{subject}{(subject.Length == 0 ? "" : "的")}模型已从 {Label(previous)} 更改为 {model}{label}。";
+        }
+        var target = subject.Length == 0 ? $"模型 {model}" : $"{subject}({model}) ";
+        return $"{target}的默认思考强度已更改为 {(effort.Length == 0 ? "跟随模型默认" : effort)}。";
+    }
+
     public static string EncodeRoute(string providerId, string modelId)
         => $"{RoutePrefix}{providerId.Trim()}::{modelId.Trim()}";
 
